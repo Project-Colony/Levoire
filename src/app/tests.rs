@@ -134,7 +134,9 @@ impl Bench {
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     let library = self.app.library();
+                    let reader = self.app.reader.as_ref();
                     let busy = !self.app.knows_library
+                        || reader.is_some_and(Reader::is_loading)
                         || library.searching
                         || library.to_examine > 0
                         || self.app.is_moving();

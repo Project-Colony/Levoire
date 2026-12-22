@@ -300,6 +300,21 @@ impl Reader {
         matches!(self.stage, Stage::Failed(_))
     }
 
+    /// Whether a page in the window is still to come.
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        let is_waiting = |open: &Open| {
+            let mut pages = open.chapters.visible().into_iter();
+            pages.any(|(which, page)| matches!(open.page(which, page.page), PageState::Loading))
+        };
+        self.settled
+            && match &self.stage {
+                Stage::Opening { .. } => true,
+                Stage::Open(open) => is_waiting(open),
+                Stage::Failed(_) => false,
+            }
+    }
+
     /// Where the reader is, once the book is open.
     pub fn position(&self) -> Option<Position> {
         self.reading().map(Reading::position)
