@@ -205,9 +205,26 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
             return;
         }
 
-        let focused = tree.state.downcast_ref::<State>().focused;
+        let mut focused = tree.state.downcast_ref::<State>().focused;
+        // The button can have left with what it did.
+        if let Some(on) = focused
+            && matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                    | Event::Window(window::Event::RedrawRequested(_))
+            )
+            && place_of(&self.buttons(tree, layout, viewport, renderer), on).is_none()
+        {
+            self.give_focus(tree, None, shell);
+            focused = None;
+        }
         match event {
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) => {
                 match (key, focused) {
                     (Key::Named(Named::Tab), _) if !modifiers.command() => {
                         let buttons = self.buttons(tree, layout, viewport, renderer);
@@ -222,6 +239,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
                                 shell.publish(message(distance));
                             }
                         }
+                        shell.capture_event();
+                    }
+                    // Held down, they press the button once.
+                    (Key::Named(Named::Enter | Named::Space), Some(_)) if *repeat => {
                         shell.capture_event();
                     }
                     (Key::Named(Named::Enter | Named::Space), Some(on)) => {
@@ -369,15 +390,17 @@ pub fn focus_ring(around: Rectangle) -> renderer::Quad {
     }
 }
 
+/// Which button has the focus. It can have changed size since, not place.
+fn place_of(buttons: &[Rectangle], focused: Rectangle) -> Option<usize> {
+    buttons
+        .iter()
+        .position(|button| button.contains(focused.center()) || focused.contains(button.center()))
+}
+
 /// The button after the one in focus, and around again after the last.
 fn next(buttons: &[Rectangle], focused: Option<Rectangle>, backward: bool) -> Option<Rectangle> {
     let count = buttons.len();
-    // The one in focus can have changed size since, not place.
-    let current = focused.and_then(|focused| {
-        buttons.iter().position(|button| {
-            button.contains(focused.center()) || focused.contains(button.center())
-        })
-    });
+    let current = focused.and_then(|focused| place_of(buttons, focused));
     let next = match (current, backward) {
         (None, false) => 0,
         (None, true) => count.checked_sub(1)?,
@@ -406,7 +429,7 @@ mod tests {
     use super::*;
     use colony_ui::Typography;
     use colony_ui::widgets;
-    use iced::widget::{button, column, row, text};
+    use iced::widget::{button, column, mouse_area, row, space, stack, text};
     use iced_test::simulator;
 
     /// Presses the keys, and gives the messages.
@@ -442,6 +465,43 @@ mod tests {
         assert_eq!(press(&[Tab, Tab, Tab, ArrowRight]), [11], "the list");
         assert_eq!(press(&[Tab, Tab, Tab, Tab, Enter]), [1], "around again");
         assert_eq!(press(&[Tab, ArrowUp, Enter]), [0; 0], "the arrows leave");
+    }
+
+    /// The offer of the next chapter leaves once it is pressed. The space bar is
+    /// then for the pages.
+    #[test]
+    fn a_button_that_left_does_not_keep_the_keyboard() {
+        use iced_test::core::renderer::Headless;
+        use iced_test::runtime::user_interface::{Cache, UserInterface};
+        use iced_test::simulator::{press_key, tap_key};
+
+        let new = iced::Renderer::new(iced::Font::DEFAULT, 16.0.into(), Some("tiny-skia"));
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let mut renderer = runtime.unwrap().block_on(new).unwrap();
+        let mut messages = Vec::new();
+        let mut cache = Cache::new();
+        let page = || mouse_area(space().width(200).height(200)).on_press(0);
+        let mut screen = |content: Element<'_, i32>, events: Vec<Event>| {
+            let size = Size::new(200.0, 200.0);
+            let content = tab_order(content);
+            let mut ui =
+                UserInterface::build(content, size, std::mem::take(&mut cache), &mut renderer);
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let nowhere = mouse::Cursor::Unavailable;
+            let _ = ui.update(
+                &events,
+                nowhere,
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+        };
+        let keys = [Named::Tab, Named::Enter].map(|key| tap_key(key, None));
+        let offer = stack![page(), button("next").on_press(1)];
+        screen(offer.into(), keys.into_iter().flatten().collect());
+        screen(stack![page()].into(), vec![press_key(Named::Space, None)]);
+        assert_eq!(messages, [1]);
     }
 
     #[test]
