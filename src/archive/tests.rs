@@ -168,6 +168,29 @@ fn the_pages_of_a_cut_archive_are_found_again() {
 }
 
 #[test]
+fn a_broken_header_only_loses_its_page() {
+    let mut bytes = Cbz::new()
+        .file("1.png", "a")
+        .file("2.png", "b")
+        .file("3.png", "c")
+        .bytes();
+    let second = bytes[4..]
+        .windows(4)
+        .position(|window| window == b"PK\x03\x04")
+        .unwrap();
+    bytes[second + 4..second + 10].fill(0);
+    let index = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .unwrap();
+    bytes.truncate(index);
+
+    let archive = open_bytes(&bytes).unwrap();
+    assert_eq!(names(&archive), ["1.png", "3.png"]);
+    assert_eq!(archive.page(1).unwrap(), b"c");
+}
+
+#[test]
 fn thousands_of_pages_open_and_too_many_files_do_not() {
     let book = |count: usize| {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -325,4 +348,55 @@ fn a_rar_named_cbz_is_recognised() {
     for start in [&b"Rar!\x1a\x07\x01\x00...."[..], b"7z\xbc\xaf\x27\x1c\0\0"] {
         assert_eq!(open_bytes(start).unwrap_err(), BookError::Disguised);
     }
+}
+
+/// Bytes changed at random, always the same way, in a real book. Whatever
+/// comes out, it has to come out.
+#[test]
+fn a_garbled_book_never_brings_the_program_down() {
+    use crate::picture::{self, tests::page};
+    use image::ImageFormat;
+
+    let book = Cbz::new()
+        .file("ComicInfo.xml", "<ComicInfo><Title>T</Title></ComicInfo>")
+        .file("1.jpg", page(60, 90, ImageFormat::Jpeg))
+        .file("2.png", page(60, 90, ImageFormat::Png))
+        .file("3.webp", page(60, 90, ImageFormat::WebP))
+        .file("4.gif", page(60, 90, ImageFormat::Gif))
+        .bytes();
+    let mut seed = 1_u32;
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % below
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut shown = 0;
+    for round in 0..400 {
+        let mut garbled = book.clone();
+        for _ in 0..=round % 8 {
+            let place = random(garbled.len());
+            garbled[place] = random(256) as u8;
+        }
+        if round % 5 == 0 {
+            garbled.truncate(random(book.len()));
+        }
+        let Ok(archive) = Archive::open(&save(&folder.path().join("a.cbz"), &garbled)) else {
+            continue;
+        };
+        archive.info();
+        for number in 0..archive.page_count() {
+            // Garbled pixels too, which the checksum would have refused.
+            let mut bytes = archive.page_head(number).unwrap_or_default();
+            if !bytes.is_empty() {
+                let place = random(bytes.len());
+                bytes[place] = random(256) as u8;
+            }
+            let _ = picture::decode(&bytes, 30, None);
+            let page = archive.page(number);
+            shown += usize::from(page.is_ok_and(|page| picture::decode(&page, 30, None).is_ok()));
+        }
+    }
+    assert!(shown > 500, "the untouched pages still show: {shown}");
 }

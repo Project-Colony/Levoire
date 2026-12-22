@@ -189,14 +189,20 @@ impl Library {
         })
     }
 
+    /// The book after this one, past those whose file is missing.
     pub fn next(&self, id: BookId) -> Option<&Book> {
         let (series, index) = self.find(id)?;
-        series.books.get(index + 1)
+        series.books[index + 1..]
+            .iter()
+            .find(|book| book.presence != Presence::Missing)
     }
 
+    /// The book before this one, past those whose file is missing.
     pub fn previous(&self, id: BookId) -> Option<&Book> {
         let (series, index) = self.find(id)?;
-        series.books.get(index.checked_sub(1)?)
+        series.books[..index]
+            .iter()
+            .rfind(|book| book.presence != Presence::Missing)
     }
 
     /// The books before this one in its series that are not read, for "all
@@ -227,9 +233,9 @@ impl Library {
                 let book = if last.progress.is_under_way() || last.progress.put_back {
                     last
                 } else {
-                    series.books[index + 1..]
-                        .iter()
-                        .find(|book| !book.progress.finished)?
+                    series.books[index + 1..].iter().find(|book| {
+                        !book.progress.finished && book.presence != Presence::Missing
+                    })?
                 };
                 (!book.progress.put_back).then_some((last.progress.opened?, book))
             })
@@ -567,6 +573,21 @@ mod tests {
         assert_eq!(library.next(BookId(3)), None);
         assert_eq!(library.previous(BookId(2)).unwrap().id, BookId(1));
         assert_eq!(library.previous(BookId(1)), None);
+    }
+
+    #[test]
+    fn a_missing_file_is_stepped_over() {
+        let mut missing = stored(2, "/l/a/2.cbz");
+        missing.missing = true;
+        let library = library(vec![
+            read(stored(1, "/l/a/1.cbz"), 1.0, 10),
+            missing,
+            stored(3, "/l/a/3.cbz"),
+        ]);
+        assert_eq!(library.series[0].books[1].presence, Presence::Missing);
+        assert_eq!(library.next(BookId(1)).unwrap().id, BookId(3));
+        assert_eq!(library.previous(BookId(3)).unwrap().id, BookId(1));
+        assert_eq!(library.reading()[0].id, BookId(3));
     }
 
     #[test]

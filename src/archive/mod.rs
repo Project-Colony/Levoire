@@ -337,22 +337,34 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
 }
 
 /// Walks the archive from its start. This finds the pages of a download that
-/// stopped before the end, where the index is.
+/// stopped before the end, where the index is, or of a file whose index is
+/// broken.
 fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
     let mut contents = Contents::default();
     let mut reader = BufReader::new(file.clone());
 
     for _ in 0..MAX_ENTRIES {
         let start = reader.stream_position()?;
-        // An error is where the readable part ends.
-        let Ok(Some(entry)) = read_zipfile_from_stream(&mut reader) else {
-            break;
+        let is_readable = match read_zipfile_from_stream(&mut reader) {
+            Ok(Some(entry)) => {
+                if !entry.is_dir() {
+                    let name = entry_name(&entry.name(), entry.name_raw());
+                    let place = Entry::Recovered(start);
+                    contents.add(name, place, entry.crc32(), entry.size());
+                }
+                // Dropping the entry moves the reader past its data.
+                true
+            }
+            // The index: there are no pages after it.
+            Ok(None) => break,
+            Err(_) => false,
         };
-        if !entry.is_dir() {
-            let name = entry_name(&entry.name(), entry.name_raw());
-            contents.add(name, Entry::Recovered(start), entry.crc32(), entry.size());
+        if !is_readable {
+            reader.seek(SeekFrom::Start(start + 1))?;
+            if !find_header(&mut reader)? {
+                break;
+            }
         }
-        // Dropping the entry moves the reader past its data.
     }
 
     if contents.pages.is_empty() {
@@ -363,6 +375,21 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
         contents.pages.len()
     );
     Ok(contents)
+}
+
+/// Moves to the next place that looks like the start of a file in the archive.
+fn find_header(reader: &mut BufReader<SharedFile>) -> io::Result<bool> {
+    const HEADER: u32 = u32::from_be_bytes(*b"PK\x03\x04");
+    let mut last = 0;
+    let mut byte = [0];
+    while reader.read(&mut byte)? == 1 {
+        last = last << 8 | u32::from(byte[0]);
+        if last == HEADER {
+            reader.seek_relative(-4)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Contents {
