@@ -234,6 +234,14 @@ impl Shelves {
             self.opened = None;
             return self.set_focus(Some(Spot { shelf, book }));
         }
+        // Enter must not open the book of the search before.
+        if self
+            .query
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty())
+        {
+            return self.set_focus(None);
+        }
         self.arrange()
     }
 

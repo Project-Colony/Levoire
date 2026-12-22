@@ -366,6 +366,12 @@ fn typing_on_the_shelves_finds_a_book_and_enter_opens_it() {
     assert_eq!(bench.app.shelves.query(), Some("a 2"));
     let focus = bench.app.shelves.focus().unwrap().book;
     assert_eq!(focus, bench.book("Ch 2.cbz").id);
+
+    bench.send(Message::Search("nothing like this".into()));
+    bench.send(Message::OpenFocused);
+    assert!(bench.app.reader.is_none(), "nothing was found to open");
+
+    bench.send(Message::Search("a 2".into()));
     bench.key(Named::Enter);
     bench.settle();
     assert_eq!(bench.reading(), "Ch 2");
