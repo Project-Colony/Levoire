@@ -512,8 +512,12 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
                         self.say(renderer, t("reading_opening").to_string(), bounds);
                     }
                 }
-                // Said by the controls, with buttons.
-                Stage::Failed(_) => {}
+                // Over the whole window, the controls say it, with buttons.
+                Stage::Failed(error) => {
+                    if !self.reader.is_whole() {
+                        self.say(renderer, error.message(), bounds);
+                    }
+                }
             }
         });
     }

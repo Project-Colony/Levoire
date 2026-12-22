@@ -186,6 +186,18 @@ impl Bench {
     }
 
     pub fn press(&mut self, key: Key, modifiers: keyboard::Modifiers) {
+        self.send_key(key, modifiers, false);
+    }
+
+    /// What a keyboard sends for a key held down, after its first press.
+    fn hold(&mut self, named: Named, modifiers: keyboard::Modifiers) {
+        for _ in 0..40 {
+            self.send_key(Key::Named(named), modifiers, true);
+        }
+        self.settle();
+    }
+
+    fn send_key(&mut self, key: Key, modifiers: keyboard::Modifiers, repeat: bool) {
         let text = match &key {
             Key::Character(letter) => Some(letter.clone()),
             _ => None,
@@ -197,7 +209,7 @@ impl Bench {
             location: keyboard::Location::Standard,
             modifiers,
             text,
-            repeat: false,
+            repeat,
         }));
     }
 
@@ -454,6 +466,85 @@ fn a_damaged_book_says_why_and_closes() {
     bench.key(Named::Escape);
     bench.settle();
     assert!(!bench.app.is_reading());
+    assert!(bench.app.reader.is_none(), "nothing of it stays");
+
+    // The last book read comes back beside the shelves.
+    bench.add("good.cbz", 2, (80, 120));
+    bench.send(Message::Refresh);
+    bench.settle();
+    for name in ["good.cbz", "bad.cbz"] {
+        let book = bench.book(name);
+        let task = bench.app.open(book, SeriesChoice::default(), None);
+        bench.begin(task);
+        bench.settle();
+        bench.key(Named::Escape);
+        bench.settle();
+        assert_eq!(bench.app.reader.as_ref().unwrap().book().title, "good");
+    }
+}
+
+/// A key held down, or a book left on the space bar.
+#[test]
+fn a_held_key_does_not_go_from_one_chapter_to_another() {
+    let mut bench = volumes();
+    let none = keyboard::Modifiers::empty();
+    let offered = |bench: &Bench| bench.app.reader.as_ref().unwrap().offered();
+    bench.open_first();
+    for key in [Named::Space, Named::PageDown, Named::ArrowRight] {
+        bench.hold(key, none);
+        assert_eq!(offered(&bench), Some(true), "{key:?} goes to the end");
+        assert_eq!(bench.reading(), "Tome 1");
+        bench.key(Named::Home);
+    }
+    bench.hold(Named::Space, none);
+    bench.hold(Named::Enter, none);
+    bench.hold(Named::PageDown, keyboard::Modifiers::COMMAND);
+    assert_eq!(bench.reading(), "Tome 1");
+
+    bench.key(Named::Space);
+    bench.settle();
+    assert_eq!(bench.reading(), "Tome 2");
+    bench.hold(Named::ArrowLeft, none);
+    assert_eq!(offered(&bench), Some(false));
+    assert_eq!(bench.reading(), "Tome 2");
+    assert!(!bench.book("Tome 2.cbz").progress.finished);
+
+    // Nor back to the shelves, nor from them into a book.
+    bench.key(Named::Space);
+    bench.hold(Named::Space, none);
+    assert_eq!(offered(&bench), Some(true));
+    bench.hold(Named::Escape, none);
+    assert_eq!(bench.reading(), "Tome 2");
+    bench.key(Named::Space);
+    bench.settle();
+    assert!(!bench.app.is_reading());
+    bench.hold(Named::Space, none);
+    bench.hold(Named::Enter, none);
+    assert!(!bench.app.is_reading());
+}
+
+#[test]
+fn a_window_at_rest_is_not_drawn_again() {
+    let mut bench = small_library();
+    bench.open_first();
+    bench.point(Point::new(500.0, 300.0), []);
+    assert!(
+        bench.app.is_waiting(),
+        "the pointer hides, the place is saved"
+    );
+    bench.send(Message::Tick(Instant::now() + Duration::from_secs(12)));
+    assert!(!bench.app.is_waiting());
+    bench.settle();
+    assert!(bench.book("Ch 1.cbz").progress.opened.is_some());
+
+    bench.key(Named::Escape);
+    bench.settle();
+    assert!(bench.app.reader.is_some());
+    assert!(!bench.app.is_waiting());
+
+    // Without room beside the shelves, the book still has to go.
+    bench.resize(Size::new(500.0, 500.0));
+    assert!(bench.app.is_waiting());
 }
 
 #[test]

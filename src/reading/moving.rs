@@ -183,12 +183,13 @@ impl Reader {
         })
     }
 
+    pub(super) fn can_hide_pointer(&self) -> bool {
+        self.is_whole() && self.panel.is_none() && !self.controls.is_there()
+    }
+
     /// Whether the pointer hides, to leave the page alone.
     pub(super) fn is_pointer_hidden(&self, now: Instant) -> bool {
-        self.is_whole()
-            && self.panel.is_none()
-            && !self.controls.is_there()
-            && now.saturating_duration_since(self.pointer_moved) > POINTER_STAYS
+        self.can_hide_pointer() && now.saturating_duration_since(self.pointer_moved) > POINTER_STAYS
     }
 
     pub(super) fn press(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {

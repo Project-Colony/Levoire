@@ -15,6 +15,9 @@ struct Press {
     modifiers: Modifiers,
     /// What it types.
     text: Option<String>,
+    /// The keyboard repeats it. A key held down goes on moving and typing, but
+    /// it opens, leaves and answers nothing: only a new press does.
+    is_held: bool,
 }
 
 impl Press {
@@ -41,6 +44,7 @@ impl App {
             physical_key,
             modifiers,
             text,
+            repeat,
             ..
         } = event
         else {
@@ -51,9 +55,15 @@ impl App {
             physical: physical_key,
             modifiers,
             text: text.map(|text| text.to_string()),
+            is_held: repeat,
         };
 
-        if let Some(task) = self.everywhere(&press) {
+        if press.is_held && press.is(Named::Escape) {
+            return Task::none();
+        }
+        if !press.is_held
+            && let Some(task) = self.everywhere(&press)
+        {
             return task;
         }
         if self.preferences_open {
@@ -125,6 +135,7 @@ impl App {
         match press.key {
             Key::Named(Named::PageDown) => self.shelves.glide_screen(true),
             Key::Named(Named::PageUp) => self.shelves.glide_screen(false),
+            Key::Named(_) if press.is_held => {}
             Key::Named(Named::Escape) => return self.leave(),
             Key::Named(Named::F5) => return self.update(Message::Refresh),
             Key::Named(Named::Enter) if command => {
@@ -191,11 +202,15 @@ impl App {
         if press.is(Named::Escape) {
             return self.leave_page();
         }
-        let action = reading_action(press, self.reader.as_ref());
-        match action {
-            Some(action) => self.reading_message(crate::reading::Message::Do(action)),
-            None => Task::none(),
+        let reader = self.reader.as_ref();
+        let Some(action) = reading_action(press, reader) else {
+            return Task::none();
+        };
+        let is_offered = reader.is_some_and(|reader| reader.offered().is_some());
+        if press.is_held && (is_offered || !action.is_move()) {
+            return Task::none();
         }
+        self.reading_message(crate::reading::Message::Do(action))
     }
 
     /// The panels, then the full screen, then the book.

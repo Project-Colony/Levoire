@@ -97,9 +97,10 @@ pub fn window(app: &App) -> Element<'_, Message> {
 /// The last thing said, over any screen.
 fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> Element<'a, Message> {
     let notice = app.notice.as_ref().map(|notice| {
+        // At the right: the links under the shelves are at the left.
         container(notice_card(notice, typo))
             .padding(16)
-            .align_x(Center)
+            .align_x(iced::Right)
             .align_bottom(Fill)
             .width(Fill)
     });

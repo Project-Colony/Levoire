@@ -101,6 +101,16 @@ pub enum Action {
     Close,
 }
 
+impl Action {
+    /// Whether it only moves in the book, and can go on while its key is held.
+    pub fn is_move(&self) -> bool {
+        matches!(
+            self,
+            Self::Step(_) | Self::Line(_) | Self::TurnLeft | Self::TurnRight | Self::Zoom(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zoom {
     In,
@@ -404,16 +414,29 @@ impl Reader {
         Task::none()
     }
 
-    /// Every quarter of a second while a book is open.
-    pub fn tick(&mut self, desk: &Desk<'_>) -> Task<Message> {
-        let now = desk.now;
-        let since = |then: Instant| now.saturating_duration_since(then);
-        if self.controls.is_there()
+    /// Whether something comes with time: a place to save, words or controls that
+    /// leave, a book that takes long to open.
+    pub fn is_waiting(&self, now: Instant) -> bool {
+        !self.settled
+            || self.unsaved.is_some()
+            || self.word.is_some()
+            || matches!(self.stage, Stage::Opening { .. })
+            || self.are_controls_leaving()
+            || (self.pointer.is_some() && self.can_hide_pointer() && !self.is_pointer_hidden(now))
+    }
+
+    fn are_controls_leaving(&self) -> bool {
+        self.controls.is_there()
             && !self.controls_held
             && self.panel.is_none()
             && !self.is_near_edge()
-            && since(self.controls_used) > CONTROLS_STAY
-        {
+    }
+
+    /// Every quarter of a second while `is_waiting`.
+    pub fn tick(&mut self, desk: &Desk<'_>) -> Task<Message> {
+        let now = desk.now;
+        let since = |then: Instant| now.saturating_duration_since(then);
+        if self.are_controls_leaving() && since(self.controls_used) > CONTROLS_STAY {
             self.controls.turn(false, now);
         }
         if self
@@ -745,20 +768,22 @@ impl Reader {
                 self.after_step(step, desk)
             }
             Action::Start => self.jump(Position::default(), desk),
-            Action::End => match self.reading() {
-                Some(reading) => {
-                    let end = Position {
-                        page: reading.page_count() - 1,
-                        offset: if reading.mode() == Mode::Strip {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                    };
-                    self.jump(end, desk)
-                }
-                None => Task::none(),
-            },
+            Action::End => {
+                // The name of the next chapter is written where it was.
+                self.word = None;
+                let Some(reading) = self.reading() else {
+                    return Task::none();
+                };
+                let end = Position {
+                    page: reading.page_count() - 1,
+                    offset: if reading.mode() == Mode::Strip {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                };
+                self.jump(end, desk)
+            }
             Action::Chapter(forward) => self.open_chapter(forward, desk),
             Action::SetMode(mode) => self.set_mode(mode, desk),
             Action::ToggleMode => {

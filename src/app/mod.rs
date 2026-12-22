@@ -491,6 +491,17 @@ impl App {
                 .is_some_and(|reader| reader.is_moving(self.now))
     }
 
+    /// Whether time alone changes something. A window at rest is not drawn
+    /// again.
+    fn is_waiting(&self) -> bool {
+        let is_leaving = |reader: &Reader| !reader.is_whole() && self.beside() == 0.0;
+        self.notice.as_ref().is_some_and(|notice| !notice.is_bad)
+            || self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.is_waiting(self.now) || is_leaving(reader))
+    }
+
     fn frame(&mut self, now: Instant) -> Task<Message> {
         self.now = now;
         self.shelves.frame(now);
@@ -713,7 +724,13 @@ impl App {
             Task::none()
         };
         self.offer_left_place();
-        Task::batch([closed, window, self.arrange()])
+        // Nothing of a book that failed can stay beside the shelves.
+        let beside = if self.reader.as_ref().is_some_and(Reader::has_failed) {
+            self.fill_beside()
+        } else {
+            Task::none()
+        };
+        Task::batch([closed, window, beside, self.arrange()])
     }
 
     fn toggle_fullscreen(&mut self) -> Task<Message> {
@@ -905,7 +922,7 @@ impl App {
         } else {
             Subscription::none()
         };
-        let ticks = if self.reader.is_some() || self.notice.is_some() {
+        let ticks = if self.is_waiting() {
             iced::time::every(TICK).map(Message::Tick)
         } else {
             Subscription::none()
