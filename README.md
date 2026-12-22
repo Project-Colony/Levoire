@@ -2,33 +2,64 @@
 
 # Levoire
 
-**Reader for PDF, EPUB and CBZ files, with a library.**
+**Reader for comics and manhwa in CBZ files, with a library drawn as shelves.**
 
 </div>
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macOS-lightgrey)](#installation)
 
-Levoire will open PDF documents, EPUB novels and CBZ comics in one window,
-including manhwa drawn as long strips. It will list the books in the folders
-you choose and reopen each one at the page where you stopped. Bookmarks
-and search are planned too.
+Levoire reads the CBZ files of the folders you choose and leaves them where they
+are. What you are reading faces you on the first shelf, with a ribbon at your
+place. Under it, each series is a row of numbered spines, in a full colour once
+read and a pale one before. An open book leaves nothing on the screen but the
+page and a thin line for the progress.
 
-> **Status:** an empty base. Nothing described above works yet, and there is no
-> release. The program opens a window that says so; the only working part is
-> Preferences.
+![The shelves: three covers with a red ribbon at your place, rows of spines under them, and the last book open at the right](assets/screenshots/shelves.png)
+
+> **Status:** version 0.1.0 is written, and not released. The automatic tests
+> cover the library, the reading and the window. On Linux, the finished program
+> was also run in a test environment with a simulated screen and keyboard, and
+> OpenGL done by the processor. Nobody has used it on a real desktop or with a
+> real graphics card yet. On Windows, only the automatic tests have been run,
+> and the code for macOS has only been type-checked. This version reads CBZ
+> only: EPUB is planned for 0.2.0 and PDF for 0.3.0.
 
 ## What it does
 
-For now, only this:
+- A folder with several CBZ files is a series, in natural order (10
+  after 9). `ComicInfo.xml` gives the titles, the numbers and the direction. A
+  new file shows up by itself. Books on a disk that is not plugged in stay on
+  their shelf.
+- It shows one page at a time, or one long strip for manhwa. The mode is
+  guessed from the pages of each book, and your correction is kept for the
+  series, which is a folder. The strip goes on into the next chapter, and the
+  space bar stops between two drawings. Page by page, the end of a chapter
+  offers the next one, and only a new press of the key opens it. There is also
+  right to left, zoom, full width and full screen.
+- Your place is saved 2 seconds after you stop, and when you leave. It follows a
+  file that you rename or move. The library is copied once a day (7 copies kept).
+  When its file is damaged, empty or gone, the last good copy takes its place
+  and Levoire tells you the day of that copy.
+- A bookmark marks the exact line and can have a short note.
+- Everything can be done without a mouse. `F1` lists the keys.
+- The name in the corner opens Preferences: the Colony themes and accents,
+  text size, high contrast, a dyslexia-friendly font, reduced motion, English or
+  French.
 
-- A window with the program's name in the top-left corner. Click the name to
-  open or close Preferences; `Esc` closes it too.
-- Preferences: the Colony themes and accent colours, text size, high contrast,
-  a dyslexia-friendly font, reduced motion, and the interface language
-  (English, French or the system's). A change applies and is saved at once.
-- `levoire --version` and `levoire --help`, which print and exit without
-  opening a window. Any other argument is an error and exits with code 2.
+![A page of a strip, with the controls that come when the pointer reaches an edge](assets/screenshots/strip.png)
+
+A damaged page shows a message in its place and the others can still be read.
+Files are read with limits: 8 GB and 20,000 entries for an archive, 200 MB and
+100 million pixels for a page.
+
+`levoire FILE` opens a book, in the window that is already open if there is one
+(on Windows, each launch has its own window). Wayland does not let that window
+come to the front by itself: it asks for attention, and your compositor decides
+what to do. Hyprland marks it as urgent, and goes to it when its option
+`misc:focus_on_activate` is on. Files cannot be dropped on the
+window under Wayland, because iced 0.14 does not support it. Screen readers do
+not work with iced 0.14 either.
 
 ## Installation
 
@@ -55,6 +86,13 @@ Before you open a pull request, run what CI runs:
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+```
+
+The window can be looked at without opening it. This test draws every screen
+into PNG files:
+
+```bash
+LEVOIRE_PICTURES=/some/folder cargo test -- --ignored pictures
 ```
 
 The rest is in the
@@ -103,16 +141,21 @@ network code and connects to no server.
 
 | Data | Stored or sent | Where, and why |
 |---|---|---|
-| Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch |
-| Log | stored on this computer | `levoire.log` in the data folder: the version, then warnings and errors from the program and its graphics libraries. Each launch starts the file over |
+| Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
+| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, how far you read each one and when, your bookmarks and their notes. The daily copies are in `backups/` next to it |
+| The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book. Preferences, Library clears them |
+| Log | stored on this computer | `levoire.log` in the data folder: the version, how many books each search found, then warnings and errors from the program and its graphics libraries. They can hold the paths of your folders and books, and the names of the pages inside. Each launch starts the file over |
 
-| Platform | Config folder | Data folder |
-|---|---|---|
-| Linux | `~/.config/Colony/Levoire/` | `~/.local/share/Colony/Levoire/` |
-| Windows | `%LOCALAPPDATA%\Colony\Levoire\` | the same |
-| macOS | `~/Library/Application Support/Colony/Levoire/` | the same |
+| Platform | Config folder | Data folder | Cache folder |
+|---|---|---|---|
+| Linux | `~/.config/Colony/Levoire/` | `~/.local/share/Colony/Levoire/` | `~/.cache/Colony/Levoire/` |
+| Windows | `%LOCALAPPDATA%\Colony\Levoire\` | the same | `cache\` inside it |
+| macOS | `~/Library/Application Support/Colony/Levoire/` | the same | `~/Library/Caches/Colony/Levoire/` |
 
-The About category of Preferences shows both paths. Delete the preferences file
+On Linux and macOS, a lock and a socket in the session's temporary folder let a
+second launch hand its file to the first.
+
+The About category of Preferences shows the paths. Delete the preferences file
 to go back to the defaults.
 
 This program will not transfer any information to other networked systems

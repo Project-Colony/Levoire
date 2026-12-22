@@ -1,12 +1,28 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+mod archive;
+mod buttons;
 mod i18n;
+mod library;
 mod logging;
+mod motion;
+mod picture;
+mod platform;
 mod preferences;
+mod reader;
+mod reading;
+mod shelves;
+mod single_instance;
+mod tab_order;
+mod wording;
 
 use i18n::t_with;
+use iced::Size;
+use single_instance::{Claim, Request};
+use std::cell::Cell;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The program's name: a proper noun, the same in every language, and the
@@ -17,13 +33,16 @@ pub const NAME: &str = "Levoire";
 #[derive(Debug, PartialEq)]
 enum Cli {
     Window,
+    /// The window, with this book open.
+    Open(PathBuf),
     Version,
     Help,
     Unknown(String),
 }
 
 /// Reads the first argument after the program name; there is nothing to
-/// combine it with.
+/// combine it with. A file manager can give several files: the first one is
+/// opened.
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Cli {
     let Some(arg) = args.next() else {
         return Cli::Window;
@@ -31,7 +50,11 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Cli {
     match arg.to_str() {
         Some("-V" | "--version") => Cli::Version,
         Some("-h" | "--help") => Cli::Help,
-        _ => Cli::Unknown(arg.to_string_lossy().into_owned()),
+        // A name that is not text cannot be an option.
+        Some(option) if option.is_empty() || option.starts_with('-') => {
+            Cli::Unknown(option.to_string())
+        }
+        _ => Cli::Open(arg.into()),
     }
 }
 
@@ -50,11 +73,12 @@ fn main() -> ExitCode {
     // display and leave nothing on the disk.
     let cli = parse_args(std::env::args_os().skip(1));
     #[cfg(windows)]
-    if cli != Cli::Window {
+    if !matches!(cli, Cli::Window | Cli::Open(_)) {
         attach_parent_console();
     }
-    match cli {
-        Cli::Window => {}
+    let request = match cli {
+        Cli::Window => Request::Show,
+        Cli::Open(path) => Request::Open(path),
         Cli::Version => {
             println!("{VERSION_LINE}");
             return ExitCode::SUCCESS;
@@ -71,8 +95,18 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(2);
         }
+    };
+
+    if !has_display() {
+        eprintln!("{}", t_with("no_display", &[("name", NAME)]));
+        return ExitCode::FAILURE;
     }
 
+    // Before the log, which belongs to the one that is already open.
+    let requests = match single_instance::claim(&request) {
+        Claim::First(requests) => Cell::new(requests),
+        Claim::Sent => return ExitCode::SUCCESS,
+    };
     logging::init();
     tracing::info!("{VERSION_LINE}");
 
@@ -81,13 +115,29 @@ fn main() -> ExitCode {
     let result = colony_ui::fonts::BYTES
         .into_iter()
         .fold(
-            iced::application(app::App::boot, app::App::update, app::App::view),
+            iced::application(
+                move || app::App::boot(&request, requests.take()),
+                app::App::update,
+                app::App::view,
+            ),
             |application, font| application.font(font),
         )
-        .title(NAME)
+        .title(app::App::title)
         .theme(app::App::theme)
         .subscription(app::App::subscription)
         .default_font(colony_ui::ui_font())
+        .window(iced::window::Settings {
+            size: Size::new(1160.0, 760.0),
+            min_size: Some(Size::new(320.0, 280.0)),
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "levoire".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        // The place in the book is saved first.
+        .exit_on_close_request(false)
         .run();
 
     match result {
@@ -97,6 +147,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Without a desktop, iced ends with a panic instead of an error.
+fn has_display() -> bool {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .into_iter()
+            .any(is_set)
 }
 
 /// A windowed build starts with no console, so the text of `--version`,
@@ -137,8 +196,8 @@ mod tests {
         assert_eq!(parse(&["-h"]), Cli::Help);
         assert_eq!(parse(&["--nope"]), Cli::Unknown("--nope".into()));
         assert_eq!(
-            parse(&["file.txt", "--version"]),
-            Cli::Unknown("file.txt".into())
+            parse(&["a/b.cbz", "--version"]),
+            Cli::Open("a/b.cbz".into())
         );
         assert_eq!(parse(&[""]), Cli::Unknown(String::new()));
     }

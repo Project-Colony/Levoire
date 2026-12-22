@@ -1,0 +1,438 @@
+//! What comes over the page from its edges, and leaves with the pointer.
+
+use super::draw::{QUIET_WORDS, WORDS, failed_pages, page_view};
+use super::{Action, FIELD, Message, Panel, Reader, Stage, Zoom};
+use crate::buttons::{self, Shown};
+use crate::i18n::{t, t_with};
+use crate::library::Library;
+use crate::reader::{Direction, Fit, Mode, Reading};
+use crate::wording;
+use colony_ui::Typography;
+use colony_ui::theme::Palette;
+use iced::time::Instant;
+use iced::widget::{
+    Column, button, column, container, pin, row, scrollable, space, stack, text, text_input,
+};
+use iced::{Center, Element, Fill, Length, Padding};
+
+const BACK: &str = "\u{f060}";
+const LESS: &str = "\u{f068}";
+const MORE: &str = "\u{f067}";
+const PREVIOUS: &str = "\u{f053}";
+const NEXT: &str = "\u{f054}";
+const BOOKMARK: &str = "\u{f02e}";
+const LIST: &str = "\u{f03a}";
+const WHOLE_SCREEN: &str = "\u{f0293}";
+const REMOVE: &str = "\u{f00d}";
+
+/// The open book with what is over it.
+pub fn view<'a>(
+    reader: &'a Reader,
+    library: &'a Library,
+    typo: Typography,
+    now: Instant,
+) -> Element<'a, Message> {
+    let page = page_view(reader, library, typo, now);
+    if !reader.is_whole() || reader.whole.is_moving(now) {
+        return page;
+    }
+    let mut layers = stack![page];
+    if let Stage::Failed(error) = &reader.stage {
+        let title = wording::full_name(reader.series(library), reader.book());
+        let back = buttons::secondary(&typo, t("offer_shelves"), Message::Do(Action::Close));
+        let card = failure(title, error.message(), &typo).push(
+            row![retry(&typo), back]
+                .spacing(10)
+                .wrap()
+                .vertical_spacing(8)
+                .align_x(Center),
+        );
+        return layers
+            .push(container(card).center(Fill).padding(24))
+            .width(Fill)
+            .height(Fill)
+            .into();
+    }
+    for (bounds, number, error) in failed_pages(reader) {
+        let title = t_with("reading_page", &[("page", &number.to_string())]);
+        let words = failure(title, error.message(), &typo).push(retry(&typo));
+        let words = container(words)
+            .center(Fill)
+            .padding(12)
+            .clip(true)
+            .width(bounds.width)
+            .height(bounds.height);
+        layers = layers.push(pin(words).x(bounds.x).y(bounds.y));
+    }
+    let shown = reader.controls.value(now);
+    let margin = if shown > 0.0 { 124.0 } else { 54.0 };
+    if shown > 0.0 {
+        layers = layers
+            .push(top_bar(reader, library, &typo, shown))
+            .push(bottom_bar(reader, &typo, shown));
+    }
+    let is_strip = reader.mode() == Some(Mode::Strip);
+    let mut messages = column![].spacing(8).align_x(Center);
+    let mut margin = margin;
+    if let Some(word) = &reader.word {
+        messages = messages.push(word_card(word, &typo));
+    }
+    if let Some(panel) = &reader.panel {
+        messages = messages.push(self::panel(reader, panel, &typo));
+    } else if let Some(forward) = reader.offer {
+        // A strip leaves a space at its end: the offer is written there, unless
+        // the controls hide it.
+        let is_in_space = forward && is_strip && shown == 0.0;
+        if is_in_space {
+            margin = reader.size.height / 12.0;
+        }
+        messages = messages.push(offer(reader, library, forward, is_in_space, &typo));
+    }
+    layers
+        .push(at_the_bottom(messages.into(), margin))
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// What went wrong, in the dark around the pages.
+fn failure<'a>(title: String, reason: String, typo: &Typography) -> Column<'a, Message> {
+    let title = text(title)
+        .size(typo.sz(17))
+        .font(typo.bold)
+        .color(WORDS)
+        .center();
+    let reason = text(reason)
+        .size(typo.sz(14))
+        .font(typo.regular)
+        .color(WORDS)
+        .center();
+    column![title, reason, space().height(4)]
+        .spacing(10)
+        .align_x(Center)
+        .max_width(520.0 * typo.scale)
+}
+
+fn retry<'a>(typo: &Typography) -> Element<'a, Message> {
+    buttons::primary(typo, t("reading_retry"), Message::Do(Action::Retry))
+}
+
+fn word_card<'a>(word: &'a super::Word, typo: &Typography) -> Element<'a, Message> {
+    let text = text(&word.text).size(typo.sz(13)).font(typo.regular);
+    let button = word
+        .button
+        .as_ref()
+        .map(|(key, action)| buttons::choice(typo, t(key), true, Message::Do(action.clone()), 1.0));
+    container(row![text].push(button).spacing(14).align_y(Center))
+        .padding([8, 14])
+        .max_width(560.0 * typo.scale)
+        .style(|_| buttons::card(1.0))
+        .into()
+}
+
+fn at_the_bottom<'a>(content: Element<'a, Message>, margin: f32) -> Element<'a, Message> {
+    container(content)
+        .align_x(Center)
+        .align_bottom(Fill)
+        .width(Fill)
+        .padding(iced::Padding::from([12, 16]).bottom(margin))
+        .into()
+}
+
+fn top_bar<'a>(
+    reader: &'a Reader,
+    library: &'a Library,
+    typo: &Typography,
+    shown: Shown,
+) -> Element<'a, Message> {
+    let back = buttons::glyph_and_word(
+        typo,
+        BACK,
+        t("reading_back"),
+        Message::Do(Action::Close),
+        shown,
+    );
+    let (book, _) = reader.chapter_in_the_middle();
+    let name = wording::full_name(reader.series(library), book);
+    let room = (reader.size.width - 290.0 * typo.scale).max(80.0);
+    let fits = |name: &String| wording::width(name, typo.sz(13), typo.bold) <= room;
+    // The number says more than the start of the name of the series.
+    let title = [name.clone(), wording::name(book), wording::short_name(book)]
+        .into_iter()
+        .find(fits)
+        .unwrap_or_else(|| wording::fitted(&name, typo.sz(13), typo.bold, room));
+    let title = text(title).size(typo.sz(13)).font(typo.bold);
+    let chapter = |forward, glyph, name: &'static str| {
+        let is_there = library.around(reader.book.id, forward).0.is_some();
+        let go = Message::Do(Action::Chapter(forward));
+        is_there.then(|| buttons::glyph(typo, glyph, t(name), false, go, shown))
+    };
+    let bar = row![back]
+        .push(chapter(false, PREVIOUS, "control_previous"))
+        .push(title)
+        .push(chapter(true, NEXT, "control_next"))
+        .push(space().width(6))
+        .spacing(10)
+        .align_y(Center);
+    container(
+        container(bar)
+            .padding(5)
+            .style(move |_| buttons::card(shown)),
+    )
+    .padding(14)
+    .into()
+}
+
+fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'a, Message> {
+    let Some(reading) = reader.reading() else {
+        return space().into();
+    };
+    let does = Message::Do;
+    let choice =
+        |label, selected, action| buttons::choice(typo, t(label), selected, does(action), shown);
+    let glyph = |glyph, name, selected, action| {
+        buttons::glyph(typo, glyph, t(name), selected, does(action), shown)
+    };
+    let is_page = reading.mode() == Mode::Page;
+
+    let mode = row![
+        choice("control_pages", is_page, Action::SetMode(Mode::Page)),
+        choice("control_strip", !is_page, Action::SetMode(Mode::Strip)),
+    ]
+    .spacing(2);
+    let whole = if is_page {
+        "control_whole_page"
+    } else {
+        "control_column"
+    };
+    let fit = row![
+        choice(whole, reading.fit() == Fit::Page, Action::SetFit(Fit::Page)),
+        choice(
+            "control_width",
+            reading.fit() == Fit::Width,
+            Action::SetFit(Fit::Width)
+        ),
+    ]
+    .spacing(2);
+    let percent = format!("{:.0} %", reading.zoom() * 100.0);
+    let zoom = row![
+        glyph(LESS, "control_smaller", false, Action::Zoom(Zoom::Out)),
+        buttons::choice(
+            typo,
+            &percent,
+            false,
+            does(Action::Zoom(Zoom::Usual)),
+            shown
+        ),
+        glyph(MORE, "control_larger", false, Action::Zoom(Zoom::In)),
+    ]
+    .spacing(2)
+    .align_y(Center);
+    let toward = |label, direction| {
+        let is_chosen = reading.direction() == direction;
+        choice(label, is_chosen, Action::SetDirection(direction))
+    };
+    let direction = is_page.then(|| {
+        row![
+            toward("control_left_to_right", Direction::LeftToRight),
+            toward("control_right_to_left", Direction::RightToLeft),
+        ]
+        .spacing(2)
+    });
+    let (page, count) = reader.page_numbers().unwrap_or_default();
+    let numbers = buttons::choice(
+        typo,
+        &format!("{page} / {count}"),
+        matches!(reader.panel, Some(Panel::GoTo(_))),
+        does(Action::Show(Panel::GoTo(String::new()))),
+        shown,
+    );
+    let last = row![
+        numbers,
+        glyph(
+            BOOKMARK,
+            "control_bookmark",
+            reader.bookmark_here().is_some(),
+            Action::ToggleBookmark
+        ),
+        glyph(
+            LIST,
+            "control_bookmarks",
+            reader.panel == Some(Panel::Bookmarks),
+            Action::Show(Panel::Bookmarks)
+        ),
+        glyph(
+            WHOLE_SCREEN,
+            "control_fullscreen",
+            false,
+            Action::Fullscreen
+        ),
+    ]
+    .spacing(2)
+    .align_y(Center);
+
+    let bar = row![mode]
+        .push(direction)
+        .push(fit)
+        .push(zoom)
+        .push(last)
+        .spacing(14)
+        .align_y(Center);
+    let bar = container(bar.wrap().vertical_spacing(4))
+        .padding(6)
+        .style(move |_| buttons::card(shown));
+    // The number of the page shows between the bar and the line under it.
+    at_the_bottom(bar.into(), if is_page { 54.0 } else { 20.0 })
+}
+
+fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element<'a, Message> {
+    let title = |key: &str| text(t(key)).size(typo.sz(13)).font(typo.bold);
+    let field = |hint: &str, value: &str, width: f32| {
+        text_input(hint, value)
+            .id(FIELD)
+            .on_input(Message::Typed)
+            .on_submit(Message::Submit)
+            .size(typo.sz(13))
+            .font(typo.regular)
+            .padding([7, 10])
+            .width(width * typo.scale)
+            .style(buttons::field_style)
+    };
+    let content: Element<'a, Message> = match panel {
+        Panel::GoTo(value) => {
+            let count = reader.reading().map_or(0, Reading::page_count).to_string();
+            let hint = t_with("panel_go_to_hint", &[("count", &count)]);
+            row![title("panel_go_to"), field(&hint, value, 130.0)]
+                .spacing(12)
+                .align_y(Center)
+                .into()
+        }
+        Panel::Note { note, .. } => row![
+            title("panel_note"),
+            field(t("panel_note_hint"), note, 260.0)
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .wrap()
+        .vertical_spacing(8)
+        .into(),
+        Panel::Bookmarks => bookmarks(reader, typo),
+    };
+    container(content)
+        .padding(12)
+        .max_width(460.0 * typo.scale)
+        .style(|_| buttons::card(1.0))
+        .into()
+}
+
+fn bookmarks<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> {
+    let quiet = |words: String| {
+        text(words)
+            .size(typo.sz(12))
+            .font(typo.regular)
+            .color(Palette::TEXT_MUTED())
+    };
+    if reader.bookmarks.is_empty() {
+        return quiet(t("panel_no_bookmarks").to_string()).into();
+    }
+    let lines = reader.bookmarks.iter().map(|bookmark| {
+        let position = bookmark.place.position;
+        let page = (position.page + 1).to_string();
+        let name = t_with("reading_page", &[("page", &page)]);
+        let mut words = column![text(name).size(typo.sz(13)).font(typo.regular)].spacing(2);
+        if !bookmark.note.is_empty() {
+            words = words.push(quiet(bookmark.note.clone()));
+        }
+        let go = button(words.width(Fill))
+            .on_press(Message::Do(Action::GoTo(position)))
+            .padding([6, 10])
+            .style(|_, status| button::Style {
+                background: match status {
+                    button::Status::Hovered | button::Status::Pressed => {
+                        Some(Palette::BG_CARD_HOVER().into())
+                    }
+                    _ => None,
+                },
+                text_color: Palette::TEXT_PRIMARY(),
+                border: iced::Border::default().rounded(8),
+                ..button::Style::default()
+            });
+        let remove = buttons::glyph(
+            typo,
+            REMOVE,
+            t("panel_remove_bookmark"),
+            false,
+            Message::Do(Action::RemoveBookmark(bookmark.id)),
+            1.0,
+        );
+        row![go, remove].spacing(4).align_y(Center).into()
+    });
+    // The scrollbar is over the right edge.
+    let list = Column::with_children(lines)
+        .spacing(2)
+        .padding(Padding::ZERO.right(12));
+    let height = (reader.size.height * 0.5).max(80.0);
+    column![
+        container(text(t("panel_bookmarks")).size(typo.sz(13)).font(typo.bold))
+            .padding(Padding::ZERO.left(10)),
+        container(scrollable(list).height(Length::Shrink)).max_height(height),
+    ]
+    .spacing(8)
+    .width(340.0 * typo.scale)
+    .into()
+}
+
+/// At one end of a book: what comes next. `is_in_space` writes it straight on
+/// the dark, in the space at the end of a strip.
+fn offer<'a>(
+    reader: &'a Reader,
+    library: &'a Library,
+    forward: bool,
+    is_in_space: bool,
+    typo: &Typography,
+) -> Element<'a, Message> {
+    let words = |words: String| text(words).font(typo.regular).size(typo.sz(13)).center();
+    let quiet = |line: String| {
+        let color = is_in_space.then_some(QUIET_WORDS);
+        words(line).color_maybe(color)
+    };
+    let (book, left_out) = library.around(reader.book.id, forward);
+    let mut content = column![].spacing(10).align_x(Center);
+    if forward {
+        let read = t_with(
+            "reading_chapter_read",
+            &[("chapter", &wording::name(reader.book()))],
+        );
+        content = content.push(quiet(read));
+        if book.is_none() || left_out.is_some() {
+            let is_alone = reader.is_alone(library);
+            let next = words(super::words_about_next(None, left_out, is_alone));
+            content = content.push(if is_in_space {
+                next.size(typo.sz(18)).font(typo.bold).color(WORDS)
+            } else {
+                next
+            });
+        }
+    }
+    let button = match book {
+        Some(book) => buttons::primary(
+            typo,
+            &t_with(
+                if forward {
+                    "offer_next"
+                } else {
+                    "offer_previous"
+                },
+                &[("chapter", &wording::lowercase_first(&wording::name(book)))],
+            ),
+            Message::Do(Action::Chapter(forward)),
+        ),
+        None => buttons::primary(typo, t("offer_shelves"), Message::Do(Action::Close)),
+    };
+    let content = container(content.push(button)).max_width(420.0 * typo.scale);
+    if is_in_space {
+        content.into()
+    } else {
+        content.padding(16).style(|_| buttons::card(1.0)).into()
+    }
+}

@@ -1,0 +1,992 @@
+//! The window: its state, what each message does, and how it is drawn.
+
+mod keys;
+#[cfg(test)]
+mod pictures;
+mod sheet;
+#[cfg(test)]
+mod tests;
+mod undo;
+mod view;
+
+pub use sheet::{Sheet, SheetAction};
+
+use crate::i18n::{self, t, t_with};
+use crate::library::{
+    Book, BookId, Command, Event as LibraryEvent, Librarian, Library, Place, Places, Presence,
+    Progress, SeriesChoice,
+};
+use crate::platform;
+use crate::preferences::{self, Language, Prefs};
+use crate::reading::{self, Action, Desk, Reader};
+use crate::shelves::{self, FootKind, Shelves, Spot, Target};
+use crate::single_instance::{Request, Requests};
+use crate::wording;
+use colony_ui::preferences::Change;
+use colony_ui::theme::{active_palette, effective_accent};
+use iced::futures::StreamExt;
+use iced::time::{Duration, Instant};
+use iced::widget::operation;
+use iced::{Element, Event, Size, Subscription, Task, Theme, event, keyboard, window};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use undo::{Given, Undo};
+
+/// From this width, the open book stays beside the shelves.
+const WIDE: f32 = 980.0;
+/// Its share of the window there, and the space around its page.
+const BESIDE: f32 = 0.326;
+const WIDEST_BESIDE: f32 = 640.0;
+const AROUND_PAGE: f32 = 0.159;
+/// How long a word about something done stays.
+const NOTICE_STAYS: Duration = Duration::from_secs(7);
+const TICK: Duration = Duration::from_millis(250);
+/// The field of the search.
+pub const SEARCH: &str = "search";
+
+/// What to show at the bottom of the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub words: String,
+    /// It stays until it is closed.
+    pub is_bad: bool,
+    pub can_undo: bool,
+    since: Instant,
+}
+
+pub struct App {
+    prefs: Prefs,
+    /// Where preferences are saved. `None` keeps them in memory: in the tests,
+    /// and on a system without a configuration folder.
+    prefs_path: Option<PathBuf>,
+    preferences_open: bool,
+    /// The selected Preferences category, an index into the category list.
+    category: usize,
+    /// The open sections of the Preferences page, by key.
+    expanded: HashSet<String>,
+
+    librarian: Option<Librarian>,
+    /// The first list of books has come.
+    knows_library: bool,
+    shelves: Shelves,
+    reader: Option<Reader>,
+    sheet: Option<Sheet>,
+    notice: Option<Notice>,
+    /// What was dismissed of the trouble with the folders.
+    hidden_trouble: Option<String>,
+    /// A button has the keyboard, and not the books.
+    is_on_button: bool,
+    /// What can be taken back, the last one at the end.
+    undo: Vec<Undo>,
+    /// The book opened elsewhere than at its place, and where.
+    left_place: Option<(BookId, Place)>,
+
+    window: Option<window::Id>,
+    size: Size,
+    scale: f32,
+    fullscreen: bool,
+    now: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// Sent by the program's name, by the page's Close button and by Escape.
+    TogglePreferences,
+    Category(usize),
+    ToggleSection(&'static str),
+    Preference(Change),
+    Language(Language),
+    ScrollPreferences(f32),
+
+    Window(window::Id, window::Event),
+    Scale(f32),
+    Key(keyboard::Event),
+    Frame(Instant),
+    Tick(Instant),
+    /// The session ends.
+    Terminate,
+
+    Library(LibraryEvent),
+    Request(Request),
+    Shelves(shelves::Message),
+    Reading(reading::Message),
+    Sheet(SheetAction),
+
+    PickFolder,
+    PickFile,
+    /// `None` when nothing was chosen.
+    FolderPicked(Option<PathBuf>),
+    FilePicked(Option<PathBuf>),
+    RemoveFolder(PathBuf),
+    Refresh,
+    ClearCovers,
+
+    Search(String),
+    OpenSearch,
+    CloseSearch,
+    /// Enter in the field of the search.
+    OpenFocused,
+    AllShelves,
+
+    Undo,
+    DismissNotice,
+    DismissTrouble,
+    /// Whether a button has the keyboard.
+    OnButton(bool),
+}
+
+impl App {
+    /// The window without its library: for the tests, and what `boot` starts
+    /// from.
+    fn new(prefs: Prefs, prefs_path: Option<PathBuf>, librarian: Option<Librarian>) -> Self {
+        // Before any text is made.
+        prefs.apply();
+        Self {
+            prefs,
+            prefs_path,
+            preferences_open: false,
+            category: 0,
+            expanded: HashSet::new(),
+            librarian,
+            knows_library: false,
+            shelves: Shelves::default(),
+            reader: None,
+            sheet: None,
+            notice: None,
+            hidden_trouble: None,
+            is_on_button: false,
+            undo: Vec::new(),
+            left_place: None,
+            window: None,
+            size: Size::ZERO,
+            scale: 1.0,
+            fullscreen: false,
+            now: Instant::now(),
+        }
+    }
+
+    /// The state at launch, with the saved preferences in effect before the
+    /// first frame is drawn.
+    pub fn boot(request: &Request, requests: Option<Requests>) -> (Self, Task<Message>) {
+        let prefs_path = preferences::file_path();
+        let loaded = prefs_path
+            .as_deref()
+            .map_or(Ok(Prefs::default()), preferences::load);
+        let (prefs, prefs_error) = match loaded {
+            Ok(prefs) => (prefs, None),
+            Err(error) => (Prefs::default(), Some(error)),
+        };
+        let (librarian, events, places_error) = match Places::usual() {
+            Ok(places) => {
+                let (librarian, events) = Librarian::start(places);
+                (Some(librarian), Task::run(events, Message::Library), None)
+            }
+            Err(error) => (None, Task::none(), Some(error)),
+        };
+
+        let mut app = Self::new(prefs, prefs_path, librarian);
+        if let Some(error) = prefs_error {
+            tracing::warn!("cannot read the preferences: {error}");
+            app.warn(t_with("preferences_load_failed", &[("error", &error)]));
+        }
+        if let Some(error) = places_error {
+            tracing::error!("no folder for the library: {error}");
+            app.warn(t_with(
+                "library_unavailable",
+                &[("reason", &error.to_string())],
+            ));
+        }
+        app.send(Command::SetFolders(app.prefs.folders.clone()));
+        if let Request::Open(path) = request {
+            app.send(Command::Open(path.clone()));
+        }
+        let requests = match requests {
+            Some(requests) => Task::run(asked(requests), Message::Request),
+            None => Task::none(),
+        };
+        (app, Task::batch([events, requests]))
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(librarian) = &self.librarian {
+            librarian.send(command);
+        }
+    }
+
+    fn library(&self) -> &Library {
+        self.shelves.library()
+    }
+
+    /// Does something with the open book, if there is one.
+    fn with_reader(
+        &mut self,
+        act: impl FnOnce(&mut Reader, &Desk<'_>) -> Task<reading::Message>,
+    ) -> Task<Message> {
+        let Some(reader) = &mut self.reader else {
+            return Task::none();
+        };
+        let send = |command| {
+            if let Some(librarian) = &self.librarian {
+                librarian.send(command);
+            }
+        };
+        let desk = Desk {
+            library: self.shelves.library(),
+            send: &send,
+            now: self.now,
+        };
+        act(reader, &desk).map(Message::Reading)
+    }
+
+    fn is_reading(&self) -> bool {
+        self.reader.as_ref().is_some_and(Reader::is_whole)
+    }
+
+    // What is said at the bottom of the window.
+
+    fn say(&mut self, words: String, can_undo: bool) {
+        self.notice = Some(Notice {
+            words,
+            is_bad: false,
+            can_undo,
+            since: self.now,
+        });
+    }
+
+    fn warn(&mut self, words: String) {
+        self.notice = Some(Notice {
+            words,
+            is_bad: true,
+            can_undo: false,
+            since: self.now,
+        });
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        if !matches!(message, Message::Frame(_) | Message::Tick(_)) {
+            self.now = Instant::now();
+        }
+        match message {
+            Message::TogglePreferences => {
+                self.preferences_open = !self.preferences_open;
+                self.category = 0;
+                self.expanded.clear();
+                Task::none()
+            }
+            Message::Category(index) => {
+                self.category = index;
+                Task::none()
+            }
+            Message::ToggleSection(key) => {
+                if !self.expanded.remove(key) {
+                    self.expanded.insert(key.to_string());
+                }
+                Task::none()
+            }
+            Message::Preference(change) => {
+                self.prefs.standard.update(change);
+                if matches!(change, Change::Theme { .. }) {
+                    self.say(t("theme_applied").to_string(), false);
+                }
+                self.save_preferences();
+                self.arrange()
+            }
+            Message::Language(language) => {
+                self.prefs.language = language;
+                i18n::set_locale(language.locale());
+                self.save_preferences();
+                self.arrange()
+            }
+            Message::ScrollPreferences(distance) => view::scroll_preferences(distance),
+
+            Message::Window(id, event) => self.window_event(id, event),
+            Message::Scale(scale) => {
+                self.scale = scale;
+                self.arrange()
+            }
+            Message::Key(event) => self.key(event),
+            Message::Frame(now) => self.frame(now),
+            Message::Tick(now) => self.tick(now),
+            Message::Terminate => self.close(),
+
+            Message::Library(event) => self.library_event(event),
+            Message::Request(request) => {
+                if let Request::Open(path) = request {
+                    self.send(Command::Open(path));
+                }
+                self.window.map_or_else(Task::none, come_to_front)
+            }
+            Message::Shelves(message) => self.shelves_message(message),
+            Message::Reading(message) => self.reading_message(message),
+            Message::Sheet(action) => self.sheet_action(action),
+
+            Message::PickFolder => Task::perform(platform::pick_folder(), Message::FolderPicked),
+            Message::PickFile => Task::perform(platform::pick_file(), Message::FilePicked),
+            Message::FolderPicked(folder) => {
+                if let Some(folder) = folder {
+                    self.add_folder(folder);
+                }
+                Task::none()
+            }
+            Message::FilePicked(file) => {
+                if let Some(file) = file {
+                    self.send(Command::Open(file));
+                }
+                Task::none()
+            }
+            Message::RemoveFolder(folder) => {
+                let folders = &mut self.prefs.folders;
+                if let Some(rank) = folders.iter().position(|known| *known == folder) {
+                    folders.remove(rank);
+                    self.folders_changed();
+                    let name = folder.file_name().unwrap_or(folder.as_os_str());
+                    let name = name.to_string_lossy();
+                    let words = t_with("folder_removed", &[("folder", &name)]);
+                    self.done(Undo::Folder(rank, folder.clone()), words);
+                }
+                Task::none()
+            }
+            Message::Refresh => {
+                self.send(Command::Refresh);
+                self.say(t("empty_searching").to_string(), false);
+                Task::none()
+            }
+            Message::ClearCovers => {
+                self.send(Command::ClearCovers);
+                self.say(t("covers_cleared").to_string(), false);
+                Task::none()
+            }
+
+            Message::OpenSearch => self.search(String::new()),
+            Message::Search(query) => self.shelves.set_query(Some(query)).map(Message::Shelves),
+            Message::CloseSearch => self.shelves.set_query(None).map(Message::Shelves),
+            Message::OpenFocused => match self.shelves.focus().cloned() {
+                Some(spot) => self.open_from_shelf(&spot),
+                None => Task::none(),
+            },
+            Message::AllShelves => self.shelves.open_series(None).map(Message::Shelves),
+
+            Message::Undo => self.undo(),
+            Message::DismissNotice => {
+                self.notice = None;
+                Task::none()
+            }
+            Message::DismissTrouble => {
+                self.hidden_trouble = view::trouble(self);
+                self.arrange()
+            }
+            Message::OnButton(is_on_button) => {
+                self.is_on_button = is_on_button;
+                Task::none()
+            }
+        }
+    }
+
+    // The window itself.
+
+    fn window_event(&mut self, id: window::Id, event: window::Event) -> Task<Message> {
+        match event {
+            window::Event::Opened { size, .. } => {
+                self.window = Some(id);
+                self.size = size;
+                Task::batch([self.arrange(), window::scale_factor(id).map(Message::Scale)])
+            }
+            window::Event::Resized(size) => {
+                self.size = size;
+                // A wider window can have room for the open book again.
+                Task::batch([self.arrange(), self.fill_beside()])
+            }
+            window::Event::Rescaled(scale) => {
+                self.scale = scale;
+                self.arrange()
+            }
+            window::Event::Unfocused => self.with_reader(|reader, desk| {
+                reader.save(desk);
+                Task::none()
+            }),
+            window::Event::CloseRequested => self.close(),
+            window::Event::FileDropped(path) => {
+                if path.is_dir() {
+                    self.add_folder(path);
+                } else {
+                    self.send(Command::Open(path));
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Saves what is left to save, then ends the program.
+    fn close(&mut self) -> Task<Message> {
+        let _ = self.with_reader(|reader, desk| {
+            reader.save(desk);
+            Task::none()
+        });
+        if let Some(librarian) = &self.librarian {
+            librarian.close();
+        }
+        iced::exit()
+    }
+
+    /// Gives the shelves and the open book their place, after anything that
+    /// changes it.
+    fn arrange(&mut self) -> Task<Message> {
+        if self.size == Size::ZERO {
+            return Task::none();
+        }
+        let beside = self.beside();
+        let shelves = Size::new(self.size.width - beside, self.size.height);
+        let header = view::header_height(self);
+        // The size of the text or the colours can have changed, not only the
+        // room.
+        let shelves = Task::batch([
+            self.shelves.set_room(shelves, header),
+            self.shelves.arrange(),
+        ])
+        .map(Message::Shelves);
+        Task::batch([shelves, self.place_reader()])
+    }
+
+    /// The width of the open book beside the shelves.
+    fn beside(&self) -> f32 {
+        if self.reader.is_some() && self.size.width >= WIDE {
+            (self.size.width * BESIDE).min(WIDEST_BESIDE).round()
+        } else {
+            0.0
+        }
+    }
+
+    /// The width of the open book now, which changes while it opens.
+    fn reader_width(&self) -> f32 {
+        let beside = self.beside();
+        let whole = self
+            .reader
+            .as_ref()
+            .map_or(0.0, |reader| reader.whole_share(self.now));
+        (beside + (self.size.width - beside) * whole).round()
+    }
+
+    fn place_reader(&mut self) -> Task<Message> {
+        let width = self.reader_width();
+        let size = Size::new(width, self.size.height);
+        let (now, scale) = (self.now, self.scale);
+        self.with_reader(|reader, _| {
+            let whole = reader.whole_share(now);
+            let settled = if reader.is_whole() {
+                whole >= 1.0
+            } else {
+                whole <= 0.0
+            };
+            let inset = (width * AROUND_PAGE * (1.0 - whole)).round();
+            reader.place(size, inset, scale, settled && width > 0.0)
+        })
+    }
+
+    fn is_moving(&self) -> bool {
+        self.shelves.is_moving(self.now)
+            || self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.is_moving(self.now))
+    }
+
+    /// Whether time alone changes something. A window at rest is not drawn
+    /// again.
+    fn is_waiting(&self) -> bool {
+        let is_leaving = |reader: &Reader| !reader.is_whole() && self.beside() == 0.0;
+        self.notice.as_ref().is_some_and(|notice| !notice.is_bad)
+            || self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.is_waiting(self.now) || is_leaving(reader))
+    }
+
+    fn frame(&mut self, now: Instant) -> Task<Message> {
+        self.now = now;
+        self.shelves.frame(now);
+        let read = self.with_reader(|reader, desk| reader.frame(desk));
+        let place = self.place_reader();
+        let is_away = |reader: &Reader| !reader.is_whole() && reader.whole_share(now) <= 0.0;
+        if self.beside() == 0.0 && self.reader.as_ref().is_some_and(is_away) {
+            self.reader = None;
+        }
+        Task::batch([read, place])
+    }
+
+    fn tick(&mut self, now: Instant) -> Task<Message> {
+        self.now = now;
+        let is_old = |notice: &Notice| {
+            !notice.is_bad && now.saturating_duration_since(notice.since) > NOTICE_STAYS
+        };
+        if self.notice.as_ref().is_some_and(is_old) {
+            self.notice = None;
+        }
+        // Without frames, nobody else looks whether the book is closed.
+        let placed = if self.is_moving() {
+            Task::none()
+        } else {
+            self.frame(now)
+        };
+        Task::batch([placed, self.with_reader(|reader, desk| reader.tick(desk))])
+    }
+
+    // The library.
+
+    fn library_event(&mut self, event: LibraryEvent) -> Task<Message> {
+        match event {
+            LibraryEvent::Library(library) => {
+                self.knows_library = true;
+                let shelves = self.shelves.set_library(library).map(Message::Shelves);
+                // A folder that comes or goes changes the header.
+                let room = Size::new(self.size.width - self.beside(), self.size.height);
+                let header = view::header_height(self);
+                let header = self.shelves.set_room(room, header).map(Message::Shelves);
+                if let Some(sheet) = &self.sheet
+                    && self.library().find(sheet.book).is_none()
+                {
+                    self.sheet = None;
+                }
+                if let Some(reader) = &mut self.reader {
+                    reader.set_library(self.shelves.library());
+                }
+                Task::batch([shelves, header, self.fill_beside()])
+            }
+            LibraryEvent::Opened { book, choice } => {
+                // The library knows its number in the series.
+                let known = self.library().find(book.id);
+                let (book, choice) = known.map_or((*book, choice), |(series, index)| {
+                    (series.books[index].clone(), series.choice)
+                });
+                self.open(book, choice, None)
+            }
+            LibraryEvent::NotOpened { path, error } => {
+                self.warn(format!(
+                    "{}\n{}",
+                    path.file_name().unwrap_or(path.as_os_str()).display(),
+                    error.message()
+                ));
+                Task::none()
+            }
+            LibraryEvent::Bookmarks {
+                book,
+                bookmarks,
+                added,
+            } => {
+                if let Some(sheet) = &mut self.sheet
+                    && sheet.book == book
+                {
+                    sheet.bookmarks.clone_from(&bookmarks);
+                }
+                self.with_reader(|reader, _| reader.set_bookmarks(book, bookmarks, added))
+            }
+            LibraryEvent::Refreshed(new) => {
+                let words = match new {
+                    0 => t("found_nothing").to_string(),
+                    new => wording::counted("found_new", new),
+                };
+                self.say(words, false);
+                Task::none()
+            }
+            LibraryEvent::Store(problem) => {
+                self.warn(problem.message());
+                Task::none()
+            }
+            LibraryEvent::NotSaved(reason) => {
+                self.warn(t_with("library_not_saved", &[("reason", &reason)]));
+                Task::none()
+            }
+        }
+    }
+
+    fn add_folder(&mut self, folder: PathBuf) {
+        // Inside another one, its books are already there.
+        if self
+            .prefs
+            .folders
+            .iter()
+            .any(|known| folder.starts_with(known))
+        {
+            self.say(t("folder_known").to_string(), false);
+            return;
+        }
+        self.prefs
+            .folders
+            .retain(|known| !known.starts_with(&folder));
+        self.prefs.folders.push(folder);
+        self.folders_changed();
+    }
+
+    fn folders_changed(&mut self) {
+        self.save_preferences();
+        self.send(Command::SetFolders(self.prefs.folders.clone()));
+    }
+
+    /// Writes the preferences after a change; there is no Save button. A
+    /// failure is shown, and the change still applies until the window closes.
+    fn save_preferences(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        if let Err(error) = preferences::save(path, &self.prefs) {
+            tracing::warn!("cannot save the preferences: {error}");
+            self.warn(t_with(
+                "preferences_save_failed",
+                &[("error", &wording::reason(&error))],
+            ));
+        }
+    }
+
+    // Opening and closing books.
+
+    /// Keeps the last book read beside the shelves, when there is room.
+    fn fill_beside(&mut self) -> Task<Message> {
+        if self.is_reading() || self.size.width < WIDE {
+            return Task::none();
+        }
+        let last = self
+            .library()
+            .reading()
+            .into_iter()
+            .find(|book| book.presence == Presence::Here && book.problem.is_none());
+        let shown = self.reader.as_ref().map(|reader| reader.book().id);
+        if last.map(|book| book.id) == shown {
+            return Task::none();
+        }
+        let Some(book) = last.cloned() else {
+            self.reader = None;
+            return self.arrange();
+        };
+        let choice = self.choice_of(book.id);
+        let (reader, task) = Reader::open(book, choice, None, self.now);
+        self.reader = Some(reader);
+        Task::batch([self.arrange(), task.map(Message::Reading)])
+    }
+
+    fn choice_of(&self, id: BookId) -> SeriesChoice {
+        self.library()
+            .find(id)
+            .map(|(series, _)| series.choice)
+            .unwrap_or_default()
+    }
+
+    /// Opens a book over the whole window: where the reader left it, or `at`
+    /// another place.
+    fn open(&mut self, book: Book, choice: SeriesChoice, at: Option<Place>) -> Task<Message> {
+        self.sheet = None;
+        self.preferences_open = false;
+        // What was said on the shelves would be over the page.
+        self.notice = self.notice.take().filter(|notice| notice.is_bad);
+        if book.presence != Presence::Here {
+            self.warn(format!("{}\n{}", book.title, t("book_missing")));
+            return Task::none();
+        }
+        let shown = self.reader.as_ref().map(Reader::book);
+        let is_here = at.is_none() && shown.is_some_and(|shown| shown.id == book.id);
+        let opening = if is_here {
+            Task::none()
+        } else {
+            let _ = self.with_reader(|reader, desk| {
+                reader.save(desk);
+                Task::none()
+            });
+            let (reader, task) = Reader::open(book, choice, at, self.now);
+            self.reader = Some(reader);
+            task.map(Message::Reading)
+        };
+        let whole = self.with_reader(|reader, desk| {
+            reader.set_whole(true, desk);
+            Task::none()
+        });
+        Task::batch([opening, whole, self.arrange()])
+    }
+
+    fn open_from_shelf(&mut self, spot: &Spot) -> Task<Message> {
+        let Some((series, index)) = self.library().find(spot.book) else {
+            return Task::none();
+        };
+        let (book, choice) = (series.books[index].clone(), series.choice);
+        let focus = self
+            .shelves
+            .set_focus(Some(spot.clone()))
+            .map(Message::Shelves);
+        Task::batch([focus, self.open(book, choice, None)])
+    }
+
+    fn close_book(&mut self) -> Task<Message> {
+        let closed = self.with_reader(|reader, desk| {
+            reader.set_whole(false, desk);
+            Task::none()
+        });
+        let window = if self.fullscreen {
+            self.toggle_fullscreen()
+        } else {
+            Task::none()
+        };
+        self.offer_left_place();
+        // Nothing of a book that failed can stay beside the shelves.
+        let beside = if self.reader.as_ref().is_some_and(Reader::has_failed) {
+            self.fill_beside()
+        } else {
+            Task::none()
+        };
+        Task::batch([closed, window, beside, self.arrange()])
+    }
+
+    fn toggle_fullscreen(&mut self) -> Task<Message> {
+        self.fullscreen = !self.fullscreen;
+        let mode = if self.fullscreen {
+            window::Mode::Fullscreen
+        } else {
+            window::Mode::Windowed
+        };
+        self.window
+            .map_or_else(Task::none, |id| window::set_mode(id, mode))
+    }
+
+    fn reading_message(&mut self, message: reading::Message) -> Task<Message> {
+        match &message {
+            reading::Message::Do(Action::Close) => return self.close_book(),
+            reading::Message::Do(Action::Fullscreen) => return self.toggle_fullscreen(),
+            // The button of the offer at the end says so.
+            reading::Message::Do(Action::Chapter(true) | Action::Step(true))
+                if self
+                    .reader
+                    .as_ref()
+                    .is_some_and(|reader| reader.is_over(self.library())) =>
+            {
+                return self.close_book();
+            }
+            // Beside the shelves, a click opens the book.
+            reading::Message::Press(_) if !self.is_reading() => {
+                let whole = self.with_reader(|reader, desk| {
+                    reader.set_whole(true, desk);
+                    Task::none()
+                });
+                return Task::batch([whole, self.arrange()]);
+            }
+            // And the wheel leaves it where it is: it only reads an open one.
+            reading::Message::Wheel(delta) if !self.is_reading() => {
+                let message = shelves::Message::Wheel(*delta, None);
+                return self.shelves_message(message);
+            }
+            _ => {}
+        }
+        self.with_reader(|reader, desk| reader.update(message, desk))
+    }
+
+    // The shelves.
+
+    fn shelves_message(&mut self, message: shelves::Message) -> Task<Message> {
+        match &message {
+            shelves::Message::Press(Target::Book(spot)) => {
+                let spot = spot.clone();
+                return self.open_from_shelf(&spot);
+            }
+            shelves::Message::Press(Target::Name(folder)) => {
+                let folder = folder.clone();
+                return self.shelves.open_series(Some(folder)).map(Message::Shelves);
+            }
+            shelves::Message::Press(Target::Foot(FootKind::OpenFile)) => {
+                return self.update(Message::PickFile);
+            }
+            shelves::Message::Press(Target::Foot(_)) => return self.update(Message::PickFolder),
+            shelves::Message::Menu(spot) => {
+                let spot = spot.clone();
+                return self.open_sheet(spot);
+            }
+            _ => {}
+        }
+        self.shelves.update(message, self.now).map(Message::Shelves)
+    }
+
+    fn open_sheet(&mut self, spot: Spot) -> Task<Message> {
+        self.sheet = Some(Sheet::new(spot.book));
+        self.send(Command::ListBookmarks(spot.book));
+        let focus = self.shelves.set_focus(Some(spot));
+        self.shelves.hide_card();
+        focus.map(Message::Shelves)
+    }
+
+    /// Opens the search with what was typed on the shelves.
+    fn search(&mut self, typed: String) -> Task<Message> {
+        Task::batch([
+            self.shelves.set_query(Some(typed)).map(Message::Shelves),
+            operation::focus(SEARCH),
+            operation::move_cursor_to_end(SEARCH),
+        ])
+    }
+
+    fn sheet_action(&mut self, action: SheetAction) -> Task<Message> {
+        let Some(sheet) = &self.sheet else {
+            return Task::none();
+        };
+        let id = sheet.book;
+        let Some((series, index)) = self.library().find(id) else {
+            self.sheet = None;
+            return Task::none();
+        };
+        let book = series.books[index].clone();
+        let folder = series.folder.clone();
+        let choice = series.choice;
+        let name = wording::name(&book);
+        self.sheet = None;
+        match action {
+            SheetAction::Close => {}
+            SheetAction::Open => return self.open(book, choice, None),
+            SheetAction::FromStart => return self.open_at(book, choice, Place::default()),
+            SheetAction::At(place) => return self.open_at(book, choice, place),
+            SheetAction::Read(read) => {
+                let progress = if read {
+                    Progress::read()
+                } else {
+                    Progress::default()
+                };
+                let key = if read { "marked_read" } else { "marked_unread" };
+                self.mark(&[id], progress, wording::counted(key, 1));
+            }
+            SheetAction::AllBefore => {
+                let books = self.library().unread_before(id);
+                let words = wording::counted("marked_read", books.len());
+                self.mark(&books, Progress::read(), words);
+            }
+            SheetAction::PutBack => {
+                let progress = Progress {
+                    put_back: true,
+                    ..book.progress
+                };
+                self.mark(&[id], progress, t_with("put_back", &[("book", &name)]));
+            }
+            SheetAction::Forget => {
+                self.send(Command::SetForgotten {
+                    books: vec![id],
+                    forgotten: true,
+                });
+                self.done(Undo::Forgotten(id), wording::counted("forgotten", 1));
+            }
+            SheetAction::ShowFile => {
+                if let Err(error) = platform::show_file(&book.path) {
+                    self.warn(t_with(
+                        "show_file_failed",
+                        &[("reason", &error.to_string())],
+                    ));
+                }
+            }
+            SheetAction::WholeSeries => {
+                return self.shelves.open_series(Some(folder)).map(Message::Shelves);
+            }
+        }
+        Task::none()
+    }
+
+    /// Gives a progress to books, and remembers the one they had.
+    fn mark(&mut self, books: &[BookId], progress: Progress, words: String) {
+        let library = self.library();
+        let given: Vec<Given> = books
+            .iter()
+            .filter_map(|id| {
+                let (series, index) = library.find(*id)?;
+                Some(Given {
+                    book: *id,
+                    before: series.books[index].progress,
+                    after: progress,
+                })
+            })
+            .collect();
+        let after = given.iter().map(|given| (given.book, given.after));
+        self.send(Command::SetProgress(after.collect()));
+        self.done(Undo::Progress(given), words);
+    }
+
+    // What the window listens to.
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let events = event::listen_with(|event, status, id| match event {
+            Event::Window(event) => Some(Message::Window(id, event)),
+            // Escape closes a panel even from its field, which keeps it.
+            Event::Keyboard(
+                event @ keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                },
+            ) => Some(Message::Key(event)),
+            Event::Keyboard(event @ keyboard::Event::KeyPressed { .. })
+                if status == event::Status::Ignored =>
+            {
+                Some(Message::Key(event))
+            }
+            _ => None,
+        });
+        let frames = if self.is_moving() {
+            window::frames().map(Message::Frame)
+        } else {
+            Subscription::none()
+        };
+        let ticks = if self.is_waiting() {
+            iced::time::every(TICK).map(Message::Tick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            events,
+            frames,
+            ticks,
+            Subscription::run(platform::terminated).map(|()| Message::Terminate),
+        ])
+    }
+
+    /// The iced theme built from the active palette, so the widgets colony-ui
+    /// does not draw (scrollbars, the drop-down list) match the rest.
+    pub fn theme(&self) -> Theme {
+        let palette = active_palette();
+        Theme::custom(
+            "Colony",
+            iced::theme::Palette {
+                background: palette.bg_primary,
+                text: palette.text_primary,
+                primary: effective_accent(),
+                success: palette.success,
+                warning: palette.warning,
+                danger: palette.error,
+            },
+        )
+    }
+
+    pub fn title(&self) -> String {
+        match &self.reader {
+            Some(reader) if reader.is_whole() => {
+                let series = self.library().find(reader.book().id);
+                let name = wording::full_name(series.map(|(series, _)| series), reader.book());
+                format!("{name} - {}", crate::NAME)
+            }
+            _ => crate::NAME.to_string(),
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        view::window(self)
+    }
+
+    pub fn preferences_file(&self) -> Option<&Path> {
+        self.prefs_path.as_deref()
+    }
+}
+
+/// Wayland lets no program take the focus by itself: there the window only asks
+/// for attention, and the compositor decides what to do of it.
+fn come_to_front(window: window::Id) -> Task<Message> {
+    let attention = Some(window::UserAttention::Informational);
+    Task::batch([
+        window::gain_focus(window),
+        window::request_user_attention(window, attention),
+    ])
+}
+
+/// What the later launches ask for. The lock that makes this the only one
+/// lives as long as the stream.
+fn asked(requests: Requests) -> impl iced::futures::Stream<Item = Request> {
+    iced::futures::stream::unfold(requests, |mut requests| async move {
+        let request = requests.receiver.next().await?;
+        Some((request, requests))
+    })
+}

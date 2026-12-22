@@ -1,0 +1,234 @@
+//! Reading what the shelves show of one book: its title, how many pages it
+//! has, its cover and the colour of its spine.
+
+use super::{colour, natural};
+use crate::archive::{Archive, BookError, ComicInfo};
+use crate::picture::{self, PageError};
+use image::RgbaImage;
+use image::codecs::jpeg::JpegEncoder;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A cover is drawn at most this large, with a screen that doubles pixels.
+const COVER_WIDTH: u32 = 400;
+/// The width over the height of a cover on its shelf. The rest of the page is
+/// cut: a manhwa can start with a very long one and a volume with a double one.
+const PROPORTION: f64 = 0.7;
+/// From this height over width, a page has several drawings.
+const LONG: f64 = 1.9;
+/// How many pages are tried until one can be decoded.
+const TRIED_PAGES: usize = 3;
+
+/// What one reading of the file gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    pub pages: usize,
+    pub title: Option<String>,
+    pub number: Option<String>,
+    pub volume: Option<String>,
+    /// Whether a cover could be made.
+    pub cover: bool,
+    /// The colour of the spine, unless the cover has none.
+    pub colour: Option<[u8; 3]>,
+}
+
+/// The cover of a file, named after its contents: it is found again when the
+/// file moves, and a file that changes gets a new one.
+pub fn cover_path(covers: &Path, size: u64, fingerprint: u32) -> PathBuf {
+    covers.join(format!("{size:x}-{fingerprint:08x}.jpg"))
+}
+
+pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
+    let archive = Archive::open(book)?;
+    let info = archive.info();
+    let picture = make_cover(&archive, &info)?;
+    let colour = picture.as_ref().and_then(colour::dominant);
+    let has_cover = picture.is_some();
+    if let Some(picture) = picture
+        && let Err(error) = save(&picture, cover)
+    {
+        // The next start sees that the file is missing and makes it again.
+        tracing::warn!("cannot save the cover {}: {error}", cover.display());
+    }
+
+    Ok(Facts {
+        pages: archive.page_count(),
+        title: info.title,
+        number: info.number,
+        volume: info.volume,
+        cover: has_cover,
+        colour,
+    })
+}
+
+/// `None` when none of the first pages can be decoded. A disk that fails is an
+/// error, so that the book is examined again later.
+fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, BookError> {
+    let count = archive.page_count();
+    let marked = info.cover.filter(|page| *page < count);
+    // The notice of a translation team is not a cover, when there is a choice.
+    let (notices, first): (Vec<usize>, Vec<usize>) =
+        (0..count.min(TRIED_PAGES)).partition(|page| is_notice(archive.page_name(*page)));
+    for page in marked.into_iter().chain(first).chain(notices) {
+        match archive.page(page).and_then(|bytes| cover_of(&bytes)) {
+            Ok(cover) => return Ok(Some(cover)),
+            Err(PageError::Unreadable(reason)) => return Err(BookError::Unreadable(reason)),
+            Err(error) => {
+                tracing::info!("no cover from {}: {error:?}", archive.page_name(page));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn is_notice(name: &str) -> bool {
+    let name = natural::fold(name);
+    ["credit", "banner", "notice", "recruit"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
+    let size = picture::size(bytes)?;
+    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let kept_width = width.min(height * PROPORTION);
+    let page_width = (width * f64::from(COVER_WIDTH) / kept_width).ceil();
+    let page = picture::decode(bytes, page_width as u32, None)?;
+
+    let (width, height) = page.dimensions();
+    let kept_width = width
+        .min((f64::from(height) * PROPORTION).round() as u32)
+        .max(1);
+    let kept_height = height
+        .min((f64::from(kept_width) / PROPORTION).round() as u32)
+        .max(1);
+    // The middle of a wide page.
+    let left = (width - kept_width) / 2;
+    // The first drawing of a long one, which can start with an empty space.
+    let top = match picture::empty_bands(&page, 1).first() {
+        Some((0, end)) if height > kept_height => (*end).min(height - kept_height),
+        _ if f64::from(height) > f64::from(width) * LONG => 0,
+        _ => (height - kept_height) / 2,
+    };
+    Ok(image::imageops::crop_imm(&page, left, top, kept_width, kept_height).to_image())
+}
+
+/// Writes under another name first: an interrupted write leaves no half cover.
+fn save(picture: &RgbaImage, path: &Path) -> io::Result<()> {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut bytes = Vec::new();
+    let rgb = image::DynamicImage::ImageRgba8(picture.clone()).into_rgb8();
+    JpegEncoder::new_with_quality(&mut bytes, 88)
+        .encode_image(&rgb)
+        .map_err(io::Error::other)?;
+
+    // Two copies of a book share a cover and can be examined at the same time.
+    let turn = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("{turn}.tmp"));
+    let written = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::tests::Cbz;
+    use crate::picture::tests::page;
+    use image::ImageFormat;
+
+    #[test]
+    fn a_book_gives_its_facts_and_a_cover() {
+        let folder = tempfile::tempdir().unwrap();
+        let info = "<ComicInfo><Title>Le départ</Title><Number>4</Number></ComicInfo>";
+        let book = Cbz::new()
+            .file("ComicInfo.xml", info)
+            .file("1.jpg", "broken")
+            .file("2.jpg", page(800, 1200, ImageFormat::Jpeg))
+            .save(&folder.path().join("a.cbz"));
+        let cover = folder.path().join("covers").join("a.jpg");
+
+        let facts = examine(&book, &cover).unwrap();
+
+        assert_eq!(facts.pages, 2);
+        assert_eq!(facts.title.as_deref(), Some("Le départ"));
+        assert_eq!(facts.number.as_deref(), Some("4"));
+        assert!(facts.cover, "the second page is the cover");
+        assert!(facts.colour.is_some());
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (400, 571));
+        assert_eq!(fs::read_dir(cover.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_cover_is_the_page_the_file_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let info = "<ComicInfo><Pages><Page Image=\"1\" Type=\"FrontCover\"/></Pages></ComicInfo>";
+        let book = Cbz::new()
+            .file("ComicInfo.xml", info)
+            .file("1.png", page(10, 14, ImageFormat::Png))
+            .file("2.png", page(20, 28, ImageFormat::Png))
+            .save(&folder.path().join("a.cbz"));
+        let cover = folder.path().join("a.jpg");
+
+        examine(&book, &cover).unwrap();
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (20, 28));
+    }
+
+    #[test]
+    fn a_notice_is_a_cover_only_when_there_is_nothing_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let cover = folder.path().join("a.jpg");
+        let notice = || Cbz::new().file("00 Crédits.png", page(10, 14, ImageFormat::Png));
+        let path = folder.path().join("a.cbz");
+
+        examine(&notice().save(&path), &cover).unwrap();
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (10, 14));
+        let book = notice().file("01.png", page(20, 28, ImageFormat::Png));
+        examine(&book.save(&path), &cover).unwrap();
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (20, 28));
+    }
+
+    #[test]
+    fn the_cover_of_a_strip_skips_the_empty_space_above_the_drawing() {
+        let strip = RgbaImage::from_fn(100, 2_000, |x, y| {
+            let drawn = y >= 700 && x % 40 < 20;
+            image::Rgba(if drawn { [0, 0, 0, 255] } else { [255; 4] })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        strip.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let cover = cover_of(&bytes.into_inner()).unwrap();
+        assert_eq!(cover.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_book_without_a_readable_page_has_no_cover() {
+        let folder = tempfile::tempdir().unwrap();
+        let book = Cbz::new()
+            .file("1.jpg", "broken")
+            .save(&folder.path().join("a.cbz"));
+        let cover = folder.path().join("a.jpg");
+
+        assert!(!examine(&book, &cover).unwrap().cover);
+        assert!(!cover.exists());
+    }
+
+    #[test]
+    fn very_long_and_very_wide_pages_are_cropped() {
+        let cover = |width, height| {
+            cover_of(&page(width, height, ImageFormat::Png))
+                .unwrap()
+                .dimensions()
+        };
+        assert_eq!(cover(800, 9000), (400, 571));
+        assert_eq!(cover(3000, 2000), (400, 571));
+        assert_eq!(cover(70, 100), (70, 100), "a small page is not enlarged");
+    }
+}
