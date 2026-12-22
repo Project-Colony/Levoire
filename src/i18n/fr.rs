@@ -549,6 +549,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "open_with",
         "Proposer Levoire dans «\u{a0}Ouvrir avec\u{a0}»",
     ),
+    ("switch_on", "Activé"),
+    ("switch_off", "Désactivé"),
     ("open_with_types", "Pour les fichiers CBZ, CBR, CB7 et CBT."),
     (
         "open_with_desc",

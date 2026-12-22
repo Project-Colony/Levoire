@@ -526,6 +526,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "From the file manager, or with a key of your desktop.",
     ),
     ("open_with", "Offer Levoire in “Open with”"),
+    ("switch_on", "On"),
+    ("switch_off", "Off"),
     ("open_with_types", "For CBZ, CBR, CB7 and CBT files."),
     (
         "open_with_desc",
