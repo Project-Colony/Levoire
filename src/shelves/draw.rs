@@ -31,7 +31,7 @@ use iced::time::Instant;
 use iced::widget::canvas;
 use iced::{
     Border, Color, Element, Event, Font, Gradient, Length, Pixels, Point, Radians, Rectangle,
-    Renderer, Shadow, Size, Vector,
+    Renderer, Size, Vector,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -737,11 +737,6 @@ impl Painter<'_> {
                         color: faded(Palette::BORDER_SUBTLE()),
                         width: 1.0,
                         radius: 8.0.into(),
-                    },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.25 * shown),
-                        offset: Vector::new(0.0, 4.0),
-                        blur_radius: 14.0,
                     },
                     ..Quad::default()
                 },

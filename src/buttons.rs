@@ -4,7 +4,7 @@ use colony_ui::Typography;
 use colony_ui::fonts::glyph_font;
 use colony_ui::theme::{Palette, contrast_on};
 use iced::widget::{Button, button, container, row, text, tooltip};
-use iced::{Border, Color, Element, Shadow, Vector};
+use iced::{Border, Color, Element};
 
 /// How visible the controls are while they come and go.
 pub type Shown = f32;
@@ -157,7 +157,8 @@ fn named<'a, M: 'a>(
     .into()
 }
 
-/// Something laid over the rest.
+/// Something laid over the rest. It has no shadow: without a graphics card, iced
+/// leaves the shadow on the screen when the card goes.
 pub fn card(shown: Shown) -> container::Style {
     container::Style {
         text_color: Some(Palette::TEXT_PRIMARY().scale_alpha(shown)),
@@ -166,11 +167,6 @@ pub fn card(shown: Shown) -> container::Style {
             color: Palette::BORDER_SUBTLE().scale_alpha(shown),
             width: 1.0,
             radius: 10.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.3 * shown),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
         },
         ..container::Style::default()
     }
