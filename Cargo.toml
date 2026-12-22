@@ -3,7 +3,7 @@ name = "levoire"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Reader for comics and manhwa in CBZ files, with a library"
+description = "Reader for comics and manhwa (CBZ, CBR, CB7, CBT, folders of pictures), with a library"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Project-Colony/Levoire"
 
@@ -36,6 +36,10 @@ serde_json = "1.0.157"
 # Reads the system language on Linux, Windows and macOS for the Automatic
 # language setting.
 sys-locale = "0.3.2"
+# Lists the pages of a CBT, and of what bsdtar makes of a CBR or a CB7.
+tar = { version = "0.4.47", default-features = false }
+# The unpacked CBR or CB7: a file without a name, gone with the program.
+tempfile = "3.27.0"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
@@ -46,13 +50,14 @@ unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
+# The room left on a disk. Already in the tree through iced.
+rustix = { version = "1.1.6", features = ["fs"] }
 # Saves the place in the book when the session ends.
 tokio = { version = "1.54.2", features = ["signal"] }
 
 [dev-dependencies]
 # Draws the window into pictures, without a screen.
 iced_test = "0.14.0"
-tempfile = "3.27.0"
 
 [profile.release]
 lto = "thin"

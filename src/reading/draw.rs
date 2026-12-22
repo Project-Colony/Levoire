@@ -11,6 +11,7 @@ use crate::picture::PageError;
 use crate::reader::{Direction, Mode, PageState, Reading, Which};
 use crate::wording;
 use colony_ui::Typography;
+use colony_ui::fonts::glyph_font;
 use colony_ui::theme::Palette;
 use iced::advanced::image::{Image, Renderer as _};
 use iced::advanced::layout::{self, Layout};
@@ -31,6 +32,7 @@ pub const NIGHT: Color = Color::from_rgb8(0x0b, 0x0d, 0x10);
 /// The words on it.
 pub const WORDS: Color = Color::from_rgb8(0xd9, 0xdd, 0xe3);
 pub const QUIET_WORDS: Color = Color::from_rgb8(0x9a, 0xa3, 0xae);
+const CLOSED_EYE: &str = "\u{f070}";
 /// The progress line, and its distance from the edge.
 const THREAD: f32 = 4.0;
 const THREAD_IN_USE: f32 = 10.0;
@@ -307,6 +309,16 @@ impl PageView<'_> {
         if let Some(left) = reading.left_place() {
             let at = reading.share_of(left);
             renderer.fill_quad(plain(tick(at, 4.0, thickness)), WORDS);
+        }
+        if reader.is_secret() {
+            // Nothing of this reading is kept.
+            self.write(
+                renderer,
+                CLOSED_EYE.to_string(),
+                Point::new(bounds.x + bounds.width - 30.0, bounds.y + 18.0),
+                (13.0, glyph_font(), QUIET_WORDS),
+                (30.0, bounds),
+            );
         }
         if in_use {
             let page = match dragged {

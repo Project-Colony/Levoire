@@ -1,16 +1,19 @@
 //! What the user chose in Preferences, where it is kept, and the page itself.
 
-use crate::app::Message;
+mod elsewhere;
+mod library;
+
+use crate::app::{Copies, Message};
 use crate::i18n::{self, Locale, t, t_with};
 use crate::library::{Library, Places};
 use crate::tab_order::tab_order;
-use crate::{NAME, buttons, logging, wording};
+use crate::{NAME, logging};
 use colony_ui::preferences::StandardPreferences;
 use colony_ui::theme::Palette;
 use colony_ui::widgets::{self, ABOUT_CATEGORY, PreferencesView, STANDARD_CATEGORIES};
 use colony_ui::{Typography, paths};
 use iced::widget::{Column, column, container, row, space, text};
-use iced::{Center, Element, Fill, Padding};
+use iced::{Element, Fill, Padding};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
@@ -151,10 +154,12 @@ pub fn save(path: &Path, prefs: &Prefs) -> io::Result<()> {
 /// The Preferences page: General (with Language), Appearance and
 /// Accessibility from the Colony kit, then Library, Shortcuts and About. In a
 /// narrow window, the categories are in a list above the content.
+#[expect(clippy::too_many_arguments, reason = "each one is a part of the state")]
 pub fn page<'a>(
     typo: &Typography,
     prefs: &Prefs,
     library: &Library,
+    copies: &Copies,
     expanded: &HashSet<String>,
     category: usize,
     file: Option<&Path>,
@@ -176,10 +181,15 @@ pub fn page<'a>(
                 prefs.language,
                 expanded.contains(LANGUAGE_SECTION),
             ))
+            .push(elsewhere::section(
+                typo,
+                expanded.contains(elsewhere::SECTION),
+                is_narrow,
+            ))
             .into(),
         1 => kit.appearance().into(),
         2 => kit.accessibility().into(),
-        LIBRARY => library_category(typo, prefs, library).into(),
+        LIBRARY => library::category(typo, prefs, library, copies).into(),
         SHORTCUTS => shortcuts(typo, is_narrow).into(),
         _ => about(typo, file).into(),
     };
@@ -238,82 +248,19 @@ fn words<'a>(typo: &Typography, value: String) -> Element<'a, Message> {
         .into()
 }
 
+fn quiet<'a>(typo: &Typography, value: &str) -> iced::widget::Text<'a> {
+    text(value.to_string())
+        .size(typo.sz(12))
+        .font(typo.regular)
+        .color(Palette::TEXT_MUTED())
+}
+
 fn title<'a>(typo: &Typography, key: &str) -> Element<'a, Message> {
     text(t(key))
         .size(typo.sz(15))
         .font(typo.bold)
         .color(Palette::TEXT_PRIMARY())
         .into()
-}
-
-fn library_category<'a>(
-    typo: &Typography,
-    prefs: &Prefs,
-    library: &Library,
-) -> Column<'a, Message> {
-    let quiet = |value: &str| {
-        text(value.to_string())
-            .size(typo.sz(12))
-            .font(typo.regular)
-            .color(Palette::TEXT_MUTED())
-    };
-    let folders = prefs.folders.iter().map(|path| {
-        let known = library.folders.iter().find(|folder| folder.path == *path);
-        let state = match known {
-            Some(folder) if !folder.available => Some("folder_state_away"),
-            Some(folder) if !folder.watched => Some("folder_state_not_watched"),
-            _ => None,
-        };
-        let name = column![words(typo, path.display().to_string())]
-            .push(state.map(|key| quiet(t(key))))
-            .spacing(2)
-            .width(Fill);
-        let remove = buttons::secondary(
-            typo,
-            t("preferences_folder_remove"),
-            Message::RemoveFolder(path.clone()),
-        );
-        row![name, remove].spacing(12).align_y(Center).into()
-    });
-    let folders = Column::with_children(folders).spacing(8);
-    // Enough to find where the trouble is.
-    let refused = library
-        .unreadable
-        .iter()
-        .take(12)
-        .map(|path| quiet(&path.display().to_string()).into());
-    let refused = (!library.unreadable.is_empty()).then(|| {
-        let words = wording::counted("unreadable_places", library.unreadable.len());
-        column![quiet(&words)].extend(refused).spacing(2)
-    });
-
-    widgets::category_heading(
-        typo,
-        t("preferences_cat_library"),
-        t("preferences_library_desc"),
-    )
-    .push(title(typo, "preferences_folders"))
-    .push(quiet(t("preferences_folders_desc")))
-    .push(folders)
-    .push(refused)
-    .push(
-        row![
-            buttons::primary(typo, t("preferences_folder_add"), Message::PickFolder),
-            buttons::secondary(typo, t("preferences_folder_search"), Message::Refresh),
-        ]
-        .spacing(10)
-        .wrap()
-        .vertical_spacing(8),
-    )
-    .push(space().height(12))
-    .push(title(typo, "preferences_covers"))
-    .push(quiet(t("preferences_covers_desc")))
-    .push(buttons::secondary(
-        typo,
-        t("preferences_covers_clear"),
-        Message::ClearCovers,
-    ))
-    .spacing(10)
 }
 
 /// The keys, on the shelves then in a book.
@@ -326,6 +273,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("key_pages", "keys_scroll"),
             ("key_enter", "keys_open"),
             ("key_menu", "keys_sheet"),
+            ("key_volume", "keys_volume"),
             ("key_ctrl_enter", "keys_series"),
             ("key_typing", "keys_search"),
             ("key_ctrl_z", "keys_undo"),

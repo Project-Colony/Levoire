@@ -8,6 +8,9 @@ pub struct Number {
     pub kind: Kind,
     /// As it is written, without leading zeros: "12", "9.5", "12b".
     pub value: String,
+    /// The volume of a chapter, when it is known. The chapters of some series
+    /// start again at 1 in each.
+    pub volume: Option<String>,
     /// Whether the file says it itself, instead of only its name.
     pub declared: bool,
 }
@@ -35,7 +38,31 @@ struct Found<'a> {
     value: &'a str,
     after: &'a str,
     start: usize,
+    word_start: usize,
 }
+
+impl Found<'_> {
+    /// Whether the word before the number is one of those that say what it
+    /// counts.
+    fn word_is_mark(&self) -> bool {
+        CHAPTER_WORDS.contains(&self.word) || VOLUME_WORDS.contains(&self.word)
+    }
+
+    /// Whether a word next to the number says what it counts.
+    fn is_marked(&self, (words, suffixes): Marks) -> bool {
+        // A single letter alone can be anything: "Plan C 3".
+        let is_word = self.touches || self.word.chars().count() > 1;
+        (is_word && words.contains(&self.word))
+            || suffixes
+                .iter()
+                .any(|suffix| self.after.starts_with(&fold(suffix)))
+    }
+}
+
+/// The words before a number, and those after it.
+type Marks = (&'static [&'static str], &'static [&'static str]);
+const CHAPTER: Marks = (CHAPTER_WORDS, CHAPTER_SUFFIXES);
+const VOLUME: Marks = (VOLUME_WORDS, VOLUME_SUFFIXES);
 
 /// Finds the number of each book of a series from their names, given without
 /// the extension.
@@ -47,32 +74,28 @@ pub fn numbers(names: &[&str]) -> Vec<Option<Number>> {
         .iter()
         .map(|name| {
             let found = find_numbers(name);
-            let marked = |words: &[&str], suffixes: &[&str], kind| {
-                found
-                    .iter()
-                    .find(|number| {
-                        // A single letter alone can be anything: "Plan C 3".
-                        let is_word = number.touches || number.word.chars().count() > 1;
-                        (is_word && words.contains(&number.word))
-                            || suffixes
-                                .iter()
-                                .any(|suffix| number.after.starts_with(&fold(suffix)))
-                    })
-                    .map(|number| (kind, number))
-            };
-            marked(CHAPTER_WORDS, CHAPTER_SUFFIXES, Kind::Chapter)
-                .or_else(|| marked(VOLUME_WORDS, VOLUME_SUFFIXES, Kind::Volume))
+            let marked = |marks| found.iter().find(|number| number.is_marked(marks));
+            let volume = marked(VOLUME);
+            let (kind, number) = if let Some(number) = marked(CHAPTER) {
+                (Kind::Chapter, number)
+            } else if let Some(number) = volume {
+                (Kind::Volume, number)
+            } else if names.len() > 1 {
                 // Without a word, the number of a book is the one that changes
                 // from one name to the next. A lone book has no such number.
-                .or_else(|| {
-                    let number = found.iter().find(|number| number.start >= shared)?;
-                    (names.len() > 1).then_some((Kind::Unknown, number))
-                })
-                .map(|(kind, number)| Number {
-                    kind,
-                    value: tidy(number.value),
-                    declared: false,
-                })
+                let number = found.iter().find(|number| number.start >= shared)?;
+                (Kind::Unknown, number)
+            } else {
+                return None;
+            };
+            Some(Number {
+                kind,
+                value: tidy(number.value),
+                volume: volume
+                    .filter(|_| kind == Kind::Chapter)
+                    .map(|volume| tidy(volume.value)),
+                declared: false,
+            })
         })
         .collect()
 }
@@ -85,6 +108,71 @@ pub fn tidy(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// What the name of a book says of the ones it goes with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Family {
+    /// The words before its number, folded. Empty when the name is hardly more
+    /// than a number.
+    pub key: String,
+    /// The same as they are written.
+    pub words: String,
+    pub is_numbered: bool,
+}
+
+/// Books in one folder can have nothing to do with each other. Those with the
+/// same words before their number are a series.
+pub fn family(name: &str) -> Family {
+    let name = without_team(name);
+    let folded = fold(name);
+    let found = find_numbers(&folded);
+    let marked = found
+        .iter()
+        .find(|number| number.is_marked(CHAPTER) || number.is_marked(VOLUME));
+    let end = match (marked, found.first()) {
+        // A mark after the number is not in front of it.
+        (Some(number), _) if number.word_is_mark() => Some(number.word_start),
+        (Some(number), _) => Some(number.start),
+        (None, Some(number)) => {
+            // "01" and "01 - Title" are numbers, "2001 Nights" is a title.
+            let is_title = trimmed(&folded[..number.start]).is_empty()
+                && number.after.starts_with(char::is_alphanumeric);
+            (!is_title).then_some(number.start)
+        }
+        (None, None) => None,
+    };
+    let before = end.map_or(folded.as_str(), |end| &folded[..end]);
+    // Folding changes how many bytes a letter takes.
+    let written = name
+        .char_indices()
+        .map(|(start, letter)| &name[..start + letter.len_utf8()])
+        .find(|start| fold(start).len() >= before.len())
+        .unwrap_or(name);
+    Family {
+        key: trimmed(before).to_string(),
+        words: if before.is_empty() {
+            String::new()
+        } else {
+            trimmed(written).to_string()
+        },
+        is_numbered: end.is_some(),
+    }
+}
+
+/// The name after "[Team]", with which many files start.
+fn without_team(name: &str) -> &str {
+    let after = name
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|name| name.split_once(']'))
+        .map(|(_, after)| after.trim_start());
+    after.filter(|after| !after.is_empty()).unwrap_or(name)
+}
+
+/// Without what separates a title from its number.
+fn trimmed(words: &str) -> &str {
+    words.trim_matches([' ', '-', '_', '.', ',', '#', ':', '(', '[', '\u{b0}'])
 }
 
 /// How many bytes all the names have in common at their start, without
@@ -144,6 +232,7 @@ fn find_numbers(name: &str) -> Vec<Found<'_>> {
             value: &name[start..end],
             after: name[end..].trim_start(),
             start,
+            word_start: from + word_start,
         });
         from = end;
     }
@@ -161,11 +250,16 @@ mod tests {
                 Some(Number {
                     kind,
                     value: value.to_string(),
+                    volume: None,
                     declared: false,
                 })
             })
             .collect();
-        assert_eq!(numbers(names), expected, "{names:?}");
+        let mut found = numbers(names);
+        for number in found.iter_mut().flatten() {
+            number.volume = None;
+        }
+        assert_eq!(found, expected, "{names:?}");
     }
 
     #[test]
@@ -203,6 +297,45 @@ mod tests {
             &["3", "4"],
         );
         check(&["001", "002"], Kind::Unknown, &["1", "2"]);
+    }
+
+    #[test]
+    fn a_chapter_knows_its_volume() {
+        let volumes = |names: &[&str]| -> Vec<_> {
+            let numbers = numbers(names).into_iter().flatten();
+            numbers.map(|number| number.volume).collect()
+        };
+        let three = Some("3".to_string());
+        assert_eq!(volumes(&["Vol.03 Ch.012", "Ch 13"]), [three, None]);
+        assert_eq!(volumes(&["Tome 3"]), [None], "its number, not its volume");
+    }
+
+    #[test]
+    fn the_words_before_the_number_name_the_series() {
+        let words = |name| {
+            let family = family(name);
+            assert_eq!(family.key, fold(&family.words), "{name}");
+            family.is_numbered.then_some(family.words)
+        };
+        for (name, series) in [
+            ("Naruto 12", "Naruto"),
+            ("Les Élèves - Tome 3", "Les Élèves"),
+            ("[Équipe] Les Élèves v03 [2019]", "Les Élèves"),
+            ("Area 51 T1", "Area 51"),
+            ("Blade 2099 01", "Blade"),
+            ("나 혼자만 레벨업 제12화", "나 혼자만 레벨업 제"),
+            ("Yotsuba! #04", "Yotsuba!"),
+            ("012", ""),
+            ("01 - Le départ", ""),
+            ("Ch 7 - La fuite", ""),
+        ] {
+            assert_eq!(words(name).as_deref(), Some(series), "{name}");
+        }
+        for alone in ["Akira", "2001 Nights", "[Équipe]", "Été"] {
+            assert_eq!(words(alone), None, "{alone}");
+        }
+        assert_eq!(family("Été").words, "Été");
+        assert_eq!(family("AKIRA").key, family("Akira 2").key);
     }
 
     #[test]

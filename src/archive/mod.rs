@@ -1,11 +1,16 @@
-//! Reading a CBZ: which pages it holds, in which order, and their bytes.
+//! Reading a book: which pages it holds, in which order, and their bytes.
 //!
-//! A CBZ comes from anywhere, so nothing in it is trusted. Names are compared
-//! and shown, never used as paths, and nothing is written to the disk. Every
-//! size is limited on the bytes that come out, not on what the file claims.
+//! A book is an archive (CBZ, CBR, CB7 or CBT) or a folder of pictures. An
+//! archive comes from anywhere, so nothing in it is trusted. Its names are
+//! compared and shown, never used as paths. Every size is limited on the bytes
+//! that come out, not on what the file claims.
 
 mod comic_info;
+mod container;
+pub mod folder;
 mod shared_file;
+mod stored;
+pub mod unpack;
 
 pub use comic_info::ComicInfo;
 
@@ -13,18 +18,19 @@ use crate::i18n::{t, t_with};
 use crate::library::natural;
 use crate::picture::PageError;
 use crate::wording;
+use container::Container;
 use shared_file::SharedFile;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use zip::read::{ZipArchiveMetadata, ZipFile, read_zipfile_from_stream};
+use std::sync::{Arc, OnceLock};
+use zip::read::{ZipArchiveMetadata, read_zipfile_from_stream};
 use zip::result::ZipError;
 use zip::{ZipArchive, ZipReadOptions};
 
 /// The formats Levoire opens, as file extensions.
-pub const EXTENSIONS: &[&str] = &["cbz"];
+pub const EXTENSIONS: &[&str] = &["cbz", "cbr", "cb7", "cbt"];
 
 /// The largest archive. The biggest scanned volumes are around 2 GB.
 const MAX_FILE: u64 = 8 << 30;
@@ -61,8 +67,12 @@ pub enum BookError {
     TooLarge,
     /// An archive without a single page.
     NoPages,
-    /// Another kind of archive that was given the name of a CBZ.
-    Disguised,
+    /// The archive is protected by a password.
+    Locked,
+    /// bsdtar, which unpacks this kind of archive, is not on this computer.
+    NoTool,
+    /// The disk has no room to unpack the archive.
+    NoRoom,
     /// Not one of the formats of [`EXTENSIONS`].
     NotSupported,
 }
@@ -76,7 +86,9 @@ impl BookError {
             Self::Damaged => t("book_damaged").to_string(),
             Self::TooLarge => t("book_too_large").to_string(),
             Self::NoPages => t("book_no_pages").to_string(),
-            Self::Disguised => t("book_disguised").to_string(),
+            Self::Locked => t("book_locked").to_string(),
+            Self::NoTool => t("book_no_tool").to_string(),
+            Self::NoRoom => t("book_no_room").to_string(),
             Self::NotSupported => t("book_not_supported").to_string(),
         }
     }
@@ -86,6 +98,9 @@ impl From<io::Error> for BookError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::Missing,
+            io::ErrorKind::StorageFull => Self::NoRoom,
+            // A folder without enough pictures.
+            io::ErrorKind::IsADirectory => Self::NotSupported,
             _ => Self::Unreadable(wording::reason(&error)),
         }
     }
@@ -96,7 +111,8 @@ impl From<io::Error> for BookError {
 #[derive(Debug, Clone)]
 pub struct Archive {
     id: u64,
-    file: SharedFile,
+    /// `None` for a folder.
+    file: Option<SharedFile>,
     contents: Arc<Contents>,
 }
 
@@ -112,19 +128,33 @@ struct Contents {
 struct Page {
     name: String,
     entry: Entry,
-    /// The checksum and size of its bytes, as the archive gives them.
-    checksum: u32,
+    /// The checksum of its bytes. A CBZ says it. In the others it is made the
+    /// first time the page is read, and a page of a folder has none.
+    checksum: OnceLock<u32>,
     size: u64,
 }
 
-/// Where a file of the archive is.
-#[derive(Debug, Clone, Copy)]
+/// What tells a page from the others, in any version of its book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageKey {
+    pub name: String,
+    /// `None` in a folder, where the name and the size stand for it.
+    pub checksum: Option<u32>,
+    pub size: u64,
+}
+
+/// Where a file of the book is.
+#[derive(Debug, Clone)]
 enum Entry {
     /// Its number in the index.
     Listed(usize),
     /// Found by reading the archive from its start, when the index is lost:
     /// the place of its header.
     Recovered(u64),
+    /// As it is, from this byte of the archive on.
+    Stored { start: u64, size: u64 },
+    /// A file of its own, in a folder.
+    Alone(PathBuf),
 }
 
 /// Whether Levoire opens this file, by its extension.
@@ -143,19 +173,45 @@ impl Archive {
     pub fn open(path: &Path) -> Result<Self, BookError> {
         // Asked before opening: opening a named pipe would wait forever.
         let metadata = fs::metadata(path)?;
+        if metadata.is_dir() {
+            return Self::new(None, folder::list(path)?);
+        }
         if !metadata.is_file() {
             return Err(BookError::Damaged);
         }
         if metadata.len() > MAX_FILE {
             return Err(BookError::TooLarge);
         }
-        let file = SharedFile::new(File::open(path)?)?;
+        let opened = File::open(path)?;
+        let file = SharedFile::new(opened.try_clone()?)?;
+        match Container::of(&file)? {
+            Container::Zip => {
+                let contents = match listed(&file) {
+                    Err(BookError::Damaged) => recovered(&file),
+                    contents => contents,
+                }?;
+                Self::new(Some(file), contents)
+            }
+            Container::Tar => {
+                let contents = stored::list(&file)?;
+                Self::new(Some(file), contents)
+            }
+            Container::Packed => {
+                let unpacked = unpack::unpack(opened)?;
+                let file = SharedFile::new(unpacked.file)?;
+                let contents = stored::list(&file)?;
+                // What came out before a cut can still be read.
+                if contents.pages.is_empty()
+                    && let Some(problem) = unpacked.problem
+                {
+                    return Err(problem);
+                }
+                Self::new(Some(file), contents)
+            }
+        }
+    }
 
-        let mut contents = match listed(&file) {
-            Err(BookError::Damaged) if is_disguised(&file) => return Err(BookError::Disguised),
-            Err(BookError::Damaged) => recovered(&file)?,
-            contents => contents?,
-        };
+    fn new(file: Option<SharedFile>, mut contents: Contents) -> Result<Self, BookError> {
         if contents.pages.is_empty() {
             return Err(BookError::NoPages);
         }
@@ -186,39 +242,46 @@ impl Archive {
         &self.contents.pages[page].name
     }
 
-    /// The checksum of a page, to find it again in another version of the file.
-    pub fn page_checksum(&self, page: usize) -> u32 {
-        self.contents.pages[page].checksum
+    /// The checksum of a page, when it is known, and its size in bytes: what
+    /// finds it again in another version of the file.
+    pub fn page_mark(&self, page: usize) -> (Option<u32>, u64) {
+        let page = &self.contents.pages[page];
+        (page.checksum.get().copied(), page.size)
     }
 
-    /// The page with this checksum: the one with this number if it has it, or
-    /// the nearest one that does.
-    pub fn find_page(&self, checksum: u32, near: usize) -> Option<usize> {
+    /// The page with this mark: the one with this number if it has it, or the
+    /// nearest one that does.
+    pub fn find_page(&self, checksum: u32, size: Option<u64>, near: usize) -> Option<usize> {
         let pages = self.contents.pages.iter().enumerate();
         pages
-            .filter(|(_, page)| page.checksum == checksum)
+            .filter(|(_, page)| {
+                page.checksum.get() == Some(&checksum) && size.is_none_or(|size| size == page.size)
+            })
             .map(|(number, _)| number)
             .min_by_key(|number| number.abs_diff(near))
     }
 
-    /// A number made from the pages alone. It stays the same when a tool adds
-    /// a description to the file or compresses it again.
-    pub fn pages_key(&self) -> u64 {
-        let mut pages: Vec<(u32, u64)> = self
-            .contents
+    /// The table of the pages. What the archive does not say is read, which
+    /// takes a moment.
+    pub fn page_keys(&self) -> Vec<PageKey> {
+        self.contents
             .pages
             .iter()
-            .map(|page| (page.checksum, page.size))
-            .collect();
-        pages.sort_unstable();
-        let mut hash = crc32fast::Hasher::new();
-        for (checksum, size) in &pages {
-            hash.update(&checksum.to_le_bytes());
-            hash.update(&size.to_le_bytes());
-        }
-        // The limit on the number of files keeps this in the positive half of
-        // the integers of SQLite.
-        ((pages.len() as u64) << 32) | u64::from(hash.finalize())
+            .enumerate()
+            .map(|(number, page)| {
+                if page.checksum.get().is_none()
+                    && matches!(page.entry, Entry::Stored { .. })
+                    && let Err(error) = self.page(number)
+                {
+                    tracing::info!("no checksum for {}: {error:?}", page.name);
+                }
+                PageKey {
+                    name: page.name.clone(),
+                    checksum: page.checksum.get().copied(),
+                    size: page.size,
+                }
+            })
+            .collect()
     }
 
     /// The parts of a volume, with the page each starts at: those named in the
@@ -250,7 +313,7 @@ impl Archive {
     }
 
     pub fn info(&self) -> ComicInfo {
-        let Some(entry) = self.contents.info else {
+        let Some(entry) = &self.contents.info else {
             return ComicInfo::default();
         };
         match self.read(entry, MAX_INFO) {
@@ -264,58 +327,108 @@ impl Archive {
 
     /// The whole file of a page, still encoded.
     pub fn page(&self, page: usize) -> Result<Vec<u8>, PageError> {
-        self.read(self.contents.pages[page].entry, MAX_PAGE)
+        let page = &self.contents.pages[page];
+        let bytes = self.read(&page.entry, MAX_PAGE)?;
+        if let Entry::Stored { .. } = page.entry {
+            // Nothing else says that the archive was cut in this page.
+            if bytes.len() as u64 != page.size {
+                return Err(PageError::Damaged);
+            }
+            page.checksum.get_or_init(|| crc32fast::hash(&bytes));
+        }
+        Ok(bytes)
     }
 
     /// The start of a page, enough for its dimensions in most files.
     pub fn page_head(&self, page: usize) -> Result<Vec<u8>, PageError> {
-        let mut bytes = Vec::new();
-        self.with(self.contents.pages[page].entry, |file| {
-            file.take(HEAD).read_to_end(&mut bytes)
-        })?;
-        Ok(bytes)
+        self.read_some(&self.contents.pages[page].entry, HEAD)
     }
 
-    /// A file of the archive, refused as soon as more than `most` bytes come
-    /// out. Reading to its end also checks its checksum.
-    fn read(&self, entry: Entry, most: u64) -> Result<Vec<u8>, PageError> {
-        let mut bytes = Vec::new();
-        self.with(entry, |file| file.take(most + 1).read_to_end(&mut bytes))?;
+    /// A file of the book, refused as soon as more than `most` bytes come out.
+    /// Reading one of a CBZ to its end also checks its checksum.
+    fn read(&self, entry: &Entry, most: u64) -> Result<Vec<u8>, PageError> {
+        let bytes = self.read_some(entry, most + 1)?;
         if bytes.len() as u64 > most {
             return Err(PageError::TooLarge);
         }
         Ok(bytes)
     }
 
-    fn with(
-        &self,
-        entry: Entry,
-        read: impl FnOnce(&mut ZipFile<'_, BufReader<SharedFile>>) -> io::Result<usize>,
-    ) -> Result<(), PageError> {
-        let mut reader = BufReader::new(self.file.clone());
-        let mut file = match entry {
+    /// At most the first `most` bytes of a file of the book.
+    fn read_some(&self, entry: &Entry, most: u64) -> Result<Vec<u8>, PageError> {
+        let mut bytes = Vec::new();
+        if let Entry::Alone(path) = entry {
+            let file = folder::open(path).map_err(ZipError::Io)?;
+            file.take(most)
+                .read_to_end(&mut bytes)
+                .map_err(ZipError::Io)?;
+            return Ok(bytes);
+        }
+
+        let file = self.file.as_ref().ok_or(PageError::Damaged)?;
+        let mut reader = BufReader::new(file.clone());
+        if let Entry::Recovered(start) | Entry::Stored { start, .. } = entry {
+            reader.seek(SeekFrom::Start(*start)).map_err(ZipError::Io)?;
+        }
+        match entry {
             Entry::Listed(number) => {
                 let index = self.contents.index.as_ref().ok_or(PageError::Damaged)?;
                 index
-                    .entry(number)?
+                    .entry(*number)?
                     .with_reader(&mut reader, ZipReadOptions::new())?
+                    .take(most)
+                    .read_to_end(&mut bytes)
             }
-            Entry::Recovered(start) => {
-                reader.seek(SeekFrom::Start(start)).map_err(ZipError::Io)?;
-                read_zipfile_from_stream(&mut reader)?.ok_or(PageError::Damaged)?
-            }
-        };
-        read(&mut file).map_err(ZipError::Io)?;
-        Ok(())
+            Entry::Recovered(_) => read_zipfile_from_stream(&mut reader)?
+                .ok_or(PageError::Damaged)?
+                .take(most)
+                .read_to_end(&mut bytes),
+            Entry::Stored { size, .. } => reader.take(most.min(*size)).read_to_end(&mut bytes),
+            Entry::Alone(_) => Ok(0),
+        }
+        .map_err(ZipError::Io)?;
+        Ok(bytes)
     }
 }
 
-/// Whether the file is a RAR or 7-Zip archive, by its first bytes. Many comics
-/// go around with the wrong extension.
-fn is_disguised(file: &SharedFile) -> bool {
-    let mut start = [0; 6];
-    file.clone().read_exact(&mut start).is_ok()
-        && (start.starts_with(b"Rar!") || start == *b"7z\xbc\xaf\x27\x1c")
+/// A number made from the pages alone. It stays the same when a tool adds a
+/// description to the file, compresses it again or turns it into another kind
+/// of archive.
+pub fn pages_key(pages: &[PageKey]) -> u64 {
+    let mut pages: Vec<(u32, u64)> = pages
+        .iter()
+        .map(|page| {
+            let name = || crc32fast::hash(page.name.as_bytes());
+            (page.checksum.unwrap_or_else(name), page.size)
+        })
+        .collect();
+    pages.sort_unstable();
+    let mut hash = crc32fast::Hasher::new();
+    for (checksum, size) in &pages {
+        hash.update(&checksum.to_le_bytes());
+        hash.update(&size.to_le_bytes());
+    }
+    // The limit on the number of files keeps this in the positive half of the
+    // integers of SQLite.
+    ((pages.len() as u64) << 32) | u64::from(hash.finalize())
+}
+
+/// What a search needs to know of a file, without unpacking or reading it
+/// whole: whether it is a CBZ, and then the key of its pages.
+pub fn glance(path: &Path) -> io::Result<(bool, Option<u64>)> {
+    let file = SharedFile::new(File::open(path)?)?;
+    let is_zip = Container::of(&file)? == Container::Zip;
+    let archive = is_zip.then(|| Archive::open(path).ok()).flatten();
+    Ok((
+        is_zip,
+        archive.map(|archive| pages_key(&archive.page_keys())),
+    ))
+}
+
+/// Whether bsdtar has to unpack this file before it can be read.
+pub fn is_packed(path: &Path) -> bool {
+    let container = || Container::of(&SharedFile::new(File::open(path)?)?);
+    path.is_file() && container().is_ok_and(|container| container == Container::Packed)
 }
 
 /// Reads the index at the end of the archive.
@@ -332,8 +445,13 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
     for number in 0..index.len() {
         let entry = index.entry(number).map_err(book_error)?;
         if !entry.is_dir() {
-            let name = entry_name(&entry.name(), entry.name_raw());
-            contents.add(name, Entry::Listed(number), entry.crc32(), entry.size());
+            let name = listed_name(&entry.name(), entry.name_raw());
+            contents.add(
+                name,
+                Entry::Listed(number),
+                Some(entry.crc32()),
+                entry.size(),
+            );
         }
     }
     contents.index = Some(index);
@@ -353,9 +471,9 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
         let is_readable = match read_zipfile_from_stream(&mut reader) {
             Ok(Some(entry)) => {
                 if !entry.is_dir() {
-                    let name = entry_name(&entry.name(), entry.name_raw());
+                    let name = listed_name(&entry.name(), entry.name_raw());
                     let place = Entry::Recovered(start);
-                    contents.add(name, place, entry.crc32(), entry.size());
+                    contents.add(name, place, Some(entry.crc32()), entry.size());
                 }
                 // Dropping the entry moves the reader past its data.
                 true
@@ -403,34 +521,38 @@ fn find_header(reader: &mut BufReader<SharedFile>, most: u64) -> io::Result<bool
 }
 
 impl Contents {
-    fn add(&mut self, name: String, entry: Entry, checksum: u32, size: u64) {
+    fn add(&mut self, name: String, entry: Entry, checksum: Option<u32>, size: u64) {
         if is_page(&name) {
             self.pages.push(Page {
                 name,
                 entry,
-                checksum,
+                checksum: checksum.map(OnceLock::from).unwrap_or_default(),
                 size,
             });
-        } else if self.info.is_none() && file_name(&name).eq_ignore_ascii_case("ComicInfo.xml") {
+        } else if self.info.is_none() && is_comic_info(&name) {
             self.info = Some(entry);
         }
     }
 }
 
-fn entry_name(name: &zip::result::ZipResult<std::borrow::Cow<'_, str>>, raw: &[u8]) -> String {
+fn listed_name(name: &zip::result::ZipResult<std::borrow::Cow<'_, str>>, raw: &[u8]) -> String {
     match name {
         Ok(name) => name.to_string(),
         Err(_) => String::from_utf8_lossy(raw).into_owned(),
     }
 }
 
+fn is_comic_info(name: &str) -> bool {
+    file_name(name).eq_ignore_ascii_case("ComicInfo.xml")
+}
+
 fn file_name(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
-/// Whether a file of the archive is a page: an image, outside the folders and
-/// the `._` files that macOS adds.
-fn is_page(name: &str) -> bool {
+/// Whether a file of the book is a page: an image, outside the folders and the
+/// `._` files that macOS adds.
+pub fn is_page(name: &str) -> bool {
     let hidden = name
         .split(['/', '\\'])
         .any(|part| part == "__MACOSX" || (part.starts_with('.') && part != "." && part != ".."));

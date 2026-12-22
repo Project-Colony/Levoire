@@ -1,5 +1,6 @@
 //! The window: its state, what each message does, and how it is drawn.
 
+mod copies;
 mod keys;
 #[cfg(test)]
 mod pictures;
@@ -9,6 +10,7 @@ mod tests;
 mod undo;
 mod view;
 
+pub use copies::{Copies, CopiesMessage, contents as copy_contents, date as copy_date};
 pub use sheet::{Sheet, SheetAction};
 
 use crate::i18n::{self, t, t_with};
@@ -16,6 +18,7 @@ use crate::library::{
     Book, BookId, Command, Event as LibraryEvent, Librarian, Library, Place, Places, Presence,
     Progress, SeriesChoice,
 };
+use crate::open_with;
 use crate::platform;
 use crate::preferences::{self, Language, Prefs};
 use crate::reading::{self, Action, Desk, Reader};
@@ -29,6 +32,7 @@ use iced::time::{Duration, Instant};
 use iced::widget::operation;
 use iced::{Element, Event, Size, Subscription, Task, Theme, event, keyboard, window};
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use undo::{Given, Undo};
 
@@ -80,6 +84,9 @@ pub struct App {
     undo: Vec<Undo>,
     /// The book opened elsewhere than at its place, and where.
     left_place: Option<(BookId, Place)>,
+    copies: Copies,
+    /// The last book is to be opened as soon as it is known.
+    resume: bool,
 
     window: Option<window::Id>,
     size: Size,
@@ -120,6 +127,11 @@ pub enum Message {
     RemoveFolder(PathBuf),
     Refresh,
     ClearCovers,
+    Copies(CopiesMessage),
+    /// Whether the file manager offers Levoire to open books.
+    OfferOpenWith(bool),
+    /// Puts words on the clipboard.
+    Copy(String),
 
     Search(String),
     OpenSearch,
@@ -157,6 +169,8 @@ impl App {
             is_on_button: false,
             undo: Vec::new(),
             left_place: None,
+            copies: Copies::Closed,
+            resume: false,
             window: None,
             size: Size::ZERO,
             scale: 1.0,
@@ -197,8 +211,10 @@ impl App {
             ));
         }
         app.send(Command::SetFolders(app.prefs.folders.clone()));
-        if let Request::Open(path) = request {
-            app.send(Command::Open(path.clone()));
+        match request {
+            Request::Show => {}
+            Request::Open(path) => app.send(Command::Open(path.clone())),
+            Request::Resume => app.resume = true,
         }
         let requests = match requests {
             Some(requests) => Task::run(asked(requests), Message::Request),
@@ -225,8 +241,12 @@ impl App {
         let Some(reader) = &mut self.reader else {
             return Task::none();
         };
-        let send = |command| {
-            if let Some(librarian) = &self.librarian {
+        let is_secret = reader.is_secret();
+        let send = |command: Command| {
+            // Nothing that this reader does is ever written.
+            if let Some(librarian) = &self.librarian
+                && !(is_secret && command.leaves_trace())
+            {
                 librarian.send(command);
             }
         };
@@ -269,6 +289,7 @@ impl App {
         match message {
             Message::TogglePreferences => {
                 self.preferences_open = !self.preferences_open;
+                self.copies = Copies::Closed;
                 self.category = 0;
                 self.expanded.clear();
                 Task::none()
@@ -311,10 +332,20 @@ impl App {
 
             Message::Library(event) => self.library_event(event),
             Message::Request(request) => {
-                if let Request::Open(path) = request {
-                    self.send(Command::Open(path));
-                }
-                self.window.map_or_else(Task::none, come_to_front)
+                let resumed = match request {
+                    Request::Open(path) => {
+                        self.send(Command::Open(path));
+                        Task::none()
+                    }
+                    // The book that is open is the one to go on with.
+                    Request::Resume if !self.is_reading() => {
+                        self.resume = true;
+                        self.go_on()
+                    }
+                    Request::Resume | Request::Show => Task::none(),
+                };
+                let front = self.window.map_or_else(Task::none, come_to_front);
+                Task::batch([resumed, front])
             }
             Message::Shelves(message) => self.shelves_message(message),
             Message::Reading(message) => self.reading_message(message),
@@ -355,6 +386,16 @@ impl App {
                 self.send(Command::ClearCovers);
                 self.say(t("covers_cleared").to_string(), false);
                 Task::none()
+            }
+
+            Message::Copies(message) => self.copies_message(message),
+            Message::OfferOpenWith(offered) => {
+                self.offer_open_with(offered);
+                Task::none()
+            }
+            Message::Copy(words) => {
+                self.say(t("copied").to_string(), false);
+                iced::clipboard::write(words)
             }
 
             Message::OpenSearch => self.search(String::new()),
@@ -550,7 +591,7 @@ impl App {
                 if let Some(reader) = &mut self.reader {
                     reader.set_library(self.shelves.library());
                 }
-                Task::batch([shelves, header, self.fill_beside()])
+                Task::batch([shelves, header, self.fill_beside(), self.go_on()])
             }
             LibraryEvent::Opened { book, choice } => {
                 // The library knows its number in the series.
@@ -588,6 +629,19 @@ impl App {
                 self.say(words, false);
                 Task::none()
             }
+            LibraryEvent::Copies(copies) => {
+                self.copies_listed(copies);
+                Task::none()
+            }
+            LibraryEvent::CopyFound(found) => {
+                self.copy_found(found);
+                Task::none()
+            }
+            LibraryEvent::CopySaved(saved) => {
+                self.copy_saved(saved);
+                Task::none()
+            }
+            LibraryEvent::Restored(restored) => self.copy_restored(restored),
             LibraryEvent::Store(problem) => {
                 self.warn(problem.message());
                 Task::none()
@@ -596,6 +650,52 @@ impl App {
                 self.warn(t_with("library_not_saved", &[("reason", &reason)]));
                 Task::none()
             }
+        }
+    }
+
+    /// Opens the last book at its place, when that was asked for.
+    fn go_on(&mut self) -> Task<Message> {
+        if !self.resume || !self.knows_library {
+            return Task::none();
+        }
+        if let Some(book) = self.last_read().cloned() {
+            self.resume = false;
+            let choice = self.choice_of(book.id);
+            return self.open(book, choice, None);
+        }
+        // Its file can still be found.
+        if !self.library().searching {
+            self.resume = false;
+            self.say(t("resume_nothing").to_string(), false);
+        }
+        Task::none()
+    }
+
+    /// The book to go on with, among those that can be opened.
+    fn last_read(&self) -> Option<&Book> {
+        let mut books = self.library().reading().into_iter();
+        books.find(|book| book.presence == Presence::Here && book.problem.is_none())
+    }
+
+    fn offer_open_with(&mut self, offered: bool) {
+        let done = open_with::file()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            .and_then(|file| {
+                if offered {
+                    open_with::offer(&file, &open_with::binary()?)?;
+                } else {
+                    open_with::withdraw(&file)?;
+                }
+                open_with::refresh(&file);
+                Ok(())
+            });
+        if let Err(error) = done {
+            tracing::warn!("the entry of the file manager is as it was: {error}");
+            let reason = match error.kind() {
+                io::ErrorKind::AlreadyExists => t("open_with_not_ours").to_string(),
+                _ => wording::reason(&error),
+            };
+            self.warn(t_with("open_with_failed", &[("reason", &reason)]));
         }
     }
 
@@ -644,11 +744,7 @@ impl App {
         if self.is_reading() || self.size.width < WIDE {
             return Task::none();
         }
-        let last = self
-            .library()
-            .reading()
-            .into_iter()
-            .find(|book| book.presence == Presence::Here && book.problem.is_none());
+        let last = self.last_read();
         let shown = self.reader.as_ref().map(|reader| reader.book().id);
         if last.map(|book| book.id) == shown {
             return Task::none();
@@ -673,6 +769,17 @@ impl App {
     /// Opens a book over the whole window: where the reader left it, or `at`
     /// another place.
     fn open(&mut self, book: Book, choice: SeriesChoice, at: Option<Place>) -> Task<Message> {
+        self.open_as(book, choice, at, false)
+    }
+
+    /// The same, and `is_secret` leaves no trace of this reading.
+    fn open_as(
+        &mut self,
+        book: Book,
+        choice: SeriesChoice,
+        at: Option<Place>,
+        is_secret: bool,
+    ) -> Task<Message> {
         self.sheet = None;
         self.preferences_open = false;
         // What was said on the shelves would be over the page.
@@ -681,8 +788,10 @@ impl App {
             self.warn(format!("{}\n{}", book.title, t("book_missing")));
             return Task::none();
         }
-        let shown = self.reader.as_ref().map(Reader::book);
-        let is_here = at.is_none() && shown.is_some_and(|shown| shown.id == book.id);
+        let shown = self.reader.as_ref();
+        let is_here = at.is_none()
+            && shown
+                .is_some_and(|shown| shown.book().id == book.id && shown.is_secret() == is_secret);
         let opening = if is_here {
             Task::none()
         } else {
@@ -690,7 +799,10 @@ impl App {
                 reader.save(desk);
                 Task::none()
             });
-            let (reader, task) = Reader::open(book, choice, at, self.now);
+            let (mut reader, task) = Reader::open(book, choice, at, self.now);
+            if is_secret {
+                reader.leave_no_trace();
+            }
             self.reader = Some(reader);
             task.map(Message::Reading)
         };
@@ -702,6 +814,9 @@ impl App {
     }
 
     fn open_from_shelf(&mut self, spot: &Spot) -> Task<Message> {
+        if let Some(volume) = self.shelves.volume_at(spot) {
+            return self.shelves.open_volume(volume).map(Message::Shelves);
+        }
         let Some((series, index)) = self.library().find(spot.book) else {
             return Task::none();
         };
@@ -724,8 +839,13 @@ impl App {
             Task::none()
         };
         self.offer_left_place();
-        // Nothing of a book that failed can stay beside the shelves.
-        let beside = if self.reader.as_ref().is_some_and(Reader::has_failed) {
+        let is_secret = self.reader.as_ref().is_some_and(Reader::is_secret);
+        if is_secret {
+            self.reader = None;
+        }
+        // Nothing of a book that failed, or that was read without a trace, can
+        // stay beside the shelves.
+        let beside = if is_secret || self.reader.as_ref().is_some_and(Reader::has_failed) {
             self.fill_beside()
         } else {
             Task::none()
@@ -801,6 +921,9 @@ impl App {
     }
 
     fn open_sheet(&mut self, spot: Spot) -> Task<Message> {
+        if let Some(volume) = self.shelves.volume_at(&spot) {
+            return self.shelves.open_volume(volume).map(Message::Shelves);
+        }
         self.sheet = Some(Sheet::new(spot.book));
         self.send(Command::ListBookmarks(spot.book));
         let focus = self.shelves.set_focus(Some(spot));
@@ -829,12 +952,14 @@ impl App {
         let book = series.books[index].clone();
         let folder = series.folder.clone();
         let choice = series.choice;
+        let all: Vec<BookId> = series.books.iter().map(|book| book.id).collect();
         let name = wording::name(&book);
         self.sheet = None;
         match action {
             SheetAction::Close => {}
             SheetAction::Open => return self.open(book, choice, None),
             SheetAction::FromStart => return self.open_at(book, choice, Place::default()),
+            SheetAction::Secretly => return self.open_as(book, choice, None, true),
             SheetAction::At(place) => return self.open_at(book, choice, place),
             SheetAction::Read(read) => {
                 let progress = if read {
@@ -857,13 +982,8 @@ impl App {
                 };
                 self.mark(&[id], progress, t_with("put_back", &[("book", &name)]));
             }
-            SheetAction::Forget => {
-                self.send(Command::SetForgotten {
-                    books: vec![id],
-                    forgotten: true,
-                });
-                self.done(Undo::Forgotten(id), wording::counted("forgotten", 1));
-            }
+            SheetAction::Forget => self.forget(vec![id]),
+            SheetAction::ForgetSeries => self.forget(all),
             SheetAction::ShowFile => {
                 if let Err(error) = platform::show_file(&book.path) {
                     self.warn(t_with(
@@ -877,6 +997,15 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    fn forget(&mut self, books: Vec<BookId>) {
+        let words = wording::counted("forgotten", books.len());
+        self.send(Command::SetForgotten {
+            books: books.clone(),
+            forgotten: true,
+        });
+        self.done(Undo::Forgotten(books), words);
     }
 
     /// Gives a progress to books, and remembers the one they had.

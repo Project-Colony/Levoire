@@ -9,7 +9,9 @@ use crate::library::{Book, BookId, Command, Library};
 use crate::reader::{
     self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Position, Reading, Which,
 };
+use iced::time::Instant;
 use iced::{Size, Task};
+use std::sync::mpsc;
 
 /// The next chapter is opened when this many screens are left.
 const NEXT_CHAPTER: f64 = 3.0;
@@ -42,9 +44,15 @@ impl Reader {
         let Stage::Opening { at, left, .. } = self.stage else {
             return Task::none();
         };
-        let position = book.find(at.position, at.checksum);
+        let position = book.find(at);
         self.guess = Some(book.mode);
-        let (chapter, mut reading, sizes) = self.start_chapter(self.book.clone(), &book, position);
+        let (chapter, mut reading, sizes) =
+            self.start_chapter(self.book.clone(), &book, position, desk);
+        let progress = &self.book.progress;
+        if progress.is_under_way() && at == progress.start() {
+            let was = progress.moved_from.unwrap_or(at.position.page);
+            self.moved = (was != position.page).then_some((was, position.page));
+        }
         if let Some(left) = left.filter(|left| *left != position) {
             reading.came_from(left);
             let page = (left.page + 1).to_string();
@@ -52,6 +60,9 @@ impl Reader {
             self.say(text, Some(("reading_return", Action::Return)), desk.now);
         } else if self.is_whole() && self.is_new && self.choice.mode.is_none() {
             self.present(book.mode, desk);
+        }
+        if self.is_whole() {
+            self.say_what_moved(desk.now);
         }
         self.stage = Stage::Open(Box::new(Open {
             chapters: Chapters::new(reading),
@@ -86,11 +97,21 @@ impl Reader {
         self.say(text, Some((other, Action::ToggleMode)), desk.now);
     }
 
+    /// The file changed since the last time, and the page has another number.
+    pub(super) fn say_what_moved(&mut self, now: Instant) {
+        if let Some((was, is)) = self.moved.take() {
+            let page = |page: usize| (page + 1).to_string();
+            let text = t_with("reading_moved", &[("was", &page(was)), ("is", &page(is))]);
+            self.say(text, None, now);
+        }
+    }
+
     pub(super) fn start_chapter(
         &self,
         book: Book,
         opened: &OpenBook,
         position: Position,
+        desk: &Desk<'_>,
     ) -> (Chapter, Reading, Task<Message>) {
         let archive = opened.archive.clone();
         let mode = self.mode().unwrap_or(opened.mode);
@@ -107,8 +128,10 @@ impl Reader {
         set_view(&mut reading, self.view_size(), self.scale, zoom);
 
         let id = archive.id();
+        let (to, known) = mpsc::channel();
+        (desk.send)(Command::TellSizes { book: book.id, to });
         let (sizes, handle) = Task::run(
-            reader::page_sizes(archive.clone(), position.page),
+            reader::page_sizes(archive.clone(), position.page, known),
             move |sizes| Message::Sizes(id, sizes),
         )
         .abortable();
@@ -167,9 +190,9 @@ impl Reader {
         which: Which,
         id: BookId,
         opened: Result<OpenBook, BookError>,
-        library: &Library,
+        desk: &Desk<'_>,
     ) -> Task<Message> {
-        let Some((series, index)) = library.find(id) else {
+        let Some((series, index)) = desk.library.find(id) else {
             return Task::none();
         };
         let book = series.books[index].clone();
@@ -181,7 +204,7 @@ impl Reader {
                 },
                 _ => Position::default(),
             };
-            self.start_chapter(book, &opened, position)
+            self.start_chapter(book, &opened, position, desk)
         });
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();

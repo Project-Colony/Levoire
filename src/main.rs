@@ -7,6 +7,7 @@ mod i18n;
 mod library;
 mod logging;
 mod motion;
+mod open_with;
 mod picture;
 mod platform;
 mod preferences;
@@ -35,6 +36,8 @@ enum Cli {
     Window,
     /// The window, with this book open.
     Open(PathBuf),
+    /// The window, with the last book open at its place.
+    Resume,
     Version,
     Help,
     Unknown(String),
@@ -50,6 +53,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Cli {
     match arg.to_str() {
         Some("-V" | "--version") => Cli::Version,
         Some("-h" | "--help") => Cli::Help,
+        Some("resume") => Cli::Resume,
         // A name that is not text cannot be an option.
         Some(option) if option.is_empty() || option.starts_with('-') => {
             Cli::Unknown(option.to_string())
@@ -66,6 +70,7 @@ fn usage() -> String {
 }
 
 fn main() -> ExitCode {
+    without_opengl();
     // The system's language until the preferences are read: --help uses it.
     i18n::set_locale(i18n::system_locale());
 
@@ -73,12 +78,13 @@ fn main() -> ExitCode {
     // display and leave nothing on the disk.
     let cli = parse_args(std::env::args_os().skip(1));
     #[cfg(windows)]
-    if !matches!(cli, Cli::Window | Cli::Open(_)) {
+    if !matches!(cli, Cli::Window | Cli::Open(_) | Cli::Resume) {
         attach_parent_console();
     }
     let request = match cli {
         Cli::Window => Request::Show,
         Cli::Open(path) => Request::Open(path),
+        Cli::Resume => Request::Resume,
         Cli::Version => {
             println!("{VERSION_LINE}");
             return ExitCode::SUCCESS;
@@ -149,6 +155,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// iced leaves out the shapes of a canvas on OpenGL, and the words on the spines
+/// are such shapes. Without Vulkan, Metal or DirectX 12, it draws everything
+/// with the processor instead. The variable still lets the user choose.
+fn without_opengl() {
+    const CHOICE: &str = "WGPU_BACKEND";
+    if std::env::var_os(CHOICE).is_none() {
+        // SAFETY: called at the start of main, before any other thread.
+        unsafe { std::env::set_var(CHOICE, "vulkan,metal,dx12") };
+    }
+}
+
 /// Without a desktop, iced ends with a panic instead of an error.
 fn has_display() -> bool {
     let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -194,6 +211,8 @@ mod tests {
         assert_eq!(parse(&["-V"]), Cli::Version);
         assert_eq!(parse(&["--help"]), Cli::Help);
         assert_eq!(parse(&["-h"]), Cli::Help);
+        assert_eq!(parse(&["resume"]), Cli::Resume);
+        assert_eq!(parse(&["./resume"]), Cli::Open("./resume".into()));
         assert_eq!(parse(&["--nope"]), Cli::Unknown("--nope".into()));
         assert_eq!(
             parse(&["a/b.cbz", "--version"]),

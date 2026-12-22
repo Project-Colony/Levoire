@@ -4,9 +4,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     // Command line
     (
         "usage",
-        "Usage: {bin} [OPTION | FILE]\n\n\
-         With no option, {name} opens its window. With a CBZ file, it opens this book,\n\
-         in the window that is already there if there is one.\n\n\
+        "Usage: {bin} [OPTION | FILE | resume]\n\n\
+         With no option, {name} opens its window. With a book, it opens it, in the window\n\
+         that is already there if there is one. A book is a CBZ, CBR, CB7 or CBT file, or\n\
+         a folder of pictures. With the word resume, it opens the last book at its place.\n\n\
          Options:\n\
          \x20 -h, --help     Print this help and exit\n\
          \x20 -V, --version  Print the version and exit",
@@ -23,6 +24,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("name_chapter", "Chapter {number}"),
     ("name_volume", "Volume {number}"),
     ("name_in_series", "{series}, {book}"),
+    ("bound_chapters", "{series}, chapters {first} to {last}"),
+    ("bound_volumes", "{series}, volumes {first} to {last}"),
+    ("bound_books", "{series}, no. {first} to {last}"),
     ("count_chapters", "{count} chapters"),
     ("count_chapters_one", "{count} chapter"),
     ("count_volumes", "{count} volumes"),
@@ -39,6 +43,19 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("state_reading", "Read up to {percent} %"),
     ("state_away", "Its disk is not plugged in"),
     ("state_missing", "Its file is gone. Your place is kept."),
+    ("state_new", "New, not read yet"),
+    ("state_read_on", "Read, finished on {day}"),
+    ("state_read_all", "All read"),
+    ("state_unread_all", "None read yet"),
+    ("date", "{day} {month} {year}"),
+    (
+        "months",
+        "January February March April May June July August September October November December",
+    ),
+    ("moment_today", "today at {time}"),
+    ("moment_yesterday", "yesterday at {time}"),
+    ("moment_day", "{day} at {time}"),
+    ("moment_unknown", "a day that is not known"),
     // The shelves
     ("shelf_reading", "You were here"),
     ("shelf_alone", "Other books"),
@@ -46,6 +63,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("legend", "In the series:"),
     ("legend_read", "already read"),
     ("legend_unread", "not read yet"),
+    ("legend_new", "just arrived"),
+    ("legend_gone", "file gone"),
     (
         "examining",
         "{count} books still to look at for their cover",
@@ -82,13 +101,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Your shelves are empty"),
     (
         "empty_first_desc",
-        "Choose the folder where you keep your comics and manhwa. Levoire shows the CBZ files it finds there (archives of pictures) and leaves them where they are.",
+        "Choose the folder where you keep your comics and manhwa. Levoire shows the books it finds there (CBZ, CBR, CB7 and CBT files, and folders of pictures) and leaves them where they are.",
     ),
-    ("empty_no_books", "No CBZ in your folders"),
-    ("empty_no_books_desc", "Levoire only reads CBZ for now."),
+    ("empty_no_books", "No book in your folders"),
+    (
+        "empty_no_books_desc",
+        "Levoire reads CBZ, CBR, CB7 and CBT files, and folders of at least 3 pictures.",
+    ),
     (
         "empty_no_books_later",
-        "A CBZ that you add shows up here by itself.",
+        "A book that you add shows up here by itself.",
     ),
     ("empty_searching", "Looking in your folders…"),
     (
@@ -106,6 +128,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("found_new", "{count} new books."),
     ("found_new_one", "{count} new book."),
     ("covers_cleared", "The covers are being made again."),
+    ("resume_nothing", "There is no book to go on with."),
+    ("copied", "Copied."),
     // The sheet of a book, and what was done
     ("action_pick_folder", "Choose a folder"),
     ("action_other_folder", "Add another folder"),
@@ -115,18 +139,31 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("action_from_start", "From the start"),
     ("action_mark_read", "Mark as read"),
     ("action_mark_unread", "Mark as not read"),
-    ("action_all_before", "Mark the {count} before it as read"),
-    ("action_all_before_one", "Mark the one before it as read"),
+    ("action_all_before", "Everything before is read ({count})"),
     (
         "action_put_back",
         "Take off the first shelf, and keep my place",
     ),
     ("action_whole_series", "Show the whole series ({count})"),
     ("action_show_file", "Show the file"),
+    ("action_secretly", "Read without a trace"),
+    (
+        "copies_of_file",
+        "The same file is in {count} other places:",
+    ),
+    (
+        "copies_of_file_one",
+        "The same file is in {count} other place:",
+    ),
     ("action_forget", "Forget this book"),
+    ("action_forget_series", "Forget these {count} books"),
+    ("action_forget_series_one", "Forget this book"),
+    ("action_cancel", "Cancel"),
+    ("action_copy", "Copy"),
     ("action_close", "Close"),
     ("bookmark_line", "{page}: {note}"),
     ("card_hint", "Right click or F10: actions"),
+    ("card_volume", "Click or Enter: open the volume"),
     ("marked_read", "{count} books marked as read."),
     ("marked_read_one", "Marked as read."),
     ("marked_unread", "{count} books marked as not read."),
@@ -145,6 +182,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("reading_back", "Shelves"),
     ("reading_opening", "Opening…"),
     ("reading_page", "Page {page}"),
+    (
+        "reading_moved",
+        "This file has changed. You were on page {was}, now page {is}.",
+    ),
+    ("secret_reading", "without a trace"),
+    (
+        "secret_no_bookmark",
+        "Nothing is kept of this reading, bookmarks included.",
+    ),
     ("reading_retry", "Try again"),
     ("reading_as_strip", "Shown as one long strip."),
     ("reading_as_pages", "Shown page by page."),
@@ -211,11 +257,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_damaged",
-        "This file is damaged, or is not really a CBZ. Try to copy or download it again.",
+        "This file is damaged, or is not really a book. Try to copy or download it again.",
     ),
     (
         "book_too_large",
-        "This file is above the limits: 8 GB, and 20,000 files inside.",
+        "This file is above the limits: 8 GB, 20,000 files inside, and 4 GB once unpacked for a CBR or a CB7.",
     ),
     (
         "book_no_pages",
@@ -223,11 +269,19 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "For now, Levoire only reads CBZ files.",
+        "Levoire reads CBZ, CBR, CB7 and CBT files, and folders of at least 3 pictures.",
     ),
     (
-        "book_disguised",
-        "This file is a RAR or 7-Zip archive with the name of a CBZ. Levoire cannot read it: turn it into a real CBZ, which is a ZIP archive.",
+        "book_locked",
+        "This file is protected by a password. Levoire cannot open it.",
+    ),
+    (
+        "book_no_tool",
+        "This is a RAR or 7-Zip archive. Levoire opens it with bsdtar, which is not on this computer. Install the package libarchive (Arch), libarchive-tools (Debian, Ubuntu) or bsdtar (Fedora), then try again.",
+    ),
+    (
+        "book_no_room",
+        "There is not enough room on the disk to unpack this file. Levoire leaves 1 GB free: delete something, then try again.",
     ),
     (
         "page_damaged",
@@ -248,6 +302,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("page_unreadable", "The disk could not be read: {reason}"),
     ("reason_disk_full", "the disk is full"),
     ("reason_refused", "the system refuses it"),
+    ("reason_name", "the name of the folder is not text"),
     // The library file
     (
         "library_newer",
@@ -255,11 +310,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "library_restored",
-        "The library file was damaged. The copy of {day} took its place, so what you read since is not in it. The damaged file is kept as {path}.",
+        "The library was damaged. Restored from the copy made {when}: what you read since is not in it. The damaged file is kept as {path}.",
     ),
     (
         "library_replaced",
-        "The library file was gone or empty. The copy of {day} took its place, so what you read since is not in it.",
+        "The library was gone or empty. Restored from the copy made {when}: what you read since is not in it.",
     ),
     (
         "library_set_aside",
@@ -269,6 +324,33 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "library_unavailable",
         "The library file cannot be used, so your place in the books and your bookmarks are not saved in this session: {reason}.",
     ),
+    (
+        "library_busy",
+        "The library has to be repaired or updated, and another Levoire window uses it. Close the other window, then start again. Until then, nothing is saved here.",
+    ),
+    (
+        "copy_not_one",
+        "This file is not a copy of a library, or it is damaged. Nothing was changed.",
+    ),
+    (
+        "copy_newer",
+        "This copy was made by a newer Levoire. Update this one to restore it. Nothing was changed.",
+    ),
+    (
+        "copy_other_window",
+        "Close the other Levoire window first. Nothing was changed.",
+    ),
+    (
+        "copy_no_library",
+        "The library cannot be written in this session, so nothing can be saved or restored.",
+    ),
+    ("copy_failed", "It could not be done: {reason}."),
+    (
+        "copy_onto_library",
+        "this is the file of the library itself",
+    ),
+    ("copy_saved", "Copy saved: {path}"),
+    ("copy_restored", "The copy took the place of the library."),
     (
         "library_not_saved",
         "The last change was not saved: {reason}.",
@@ -282,11 +364,44 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_folders", "Folders"),
     (
         "preferences_folders_desc",
-        "A folder with several books becomes a series. Removing a folder deletes nothing, and your place in its books is kept.",
+        "A folder with several books becomes a series. Right in the folder you choose, only books with the same words before their number go together. Removing a folder deletes nothing, and your place in its books is kept.",
     ),
     ("preferences_folder_add", "Add a folder"),
     ("preferences_folder_remove", "Remove"),
     ("preferences_folder_search", "Search again"),
+    ("preferences_copies", "Copies of the library"),
+    (
+        "preferences_copies_desc",
+        "The library holds your place in the books, your bookmarks and your settings for each series. Levoire copies it once a day, and keeps 7 of these copies.",
+    ),
+    ("copy_last", "Last copy: {when}."),
+    ("copy_none", "No copy yet."),
+    ("copy_save", "Save a copy"),
+    ("copy_restore", "Restore a copy"),
+    (
+        "copy_choose",
+        "Which copy? You will see what it holds before anything changes.",
+    ),
+    ("copy_no_other", "Levoire has made no copy yet."),
+    ("copy_pick", "Choose a file"),
+    ("copy_line", "Copy made {when}. {contents}"),
+    ("copy_of", "Copy made {when}"),
+    ("copy_contents", "{books} in {series}, {read}."),
+    ("copy_books", "{count} books"),
+    ("copy_books_one", "{count} book"),
+    ("copy_series", "{count} folders"),
+    ("copy_series_one", "{count} folder"),
+    ("copy_read", "{count} read or begun"),
+    ("copy_read_one", "{count} read or begun"),
+    (
+        "copy_restore_desc",
+        "It takes the place of your library. The library of now is copied first, and you can come back to it in the same way.",
+    ),
+    ("copy_restore_this", "Restore this copy"),
+    ("copy_restoring", "Restoring…"),
+    ("pick_copy_save", "Save a copy of the library"),
+    ("pick_copy_title", "Choose a copy of the library"),
+    ("pick_copy_filter", "Copies of a library"),
     (
         "folder_state_away",
         "Not available: its disk is not plugged in, or it was moved",
@@ -322,6 +437,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("keys_open", "Open the book"),
     ("key_menu", "Menu, or F10"),
     ("keys_sheet", "Show what can be done with the book"),
+    ("key_volume", "Enter on a volume"),
+    (
+        "keys_volume",
+        "Open the chapters bound in it. Escape closes it.",
+    ),
     ("key_ctrl_enter", "Ctrl+Enter"),
     (
         "keys_series",
@@ -397,9 +517,30 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_language_en", "English"),
     ("preferences_language_fr", "Français"),
     (
-        "preferences_about_desc",
-        "A reader for comics and manhwa in CBZ files.",
+        "preferences_section_elsewhere",
+        "Open Levoire from elsewhere",
     ),
+    (
+        "preferences_elsewhere_desc",
+        "From the file manager, or with a key of your desktop.",
+    ),
+    ("open_with", "Offer Levoire in “Open with”"),
+    (
+        "open_with_desc",
+        "Writes one file, {path}. A double click still opens the program it opens now: to change that, choose Levoire in the properties of a CBZ file.",
+    ),
+    ("open_with_failed", "“Open with” did not change: {reason}."),
+    (
+        "open_with_not_ours",
+        "a file levoire.desktop is already there, and Levoire did not write it",
+    ),
+    ("resume_title", "Go on reading with one key"),
+    (
+        "resume_desc",
+        "This command opens the last book at your place. In Hyprland, put the line in the file it is named after, with the key you like.",
+    ),
+    ("resume_command", "Command"),
+    ("preferences_about_desc", "A reader for comics and manhwa."),
     ("preferences_about_version", "Version {version}"),
     ("preferences_about_license", "License: GPL-3.0-or-later"),
     ("preferences_about_source", "Source code: {url}"),

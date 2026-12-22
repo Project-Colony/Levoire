@@ -4,11 +4,12 @@
 //! wide and 560 high. A larger one gets larger books, up to a point.
 
 use super::Shelf;
+use super::binding::{self, Bound, Item, Kind, Part, bind};
 use super::draw::is_upright;
 use super::foot;
 use crate::i18n::t;
 use crate::library::natural::fold;
-use crate::library::{Book, BookId, Library, Series};
+use crate::library::{Book, BookId, Library, Presence, Series};
 use crate::wording;
 use colony_ui::Typography;
 use iced::widget::canvas;
@@ -35,6 +36,8 @@ const BETWEEN_COVERS: f32 = 20.0;
 const BETWEEN_SPINES: f32 = 2.0;
 const BETWEEN_RUNS: f32 = 32.0;
 const SPINE: f32 = 20.0;
+/// The thinnest and the thickest volume of bound chapters.
+const VOLUME: (f32, f32) = (27.0, 46.0);
 const FIRST_COVER: Size = Size::new(112.0, 160.0);
 const COVER: Size = Size::new(98.0, 140.0);
 /// How far a ribbon goes above its cover.
@@ -47,8 +50,6 @@ const LABEL: f32 = 13.0;
 const LABEL_ABOVE: f32 = 9.0;
 const BETWEEN_SHELVES: f32 = 27.0;
 const BELOW_FOOT: f32 = 12.0;
-/// The place of the book being read in its run: what comes next shows too.
-const PLACE_IN_RUN: f32 = 0.75;
 /// A run with one or two books still has room for its name.
 const NARROWEST_RUN: f32 = 190.0;
 /// Where the words of a spine start, from its foot, and the least that is left
@@ -69,6 +70,8 @@ pub struct Room<'a> {
     pub opened: Option<&'a Path>,
     /// The first book that shows in the runs that were moved.
     pub starts: &'a HashMap<Shelf, usize>,
+    /// The series that has a whole shelf, because one of its volumes was opened.
+    pub unbound: Option<&'a Shelf>,
     /// The books that have to show in their run.
     pub shown: &'a [(Shelf, BookId)],
 }
@@ -103,17 +106,23 @@ pub struct Run {
     pub x: f32,
     pub width: f32,
     pub books: Vec<Standing>,
-    /// All the books of the run, and which of them show.
+    /// The empty places, with the numbers that are absent there.
+    pub gaps: Vec<(Rectangle, String)>,
+    /// All the books of the run, and which of them show. Those that are bound
+    /// together show too.
     pub all: Vec<BookId>,
     pub visible: Range<usize>,
     /// The rest is on other shelves.
     pub goes_on: bool,
 }
 
-/// A book on its shelf.
+/// A book on its shelf, or several bound together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Standing {
+    /// The first one.
     pub id: BookId,
+    /// The ranks of its books in the run.
+    pub ranks: Range<usize>,
     pub bounds: Rectangle,
     /// Its cover faces the reader. Otherwise, its spine does.
     pub facing: bool,
@@ -138,12 +147,28 @@ pub enum Words {
     },
 }
 
+impl Standing {
+    pub fn is_volume(&self) -> bool {
+        self.ranks.len() > 1
+    }
+}
+
+/// What has a place in a run.
+#[derive(Debug, Clone)]
+enum Slot {
+    Book(usize),
+    /// The numbers that are absent.
+    Gap(String),
+}
+
 struct Candidate<'a> {
     shelf: Shelf,
     label: String,
     label_width: f32,
     books: Vec<&'a Book>,
     widths: Vec<f32>,
+    /// The books with the empty places between them.
+    slots: Vec<Slot>,
     numbered: bool,
     /// The index of the book to show first of all.
     place: usize,
@@ -151,7 +176,44 @@ struct Candidate<'a> {
 
 impl Candidate<'_> {
     fn natural_width(&self, unit: f32) -> f32 {
-        span(&self.widths, BETWEEN_SPINES * unit)
+        let widths: Vec<f32> = self
+            .slots
+            .iter()
+            .map(|slot| self.width(slot, unit))
+            .collect();
+        span(&widths, BETWEEN_SPINES * unit)
+    }
+
+    fn width(&self, slot: &Slot, unit: f32) -> f32 {
+        match slot {
+            Slot::Book(rank) => self.widths[*rank],
+            Slot::Gap(_) => (SPINE * unit).round(),
+        }
+    }
+
+    /// The rank of a book among the books and the empty places.
+    fn slot_of(&self, rank: usize) -> usize {
+        let is_it = |slot: &Slot| matches!(slot, Slot::Book(book) if *book == rank);
+        self.slots.iter().position(is_it).unwrap_or(0)
+    }
+
+    /// The books among some slots.
+    fn ranks_in(&self, slots: &Range<usize>) -> Range<usize> {
+        let mut ranks = self.slots[slots.clone()]
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Book(rank) => Some(*rank),
+                Slot::Gap(_) => None,
+            });
+        let first = ranks.next();
+        let last = ranks.next_back().or(first);
+        first
+            .zip(last)
+            .map_or(0..0, |(first, last)| first..last + 1)
+    }
+
+    fn rank_of(&self, id: BookId) -> Option<usize> {
+        self.books.iter().position(|book| book.id == id)
     }
 }
 
@@ -172,11 +234,10 @@ impl Plan {
 
     pub fn find(&self, shelf: &Shelf, id: BookId) -> Option<(&Row, &Run, &Standing)> {
         self.rows.iter().find_map(|row| {
-            let run = row.runs.iter().find(|run| {
-                run.shelf == *shelf && run.books.iter().any(|standing| standing.id == id)
-            })?;
-            let standing = run.books.iter().find(|standing| standing.id == id)?;
-            Some((row, run, standing))
+            row.runs
+                .iter()
+                .filter(|run| run.shelf == *shelf)
+                .find_map(|run| Some((row, run, run.standing(id)?)))
         })
     }
 
@@ -191,9 +252,8 @@ impl Plan {
     /// The book on the nearest shelf above or below, straight up or down.
     pub fn across(&self, shelf: &Shelf, id: BookId, down: bool) -> Option<(Shelf, BookId)> {
         let row = self.rows.iter().position(|row| {
-            row.runs.iter().any(|run| {
-                run.shelf == *shelf && run.books.iter().any(|standing| standing.id == id)
-            })
+            let mut runs = row.runs.iter();
+            runs.any(|run| run.shelf == *shelf && run.standing(id).is_some())
         })?;
         let x = self.find(shelf, id)?.2.bounds.center_x();
         let mut rows: Box<dyn Iterator<Item = &Row>> = if down {
@@ -211,6 +271,15 @@ impl Plan {
                 })
                 .map(|(run, standing)| (run.shelf.clone(), standing.id))
         })
+    }
+}
+
+impl Run {
+    /// Where a book stands, alone or in a volume.
+    pub fn standing(&self, id: BookId) -> Option<&Standing> {
+        let rank = self.all.iter().position(|book| *book == id)?;
+        let mut books = self.books.iter();
+        books.find(|standing| standing.ranks.contains(&rank))
     }
 }
 
@@ -319,6 +388,7 @@ impl Builder<'_> {
             let size = if index == 0 { FIRST_COVER } else { COVER } * unit;
             books.push(Standing {
                 id: book.id,
+                ranks: index..index + 1,
                 bounds: Rectangle::new(Point::new(x.round(), base - size.height), size),
                 facing: true,
                 words: self.cover_words(book, size.width),
@@ -327,14 +397,15 @@ impl Builder<'_> {
         }
         x += (BETWEEN_RUNS - BETWEEN_COVERS) * unit;
 
-        for book in &reading[facing..] {
+        for (index, book) in reading.iter().enumerate().skip(facing) {
             let width = self.spine_width(book, true);
             if x + width > right {
                 break;
             }
             let height = (122.0 + variation(book, 1, 12.0)) * unit;
             let size = Size::new(width, height);
-            books.push(self.spine(book, self.name_apart(book), x, base, size));
+            let ranks = index..index + 1;
+            books.push(self.spine(book, ranks, self.name_apart(book), x, base, size));
             x += width + BETWEEN_SPINES * unit;
         }
         let all: Vec<BookId> = reading.iter().map(|book| book.id).collect();
@@ -345,6 +416,7 @@ impl Builder<'_> {
             width: x - left,
             visible: 0..books.len(),
             books,
+            gaps: Vec::new(),
             all,
             goes_on: false,
         }]
@@ -377,6 +449,8 @@ impl Builder<'_> {
                 .min(half)
                 .max(named)
                 .min(room);
+            let is_unbound = self.room.unbound == Some(&candidate.shelf);
+            let wish = if is_unbound { room } else { wish };
             if !waiting.is_empty() && used + gap + wish > room + 0.5 {
                 top = finish(&mut waiting, top);
                 used = 0.0;
@@ -402,7 +476,7 @@ impl Builder<'_> {
             .map(|series| {
                 let label = format!("{}, {}", series.name, wording::count(series));
                 let shelf = Shelf::Series(series.folder.clone());
-                self.candidate(shelf, label, series.books.iter().collect(), true)
+                self.series_candidate(shelf, label, series)
             })
             .collect();
         if !alone.is_empty() {
@@ -428,12 +502,28 @@ impl Builder<'_> {
                 .iter()
                 .map(|book| self.spine_width(book, !numbered))
                 .collect(),
-            // Books that have nothing to do with each other start at the first.
+            // Books that have nothing to do with each other show from the first.
             place: if numbered { place(&books) } else { 0 },
+            slots: (0..books.len()).map(Slot::Book).collect(),
             shelf,
             books,
             numbered,
         }
+    }
+
+    fn series_candidate<'a>(
+        &self,
+        shelf: Shelf,
+        label: String,
+        series: &'a Series,
+    ) -> Candidate<'a> {
+        let mut candidate = self.candidate(shelf, label, series.books.iter().collect(), true);
+        // From the last one, so that the ranks before it stay right.
+        for gap in series.gaps.iter().rev() {
+            let empty = Slot::Gap(gap.numbers.clone());
+            candidate.slots.insert(gap.before, empty);
+        }
+        candidate
     }
 
     /// Gives the space left on a shelf to the runs that do not fit whole.
@@ -456,15 +546,30 @@ impl Builder<'_> {
     }
 
     fn run(&self, candidate: &Candidate<'_>, x: f32, room: f32, base: f32) -> Run {
-        let gap = BETWEEN_SPINES * self.unit;
+        let label = self.fitted_label(&candidate.label, room + FIRST_BOOK * self.unit);
         let start = self.room.starts.get(&candidate.shelf).copied();
-        let start =
-            start.unwrap_or_else(|| start_around(&candidate.widths, candidate.place, gap, room));
-        let mut visible = window(&candidate.widths, start, gap, room);
         let shown = self.room.shown.iter().find_map(|(shelf, id)| {
-            (*shelf == candidate.shelf)
-                .then(|| candidate.books.iter().position(|book| book.id == *id))?
+            let is_here = *shelf == candidate.shelf;
+            is_here.then(|| candidate.rank_of(*id))?
         });
+        if candidate.numbered {
+            // From this book on, or around that one.
+            let shown = match (shown, start) {
+                (Some(shown), _) => candidate.slot_of(shown)..candidate.slot_of(shown) + 1,
+                (None, Some(start)) => {
+                    candidate.slot_of(start.min(candidate.books.len() - 1))..candidate.slots.len()
+                }
+                (None, None) => {
+                    let place = candidate.slot_of(candidate.place);
+                    place..place + 1
+                }
+            };
+            let bound = self.bound(candidate, shown, room);
+            return self.stand(candidate, &bound, label, x, base);
+        }
+
+        let gap = BETWEEN_SPINES * self.unit;
+        let mut visible = window(&candidate.widths, start.unwrap_or(0), gap, room);
         if let Some(shown) = shown {
             if shown < visible.start {
                 visible = window(&candidate.widths, shown, gap, room);
@@ -474,33 +579,96 @@ impl Builder<'_> {
             }
         }
 
-        let height = 116.0 * self.unit;
         let mut at = x;
         let books = visible
             .clone()
             .map(|index| {
                 let book = candidate.books[index];
-                let height = if candidate.numbered {
-                    height
-                } else {
-                    (94.0 + variation(book, 1, 29.0)) * self.unit
-                };
+                let height = (94.0 + variation(book, 1, 29.0)) * self.unit;
                 let size = Size::new(candidate.widths[index], height);
-                let name = (!candidate.numbered).then_some((None, book.title.as_str()));
-                let standing =
-                    self.spine(book, name.unwrap_or_else(|| number(book)), at, base, size);
+                let name = (None, book.title.as_str());
+                let standing = self.spine(book, index..index + 1, name, at, base, size);
                 at += size.width + gap;
                 standing
             })
             .collect();
         Run {
             shelf: candidate.shelf.clone(),
-            label: self.fitted_label(&candidate.label, room + FIRST_BOOK * self.unit),
+            label,
             x,
             width: at - gap - x,
             books,
+            gaps: Vec::new(),
             all: candidate.books.iter().map(|book| book.id).collect(),
             visible,
+            goes_on: false,
+        }
+    }
+
+    /// How the books of a series stand in a place that can be too small for all
+    /// of them.
+    fn bound(&self, candidate: &Candidate<'_>, shown: Range<usize>, room: f32) -> Bound {
+        let items: Vec<Item> = candidate
+            .slots
+            .iter()
+            .map(|slot| Item {
+                width: candidate.width(slot, self.unit),
+                kind: match slot {
+                    Slot::Book(rank) => kind_of(candidate.books[*rank]),
+                    Slot::Gap(_) => Kind::Apart,
+                },
+            })
+            .collect();
+        bind(&items, shown, &self.binding(room))
+    }
+
+    fn binding(&self, room: f32) -> binding::Place {
+        // Large letters need a thicker one.
+        let thinnest = (VOLUME.0 * self.unit).max(self.words_size() * 1.4);
+        binding::Place {
+            room,
+            gap: BETWEEN_SPINES * self.unit,
+            volume: (thinnest, (VOLUME.1 * self.unit).max(thinnest)),
+        }
+    }
+
+    /// Stands the parts of a series next to each other, from `x` on.
+    fn stand(
+        &self,
+        candidate: &Candidate<'_>,
+        bound: &Bound,
+        label: String,
+        x: f32,
+        base: f32,
+    ) -> Run {
+        let gap = BETWEEN_SPINES * self.unit;
+        let height = 116.0 * self.unit;
+        let (mut books, mut gaps) = (Vec::new(), Vec::new());
+        let mut at = x;
+        for part in &bound.parts {
+            let slots = &candidate.slots[part.items.clone()];
+            let ranks = candidate.ranks_in(&part.items);
+            let size = Size::new(part.width, height);
+            if let [Slot::Gap(numbers)] = slots {
+                let corner = Point::new(at.round(), (base - height).round());
+                gaps.push((Rectangle::new(corner, size), numbers.clone()));
+            } else if let [book, .., end] = &candidate.books[ranks.clone()] {
+                let words = volume_words(book, end, ranks.len());
+                books.push(self.spine(book, ranks, (Some(&words), ""), at, base, size));
+            } else if let [book] = &candidate.books[ranks.clone()] {
+                books.push(self.spine(book, ranks, number(book), at, base, size));
+            }
+            at += part.width + gap;
+        }
+        Run {
+            shelf: candidate.shelf.clone(),
+            label,
+            x,
+            width: at - gap - x,
+            books,
+            gaps,
+            all: candidate.books.iter().map(|book| book.id).collect(),
+            visible: candidate.ranks_in(&bound.window),
             goes_on: false,
         }
     }
@@ -509,49 +677,52 @@ impl Builder<'_> {
     fn whole_series(&self, series: &Series, rows: &mut Vec<Row>, mut top: f32) -> f32 {
         let (left, right) = self.sides();
         let gap = BETWEEN_SPINES * self.unit;
-        let books: Vec<&Book> = series.books.iter().collect();
-        let read = books.iter().filter(|book| book.progress.finished).count();
+        let read = series
+            .books
+            .iter()
+            .filter(|book| book.progress.finished)
+            .count();
         let read = match read {
             0 => t("count_none_read").to_string(),
             read => wording::counted("count_read", read),
         };
         let label = format!("{}, {}, {read}", series.name, wording::count(series));
-        let candidate = self.candidate(Shelf::Series(series.folder.clone()), label, books, true);
+        let shelf = Shelf::Series(series.folder.clone());
+        let candidate = self.series_candidate(shelf, label, series);
+        let widths = candidate.slots.iter();
+        let widths: Vec<f32> = widths
+            .map(|slot| candidate.width(slot, self.unit))
+            .collect();
 
         let mut next = 0;
-        while next < candidate.books.len() {
-            let visible = row_from(&candidate.widths, next, gap, right - left);
+        while next < widths.len() {
+            let shown = row_from(&widths, next, gap, right - left);
             let row = self.row(top, RUN_HEIGHT * self.unit);
-            let mut x = left;
-            let books = visible
-                .clone()
-                .map(|index| {
-                    let size = Size::new(candidate.widths[index], 116.0 * self.unit);
-                    let book = candidate.books[index];
-                    let standing = self.spine(book, number(book), x, row.base, size);
-                    x += size.width + gap;
-                    standing
-                })
-                .collect();
+            let label = if next == 0 {
+                self.fitted_label(&candidate.label, right - left)
+            } else {
+                String::new()
+            };
+            let bound = Bound {
+                parts: shown
+                    .clone()
+                    .map(|slot| Part {
+                        items: slot..slot + 1,
+                        width: widths[slot],
+                    })
+                    .collect(),
+                window: shown.clone(),
+            };
+            let run = Run {
+                goes_on: true,
+                ..self.stand(&candidate, &bound, label, left, row.base)
+            };
             top = self.below(row.base);
             rows.push(Row {
-                runs: vec![Run {
-                    shelf: candidate.shelf.clone(),
-                    label: if next == 0 {
-                        self.fitted_label(&candidate.label, right - left)
-                    } else {
-                        String::new()
-                    },
-                    x: left,
-                    width: x - gap - left,
-                    books,
-                    all: candidate.books.iter().map(|book| book.id).collect(),
-                    visible: visible.clone(),
-                    goes_on: true,
-                }],
+                runs: vec![run],
                 ..row
             });
-            next = visible.end;
+            next = shown.end;
         }
         top
     }
@@ -571,6 +742,7 @@ impl Builder<'_> {
     fn spine(
         &self,
         book: &Book,
+        ranks: Range<usize>,
         (number, title): (Option<&str>, &str),
         x: f32,
         base: f32,
@@ -599,6 +771,7 @@ impl Builder<'_> {
         };
         Standing {
             id: book.id,
+            ranks,
             bounds: Rectangle::new(Point::new(x.round(), (base - size.height).round()), size),
             facing: false,
             words: Words::Spine {
@@ -655,6 +828,30 @@ fn number(book: &Book) -> (Option<&str>, &str) {
     match &book.number {
         Some(number) => (Some(&number.value), ""),
         None => (None, &book.title),
+    }
+}
+
+/// What is written on a volume: the numbers it goes from and to.
+fn volume_words(first: &Book, last: &Book, count: usize) -> String {
+    match (&first.number, &last.number) {
+        (Some(first), Some(last)) => format!("{}-{}", first.value, last.value),
+        _ => wording::counted("count_books", count),
+    }
+}
+
+/// How a book can be bound with others.
+fn kind_of(book: &Book) -> Kind {
+    let stands_out = book.is_new
+        || book.is_marked
+        || book.presence == Presence::Missing
+        || book.problem.is_some()
+        || book.progress.is_under_way();
+    if stands_out {
+        Kind::Apart
+    } else if book.progress.finished {
+        Kind::Read
+    } else {
+        Kind::Unread
     }
 }
 
@@ -730,20 +927,6 @@ fn window(widths: &[f32], first: usize, gap: f32, room: f32) -> Range<usize> {
         .count()
         .max(1);
     row_from(widths, first.min(widths.len() - last_ones), gap, room)
-}
-
-/// Where a run starts so that `place` shows with most of the past before it.
-fn start_around(widths: &[f32], place: usize, gap: f32, room: f32) -> usize {
-    let mut used = 0.0;
-    let before = widths[..place]
-        .iter()
-        .rev()
-        .take_while(|width| {
-            used += **width + gap;
-            used <= room * PLACE_IN_RUN
-        })
-        .count();
-    place - before
 }
 
 /// The books of `library` that a search finds, with the shelf where they stand.

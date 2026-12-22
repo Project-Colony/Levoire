@@ -44,6 +44,10 @@ fn names(archive: &Archive) -> Vec<&str> {
         .collect()
 }
 
+fn key(archive: &Archive) -> u64 {
+    pages_key(&archive.page_keys())
+}
+
 /// Replaces a field of the only entry of an archive in its index.
 fn patch_index(bytes: &mut [u8], offset: usize, value: &[u8]) {
     let index = bytes
@@ -229,8 +233,8 @@ fn what_is_not_a_book_says_why() {
     );
     assert_eq!(
         Archive::open(folder.path()).unwrap_err(),
-        BookError::Damaged,
-        "a folder named like a book"
+        BookError::NotSupported,
+        "a folder without pictures"
     );
 }
 
@@ -283,7 +287,8 @@ fn clones_read_the_same_file_from_several_threads() {
 fn only_the_formats_levoire_reads_are_books() {
     assert!(is_book(Path::new("a/b.cbz")));
     assert!(is_book(Path::new("B.CBZ")));
-    for other in ["a.epub", "a.pdf", "a.cbr", "a.zip", "cbz", ".cbz"] {
+    assert!(is_book(Path::new("a.cbr")) && is_book(Path::new("a.Cb7")));
+    for other in ["a.epub", "a.pdf", "a.zip", "cbz", ".cbz"] {
         assert!(!is_book(Path::new(other)), "{other}");
     }
 }
@@ -300,10 +305,14 @@ fn a_page_is_found_again_in_another_version_of_the_file() {
             .bytes(),
     )
     .unwrap();
-    assert_eq!(after.find_page(before.page_checksum(1), 1), Some(2));
-    assert_eq!(after.find_page(after.page_checksum(0), 3), Some(3));
-    assert_eq!(after.find_page(0, 0), None);
-    assert_ne!(before.pages_key(), after.pages_key());
+    let (checksum, size) = before.page_mark(1);
+    assert_eq!(after.find_page(checksum.unwrap(), Some(size), 1), Some(2));
+    assert_eq!(after.find_page(checksum.unwrap(), None, 1), Some(2));
+    assert_eq!(after.find_page(checksum.unwrap(), Some(9), 1), None);
+    let credits = after.page_mark(0).0.unwrap();
+    assert_eq!(after.find_page(credits, None, 3), Some(3));
+    assert_eq!(after.find_page(0, None, 0), None);
+    assert_ne!(key(&before), key(&after));
 }
 
 #[test]
@@ -316,7 +325,7 @@ fn the_key_of_the_pages_ignores_what_a_tool_changes() {
     writer.write_all(&page).unwrap();
     writer.start_file("ComicInfo.xml", stored).unwrap();
     let tagged = open_bytes(&writer.finish().unwrap().into_inner()).unwrap();
-    assert_eq!(plain.pages_key(), tagged.pages_key());
+    assert_eq!(key(&plain), key(&tagged));
 }
 
 #[test]
@@ -341,13 +350,6 @@ fn the_parts_of_a_volume_come_from_its_folders_or_its_description() {
 
     let one = open_bytes(&Cbz::new().file("a/1.png", "a").file("a/2.png", "b").bytes()).unwrap();
     assert!(one.parts(&one.info()).is_empty());
-}
-
-#[test]
-fn a_rar_named_cbz_is_recognised() {
-    for start in [&b"Rar!\x1a\x07\x01\x00...."[..], b"7z\xbc\xaf\x27\x1c\0\0"] {
-        assert_eq!(open_bytes(start).unwrap_err(), BookError::Disguised);
-    }
 }
 
 /// Bytes changed at random, always the same way, in a real book. Whatever
@@ -400,3 +402,5 @@ fn a_garbled_book_never_brings_the_program_down() {
     }
     assert!(shown > 500, "the untouched pages still show: {shown}");
 }
+
+mod containers;

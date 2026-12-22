@@ -654,7 +654,7 @@ fn page(number: usize) -> Place {
             page: number,
             offset: 0.0,
         },
-        checksum: None,
+        ..Place::default()
     }
 }
 

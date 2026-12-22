@@ -8,7 +8,7 @@ mod pages;
 
 pub use chapters::{Chapters, Crossed, Which};
 pub use layout::{Placed, Reading, Step, Wanted};
-pub use open::{OpenBook, open, page_sizes};
+pub use open::{OpenBook, PageSizes, open, page_sizes};
 pub use pages::{LoadedPage, PageState, Pages};
 
 /// How the pages follow each other.

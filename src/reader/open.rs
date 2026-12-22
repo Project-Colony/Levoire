@@ -2,12 +2,15 @@
 
 use super::{Direction, Mode, Position};
 use crate::archive::{Archive, BookError};
+use crate::library::{KnownSizes, Place};
 use crate::picture::{self, PageError, PageSize};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc;
 use image::RgbaImage;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::thread;
+use std::time::Duration;
 
 /// How many pages are looked at to choose the mode.
 const SAMPLED_PAGES: usize = 12;
@@ -18,6 +21,9 @@ const SAMPLED_SEAMS: usize = 4;
 /// again. The first is small, to draw the first screen at once.
 const FIRST_GROUP: usize = 4;
 const GROUP: usize = 64;
+/// How long the library has to tell the sizes it knows, before the file is read
+/// for them.
+const KNOWN_SOON: Duration = Duration::from_millis(200);
 /// The proportion, height over width, from which a page is part of a strip. A
 /// printed page is around 1.5.
 const LONG_PAGE: f64 = 1.9;
@@ -38,13 +44,17 @@ pub struct OpenBook {
 }
 
 impl OpenBook {
-    /// Brings back a saved place. When the file was replaced by another
-    /// version, the page is found by its contents.
-    pub fn find(&self, saved: Position, checksum: Option<u32>) -> Position {
-        let page = checksum.and_then(|checksum| self.archive.find_page(checksum, saved.page));
+    /// Brings back a saved place. The file can have been replaced by another
+    /// version that nobody looked at yet: the page is found by its contents.
+    pub fn find(&self, saved: Place) -> Position {
+        let position = saved.position;
+        let last = self.archive.page_count() - 1;
+        let page = saved
+            .checksum
+            .and_then(|checksum| self.archive.find_page(checksum, saved.size, position.page));
         Position {
-            page: page.unwrap_or(saved.page),
-            ..saved
+            page: page.unwrap_or(position.page.min(last)),
+            ..position
         }
     }
 }
@@ -72,24 +82,50 @@ pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<OpenBook, BookErr
     .unwrap_or(Err(BookError::Damaged))
 }
 
+/// The size of some pages of a book.
+#[derive(Debug, Clone)]
+pub struct PageSizes {
+    pub sizes: Vec<(usize, Result<PageSize, PageError>)>,
+    /// They come from the file, and were not known before.
+    pub are_new: bool,
+}
+
 /// The size of every page, in groups, starting with the page `first` where the
-/// reader is. The reading of the file stops when the stream is dropped.
+/// reader is. Those that `known` gives are not read again. The reading of the
+/// file stops when the stream is dropped.
 pub fn page_sizes(
     archive: Archive,
     first: usize,
-) -> impl Stream<Item = Vec<(usize, Result<PageSize, PageError>)>> {
+    known: Receiver<KnownSizes>,
+) -> impl Stream<Item = PageSizes> {
     let (sender, receiver) = mpsc::unbounded();
     thread::spawn(move || {
         let count = archive.page_count();
+        let known = known.recv_timeout(KNOWN_SOON).unwrap_or_default();
+        let is_known = |page: usize| {
+            let (bytes, size) = known.get(page)?;
+            // It can be the table of the file as it was before.
+            size.filter(|_| known.len() == count && archive.page_mark(page).1 == *bytes)
+        };
+        let sizes: Vec<_> = (0..count)
+            .filter_map(|page| Some((page, Ok(is_known(page)?))))
+            .collect();
+        let are_new = false;
+        if !sizes.is_empty() && sender.unbounded_send(PageSizes { sizes, are_new }).is_err() {
+            return;
+        }
+
         let first = first.min(count);
-        let pages: Vec<usize> = (first..count).chain(0..first).collect();
-        let (start, rest) = pages.split_at(FIRST_GROUP.min(count));
+        let pages = (first..count).chain(0..first);
+        let pages: Vec<usize> = pages.filter(|page| is_known(*page).is_none()).collect();
+        let (start, rest) = pages.split_at(FIRST_GROUP.min(pages.len()));
         for group in [start].into_iter().chain(rest.chunks(GROUP)) {
-            let sizes = group
-                .iter()
-                .map(|page| (*page, page_size(&archive, *page)))
-                .collect();
-            if sender.unbounded_send(sizes).is_err() {
+            let sizes = group.iter().map(|page| (*page, page_size(&archive, *page)));
+            let sizes = PageSizes {
+                sizes: sizes.collect(),
+                are_new: true,
+            };
+            if !group.is_empty() && sender.unbounded_send(sizes).is_err() {
                 return;
             }
         }
@@ -309,14 +345,17 @@ mod tests {
             .file("2.png", "two")
             .save(&folder.path().join("a.cbz"));
         let book = run(open(path, Some(Mode::Page))).unwrap();
-        let saved = Position {
-            page: 1,
-            offset: 0.3,
+        let saved = |page, (checksum, size): (Option<u32>, u64)| Place {
+            position: Position { page, offset: 0.3 },
+            checksum,
+            size: Some(size),
         };
-        let two = book.archive.page_checksum(2);
-        assert_eq!(book.find(saved, Some(two)).page, 2);
-        assert_eq!(book.find(saved, Some(1)), saved, "a page that is gone");
-        assert_eq!(book.find(saved, None), saved);
+        let two = book.archive.page_mark(2);
+        assert_eq!(book.find(saved(1, two)).page, 2);
+        assert_eq!(book.find(saved(1, (Some(1), 3))).page, 1, "it is gone");
+        assert_eq!(book.find(saved(1, (None, 3))).page, 1);
+        assert_eq!(book.find(saved(9, (None, 3))).page, 2, "a shorter book");
+        assert_eq!(book.find(saved(1, two)).offset, 0.3);
     }
 
     #[test]
@@ -333,9 +372,11 @@ mod tests {
         }
         let archive = Archive::open(&book.save(&folder.path().join("a.cbz"))).unwrap();
 
-        let groups: Vec<_> = block_on(page_sizes(archive, 30).collect());
-        assert_eq!(groups[0].len(), FIRST_GROUP);
-        let sizes: Vec<_> = groups.into_iter().flatten().collect();
+        let nobody = || std::sync::mpsc::channel().1;
+        let groups: Vec<_> = block_on(page_sizes(archive.clone(), 30, nobody()).collect());
+        assert_eq!(groups[0].sizes.len(), FIRST_GROUP);
+        assert!(groups.iter().all(|group| group.are_new));
+        let sizes: Vec<_> = groups.into_iter().flat_map(|group| group.sizes).collect();
         assert_eq!(sizes.len(), 40);
         assert_eq!(sizes[0].0, 30);
         assert_eq!(sizes[10].0, 0);
@@ -346,5 +387,27 @@ mod tests {
                 .filter(|(page, _)| *page != 2)
                 .all(|(page, size)| size.as_ref().unwrap().width == *page as u32 + 1)
         );
+
+        // The next time, only what is not known is read.
+        let read = |known: KnownSizes| -> Vec<_> {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(known).unwrap();
+            block_on(page_sizes(archive.clone(), 0, receiver).collect())
+        };
+        let known = |page: usize| {
+            let size = PageSize {
+                width: 7,
+                height: 7,
+            };
+            (archive.page_mark(page).1, (page != 5).then_some(size))
+        };
+        let mut table: KnownSizes = (0..40).map(known).collect();
+        let groups = read(table.clone());
+        assert_eq!((groups[0].sizes.len(), groups[0].are_new), (39, false));
+        assert_eq!((groups[1].sizes[0].0, groups[1].are_new), (5, true));
+        assert_eq!(groups.len(), 2);
+        // A table of the file as it was before does not count.
+        table.pop();
+        assert!(read(table).iter().all(|group| group.are_new));
     }
 }

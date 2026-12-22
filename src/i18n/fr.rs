@@ -6,9 +6,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     // Command line
     (
         "usage",
-        "Utilisation\u{a0}: {bin} [OPTION | FICHIER]\n\n\
-         Sans option, {name} ouvre sa fenêtre. Avec un fichier CBZ, il ouvre ce livre,\n\
-         dans la fenêtre déjà là s’il y en a une.\n\n\
+        "Utilisation\u{a0}: {bin} [OPTION | FICHIER | resume]\n\n\
+         Sans option, {name} ouvre sa fenêtre. Avec un livre, il l’ouvre, dans la fenêtre\n\
+         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7 ou CBT, ou un\n\
+         dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre place.\n\n\
          Options\u{a0}:\n\
          \x20 -h, --help     Affiche cette aide et quitte\n\
          \x20 -V, --version  Affiche la version et quitte",
@@ -25,6 +26,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("name_chapter", "Chapitre {number}"),
     ("name_volume", "Tome {number}"),
     ("name_in_series", "{series}, {book}"),
+    ("bound_chapters", "{series}, chapitres {first} à {last}"),
+    ("bound_volumes", "{series}, tomes {first} à {last}"),
+    ("bound_books", "{series}, n° {first} à {last}"),
     ("count_chapters", "{count} chapitres"),
     ("count_chapters_one", "{count} chapitre"),
     ("count_volumes", "{count} tomes"),
@@ -44,6 +48,19 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "state_missing",
         "Son fichier a disparu. Votre place est gardée.",
     ),
+    ("state_new", "Nouveau, pas encore lu"),
+    ("state_read_on", "Lu, fini le {day}"),
+    ("state_read_all", "Tous lus"),
+    ("state_unread_all", "Aucun lu pour l’instant"),
+    ("date", "{day} {month} {year}"),
+    (
+        "months",
+        "janvier février mars avril mai juin juillet août septembre octobre novembre décembre",
+    ),
+    ("moment_today", "aujourd’hui à {time}"),
+    ("moment_yesterday", "hier à {time}"),
+    ("moment_day", "le {day} à {time}"),
+    ("moment_unknown", "un jour inconnu"),
     // The shelves
     ("shelf_reading", "Vous en étiez là"),
     ("shelf_alone", "Autres livres"),
@@ -51,6 +68,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("legend", "Dans les séries\u{a0}:"),
     ("legend_read", "déjà lu"),
     ("legend_unread", "pas encore lu"),
+    ("legend_new", "vient d’arriver"),
+    ("legend_gone", "fichier disparu"),
     (
         "examining",
         "Encore {count} livres à ouvrir pour leur couverture",
@@ -87,16 +106,16 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Vos étagères sont vides"),
     (
         "empty_first_desc",
-        "Choisissez le dossier où vous rangez vos BD et vos manhwa. Levoire montre les fichiers CBZ qu’il y trouve (des images dans une archive) et les laisse à leur place.",
+        "Choisissez le dossier où vous rangez vos BD et vos manhwa. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7 et CBT, et dossiers d’images) et les laisse à leur place.",
     ),
-    ("empty_no_books", "Aucun CBZ dans vos dossiers"),
+    ("empty_no_books", "Aucun livre dans vos dossiers"),
     (
         "empty_no_books_desc",
-        "Levoire ne lit que les CBZ pour l’instant.",
+        "Levoire lit les fichiers CBZ, CBR, CB7 et CBT, et les dossiers d’au moins 3 images.",
     ),
     (
         "empty_no_books_later",
-        "Un CBZ que vous ajoutez apparaît ici tout seul.",
+        "Un livre que vous ajoutez apparaît ici tout seul.",
     ),
     ("empty_searching", "Recherche dans vos dossiers…"),
     (
@@ -117,6 +136,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "covers_cleared",
         "Les couvertures sont en train d’être refaites.",
     ),
+    ("resume_nothing", "Il n’y a pas de livre à reprendre."),
+    ("copied", "Copié."),
     // The sheet of a book, and what was done
     ("action_pick_folder", "Choisir un dossier"),
     ("action_other_folder", "Ajouter un autre dossier"),
@@ -126,21 +147,31 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("action_from_start", "Depuis le début"),
     ("action_mark_read", "Marquer comme lu"),
     ("action_mark_unread", "Marquer comme non lu"),
-    (
-        "action_all_before",
-        "Marquer les {count} précédents comme lus",
-    ),
-    ("action_all_before_one", "Marquer le précédent comme lu"),
+    ("action_all_before", "Tout ce qui précède est lu ({count})"),
     (
         "action_put_back",
         "Retirer de la première étagère, en gardant ma place",
     ),
     ("action_whole_series", "Voir toute la série ({count})"),
     ("action_show_file", "Montrer le fichier"),
+    ("action_secretly", "Lire sans laisser de trace"),
+    (
+        "copies_of_file",
+        "Le même fichier est à {count} autres endroits\u{a0}:",
+    ),
+    (
+        "copies_of_file_one",
+        "Le même fichier est à {count} autre endroit\u{a0}:",
+    ),
     ("action_forget", "Oublier ce livre"),
+    ("action_forget_series", "Oublier ces {count} livres"),
+    ("action_forget_series_one", "Oublier ce livre"),
+    ("action_cancel", "Annuler"),
+    ("action_copy", "Copier"),
     ("action_close", "Fermer"),
     ("bookmark_line", "{page}\u{a0}: {note}"),
     ("card_hint", "Clic droit ou F10\u{a0}: actions"),
+    ("card_volume", "Clic ou Entrée\u{a0}: ouvrir le volume"),
     ("marked_read", "{count} livres marqués comme lus."),
     ("marked_read_one", "Marqué comme lu."),
     ("marked_unread", "{count} livres marqués comme non lus."),
@@ -162,6 +193,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("reading_back", "Étagères"),
     ("reading_opening", "Ouverture…"),
     ("reading_page", "Page {page}"),
+    (
+        "reading_moved",
+        "Ce fichier a changé. Vous étiez à la page {was}, devenue la page {is}.",
+    ),
+    ("secret_reading", "sans trace"),
+    (
+        "secret_no_bookmark",
+        "Rien n’est gardé de cette lecture, marque-pages compris.",
+    ),
     ("reading_retry", "Réessayer"),
     ("reading_as_strip", "Affiché en une longue bande."),
     ("reading_as_pages", "Affiché page par page."),
@@ -225,11 +265,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_damaged",
-        "Ce fichier est abîmé, ou n’est pas vraiment un CBZ. Essayez de le copier ou de le télécharger à nouveau.",
+        "Ce fichier est abîmé, ou n’est pas vraiment un livre. Essayez de le copier ou de le télécharger à nouveau.",
     ),
     (
         "book_too_large",
-        "Ce fichier dépasse les limites\u{a0}: 8 Go, et 20 000 fichiers à l’intérieur.",
+        "Ce fichier dépasse les limites\u{a0}: 8 Go, 20 000 fichiers à l’intérieur, et 4 Go une fois décompressé pour un CBR ou un CB7.",
     ),
     (
         "book_no_pages",
@@ -237,11 +277,19 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "Pour l’instant, Levoire ne lit que les fichiers CBZ.",
+        "Levoire lit les fichiers CBZ, CBR, CB7 et CBT, et les dossiers d’au moins 3 images.",
     ),
     (
-        "book_disguised",
-        "Ce fichier est une archive RAR ou 7-Zip qui porte le nom d’un CBZ. Levoire ne sait pas la lire\u{a0}: transformez-la en vrai CBZ, qui est une archive ZIP.",
+        "book_locked",
+        "Ce fichier est protégé par un mot de passe. Levoire ne peut pas l’ouvrir.",
+    ),
+    (
+        "book_no_tool",
+        "C’est une archive RAR ou 7-Zip. Levoire l’ouvre avec bsdtar, qui n’est pas sur cet ordinateur. Installez le paquet libarchive (Arch), libarchive-tools (Debian, Ubuntu) ou bsdtar (Fedora), puis réessayez.",
+    ),
+    (
+        "book_no_room",
+        "Il n’y a pas assez de place sur le disque pour décompresser ce fichier. Levoire laisse 1 Go libre\u{a0}: supprimez quelque chose, puis réessayez.",
     ),
     (
         "page_damaged",
@@ -265,6 +313,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("reason_disk_full", "le disque est plein"),
     ("reason_refused", "le système le refuse"),
+    ("reason_name", "le nom du dossier n’est pas du texte"),
     // The library file
     (
         "library_newer",
@@ -272,11 +321,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "library_restored",
-        "Le fichier de la bibliothèque était abîmé. La copie du {day} l’a remplacé, sans ce que vous avez lu depuis. Le fichier abîmé est gardé sous le nom {path}.",
+        "La bibliothèque était abîmée. Elle vient de la copie faite {when}\u{a0}: ce que vous avez lu depuis n’y est pas. Le fichier abîmé est gardé sous le nom {path}.",
     ),
     (
         "library_replaced",
-        "Le fichier de la bibliothèque avait disparu ou était vide. La copie du {day} l’a remplacé, sans ce que vous avez lu depuis.",
+        "La bibliothèque avait disparu ou était vide. Elle vient de la copie faite {when}\u{a0}: ce que vous avez lu depuis n’y est pas.",
     ),
     (
         "library_set_aside",
@@ -285,6 +334,36 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "library_unavailable",
         "Le fichier de la bibliothèque est inutilisable, donc votre place dans les livres et vos marque-pages ne sont pas enregistrés pendant cette session\u{a0}: {reason}.",
+    ),
+    (
+        "library_busy",
+        "La bibliothèque doit être réparée ou mise à jour, et une autre fenêtre de Levoire l’utilise. Fermez l’autre fenêtre, puis relancez. D’ici là, rien n’est enregistré ici.",
+    ),
+    (
+        "copy_not_one",
+        "Ce fichier n’est pas une copie de bibliothèque, ou il est abîmé. Rien n’a changé.",
+    ),
+    (
+        "copy_newer",
+        "Cette copie vient d’un Levoire plus récent. Mettez celui-ci à jour pour la restaurer. Rien n’a changé.",
+    ),
+    (
+        "copy_other_window",
+        "Fermez d’abord l’autre fenêtre de Levoire. Rien n’a changé.",
+    ),
+    (
+        "copy_no_library",
+        "La bibliothèque ne peut pas être écrite pendant cette session, donc rien ne peut être enregistré ni restauré.",
+    ),
+    ("copy_failed", "Cela n’a pas pu se faire\u{a0}: {reason}."),
+    (
+        "copy_onto_library",
+        "c’est le fichier de la bibliothèque elle-même",
+    ),
+    ("copy_saved", "Copie enregistrée\u{a0}: {path}"),
+    (
+        "copy_restored",
+        "La copie a pris la place de la bibliothèque.",
     ),
     (
         "library_not_saved",
@@ -299,11 +378,44 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_folders", "Dossiers"),
     (
         "preferences_folders_desc",
-        "Un dossier qui contient plusieurs livres devient une série. Retirer un dossier ne supprime rien, et votre place dans ses livres est gardée.",
+        "Un dossier qui contient plusieurs livres devient une série. À la racine du dossier choisi, seuls les livres qui ont les mêmes mots avant leur numéro vont ensemble. Retirer un dossier ne supprime rien, et votre place dans ses livres est gardée.",
     ),
     ("preferences_folder_add", "Ajouter un dossier"),
     ("preferences_folder_remove", "Retirer"),
     ("preferences_folder_search", "Chercher à nouveau"),
+    ("preferences_copies", "Copies de la bibliothèque"),
+    (
+        "preferences_copies_desc",
+        "La bibliothèque contient votre place dans les livres, vos marque-pages et vos réglages pour chaque série. Levoire la copie une fois par jour, et garde 7 de ces copies.",
+    ),
+    ("copy_last", "Dernière copie\u{a0}: {when}."),
+    ("copy_none", "Aucune copie pour l’instant."),
+    ("copy_save", "Enregistrer une copie"),
+    ("copy_restore", "Restaurer une copie"),
+    (
+        "copy_choose",
+        "Quelle copie\u{a0}? Vous verrez ce qu’elle contient avant que rien ne change.",
+    ),
+    ("copy_no_other", "Levoire n’a pas encore fait de copie."),
+    ("copy_pick", "Choisir un fichier"),
+    ("copy_line", "Copie faite {when}. {contents}"),
+    ("copy_of", "Copie faite {when}"),
+    ("copy_contents", "{books} dans {series}, {read}."),
+    ("copy_books", "{count} livres"),
+    ("copy_books_one", "{count} livre"),
+    ("copy_series", "{count} dossiers"),
+    ("copy_series_one", "{count} dossier"),
+    ("copy_read", "{count} lus ou commencés"),
+    ("copy_read_one", "{count} lu ou commencé"),
+    (
+        "copy_restore_desc",
+        "Elle prend la place de votre bibliothèque. Celle de maintenant est copiée d’abord, et vous pouvez y revenir de la même façon.",
+    ),
+    ("copy_restore_this", "Restaurer cette copie"),
+    ("copy_restoring", "Restauration…"),
+    ("pick_copy_save", "Enregistrer une copie de la bibliothèque"),
+    ("pick_copy_title", "Choisir une copie de la bibliothèque"),
+    ("pick_copy_filter", "Copies de bibliothèque"),
     (
         "folder_state_away",
         "Pas disponible\u{a0}: son disque n’est pas branché, ou il a été déplacé",
@@ -342,6 +454,11 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("keys_open", "Ouvrir le livre"),
     ("key_menu", "Menu, ou F10"),
     ("keys_sheet", "Montrer ce qu’on peut faire du livre"),
+    ("key_volume", "Entrée sur un volume"),
+    (
+        "keys_volume",
+        "Ouvrir les chapitres reliés dedans. Échap le referme.",
+    ),
     ("key_ctrl_enter", "Ctrl+Entrée"),
     (
         "keys_series",
@@ -422,10 +539,34 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_language_auto", "Automatique"),
     ("preferences_language_en", "English"),
     ("preferences_language_fr", "Français"),
+    ("preferences_section_elsewhere", "Ouvrir Levoire d’ailleurs"),
     (
-        "preferences_about_desc",
-        "Un lecteur de BD et de manhwa en fichiers CBZ.",
+        "preferences_elsewhere_desc",
+        "Depuis le gestionnaire de fichiers, ou avec une touche de votre bureau.",
     ),
+    (
+        "open_with",
+        "Proposer Levoire dans «\u{a0}Ouvrir avec\u{a0}»",
+    ),
+    (
+        "open_with_desc",
+        "Écrit un seul fichier, {path}. Un double clic ouvre toujours le même programme qu’avant\u{a0}: pour changer cela, choisissez Levoire dans les propriétés d’un fichier CBZ.",
+    ),
+    (
+        "open_with_failed",
+        "«\u{a0}Ouvrir avec\u{a0}» n’a pas changé\u{a0}: {reason}.",
+    ),
+    (
+        "open_with_not_ours",
+        "un fichier levoire.desktop est déjà là, et ce n’est pas Levoire qui l’a écrit",
+    ),
+    ("resume_title", "Reprendre la lecture avec une touche"),
+    (
+        "resume_desc",
+        "Cette commande ouvre le dernier livre à votre place. Dans Hyprland, mettez la ligne dans le fichier dont elle porte le nom, avec la touche de votre choix.",
+    ),
+    ("resume_command", "Commande"),
+    ("preferences_about_desc", "Un lecteur de BD et de manhwa."),
     ("preferences_about_version", "Version {version}"),
     (
         "preferences_about_license",

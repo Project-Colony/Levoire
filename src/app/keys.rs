@@ -1,5 +1,6 @@
 //! What the keys do, on each screen.
 
+use super::copies::{Copies, CopiesMessage};
 use super::{App, Message};
 use crate::preferences;
 use crate::reading::{Action, Panel, Reader, Zoom};
@@ -104,7 +105,12 @@ impl App {
 
     fn preferences_key(&mut self, press: &Press) -> Task<Message> {
         match press.key {
-            Key::Named(Named::Escape) => return self.update(Message::TogglePreferences),
+            Key::Named(Named::Escape) if matches!(self.copies, Copies::Closed) => {
+                return self.update(Message::TogglePreferences);
+            }
+            Key::Named(Named::Escape) => {
+                return self.update(Message::Copies(CopiesMessage::Cancel));
+            }
             Key::Named(Named::ArrowDown) => {
                 self.category = (self.category + 1).min(preferences::ABOUT);
             }
@@ -181,7 +187,8 @@ impl App {
         is_bad
     }
 
-    /// One step back at a time: the search, the series, then the focus.
+    /// One step back at a time: the search, the series, the volume, then the
+    /// focus.
     fn leave(&mut self) -> Task<Message> {
         if self.close_warning() {
             return Task::none();
@@ -191,6 +198,9 @@ impl App {
         }
         if self.shelves.opened().is_some() {
             return self.update(Message::AllShelves);
+        }
+        if self.shelves.is_unbound() {
+            return self.shelves.close_volume().map(Message::Shelves);
         }
         if self.fullscreen {
             return self.toggle_fullscreen();

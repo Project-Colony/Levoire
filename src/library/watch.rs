@@ -91,6 +91,7 @@ fn concerns_books(event: &Event, folders: &[PathBuf]) -> bool {
         .filter(|path| !is_hidden(path, folders))
         .any(|path| {
             archive::is_book(path)
+                || path.file_name().is_some_and(archive::folder::is_part)
                 // What is gone could have been a folder: its name does not tell.
                 || (!is_surely_a_file && (path.is_dir() || !path.exists()))
         })
@@ -132,6 +133,7 @@ mod tests {
         assert!(concerns(removed, "a/1.cbz"));
         assert!(concerns(EventKind::Create(CreateKind::Folder), "a"));
         assert!(concerns(EventKind::Remove(RemoveKind::Folder), "gone"));
+        assert!(concerns(created, "a/Ch 1/001.jpg"));
         assert!(!concerns(created, "a/x.tmp"));
         assert!(!concerns(removed, "a/x.tmp"));
         assert!(!concerns(removed, "a/.cache/1.cbz"));

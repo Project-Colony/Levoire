@@ -117,7 +117,7 @@ fn paths(library: &Library) -> Vec<String> {
 fn at(page: usize) -> Place {
     Place {
         position: Position { page, offset: 0.5 },
-        checksum: None,
+        ..Place::default()
     }
 }
 
@@ -127,11 +127,11 @@ fn the_books_of_a_folder_appear_then_their_covers() {
     desk.add("a/10.cbz", 2);
     desk.add("a/9.cbz", 1);
     fs::write(desk.books().join("broken.cbz"), "not an archive").unwrap();
-    fs::write(desk.books().join("other.cbr"), "").unwrap();
+    fs::write(desk.books().join("other.pdf"), "").unwrap();
     desk.use_books();
 
     let library = desk.settled();
-    assert_eq!(library.others, BTreeMap::from([("cbr", 1)]));
+    assert_eq!(library.others, BTreeMap::from([("pdf", 1)]));
     assert_eq!(paths(&library), ["a/9.cbz", "a/10.cbz", "books/broken.cbz"]);
     let folder = &library.folders[0];
     assert!(folder.available && folder.watched);
@@ -216,7 +216,12 @@ fn files_that_come_and_go_are_noticed() {
     let desk = Desk::new();
     let first = desk.add("a/1.cbz", 1);
     desk.use_books();
-    desk.settled();
+    let id = desk.settled().series[0].books[0].id;
+    desk.librarian.send(Command::SavePlace {
+        book: id,
+        place: at(0),
+        share: 0.5,
+    });
 
     desk.add("new/b/2.cbz", 1);
     let library = desk.library(|library| library.series.len() == 2);
@@ -228,7 +233,6 @@ fn files_that_come_and_go_are_noticed() {
     let library = desk.library(|library| presence(library) == Presence::Missing);
     assert_eq!(library.series.len(), 2, "it stays on its shelf");
 
-    let id = library.series[0].books[0].id;
     let forget = |forgotten| {
         desk.librarian.send(Command::SetForgotten {
             books: vec![id],
@@ -306,7 +310,7 @@ fn a_file_outside_the_library_keeps_its_place_too() {
     fs::copy(&moved, &copy).unwrap();
     let copy = desk.open(copy).unwrap();
     assert_ne!(copy.id, book.id);
-    assert_eq!(copy.progress, Progress::default());
+    assert_eq!(copy.progress.place, at(4), "the same book in another place");
 
     assert_eq!(
         desk.open(moved.with_file_name("none.cbz")),
@@ -414,8 +418,9 @@ fn quick_changes_of_folders_end_with_the_right_books() {
     let library = desk.library(|library| {
         library.folders.len() == 2 && !library.searching && library.to_examine == 0
     });
-    assert_eq!(library.series[0].books.len(), 200);
-    assert_eq!(library.series[1].books.len(), 1);
+    // Right in a chosen folder, a lone book has its own name.
+    let counts = library.series.iter().map(|series| series.books.len());
+    assert_eq!(counts.collect::<Vec<_>>(), [1, 200]);
 }
 
 #[test]

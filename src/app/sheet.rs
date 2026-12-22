@@ -3,13 +3,16 @@
 use super::Message;
 use crate::buttons;
 use crate::i18n::{t, t_with};
-use crate::library::{BookId, Bookmark, Library, Place, Presence};
+use crate::library::{BookId, Bookmark, Library, Place, Presence, Series};
 use crate::shelves::Shelves;
 use crate::wording;
 use colony_ui::Typography;
 use colony_ui::theme::Palette;
 use iced::widget::{Column, column, container, image, row, scrollable, space, text};
 use iced::{ContentFit, Element, Fill, Length, Size};
+
+/// How many other places of a file are named.
+const MOST_COPIES: usize = 4;
 
 pub struct Sheet {
     pub book: BookId,
@@ -21,14 +24,23 @@ pub enum SheetAction {
     Close,
     Open,
     FromStart,
+    /// Opens the book and writes nothing of it.
+    Secretly,
     /// Opens the book at a bookmark.
     At(Place),
     Read(bool),
     AllBefore,
     PutBack,
     Forget,
+    /// All the books of a series whose files are gone.
+    ForgetSeries,
     ShowFile,
     WholeSeries,
+}
+
+/// "Everything before is read (59 chapters)".
+fn counted_as(series: &Series, key: &str, count: usize) -> String {
+    t_with(key, &[("count", &wording::count_as(series, count))])
 }
 
 impl Sheet {
@@ -70,6 +82,12 @@ impl Sheet {
             facts = facts.push(quiet(wording::counted("count_pages", pages)));
         }
         facts = facts.push(quiet(book.path.display().to_string()));
+        if !book.copies.is_empty() {
+            facts = facts.push(quiet(wording::counted("copies_of_file", book.copies.len())));
+            for copy in book.copies.iter().take(MOST_COPIES) {
+                facts = facts.push(quiet(copy.path.display().to_string()));
+            }
+        }
 
         let cover = book.cover.as_deref().and_then(|path| shelves.cover(path));
         let is_narrow = window.width < 420.0 * typo.scale;
@@ -110,7 +128,7 @@ impl Sheet {
         }
         let before = library.unread_before(book.id).len();
         if before > 0 {
-            let words = wording::counted("action_all_before", before);
+            let words = counted_as(series, "action_all_before", before);
             actions.push((words, SheetAction::AllBefore));
         }
         if library
@@ -126,8 +144,19 @@ impl Sheet {
             actions.push((words, SheetAction::WholeSeries));
         }
         match book.presence {
-            Presence::Here => actions.push((t("action_show_file").into(), SheetAction::ShowFile)),
-            Presence::Missing => actions.push((t("action_forget").into(), SheetAction::Forget)),
+            Presence::Here => {
+                if book.problem.is_none() {
+                    actions.push((t("action_secretly").into(), SheetAction::Secretly));
+                }
+                actions.push((t("action_show_file").into(), SheetAction::ShowFile));
+            }
+            Presence::Missing => {
+                actions.push((t("action_forget").into(), SheetAction::Forget));
+                if series.is_missing() && !series.is_alone() {
+                    let words = wording::counted("action_forget_series", series.books.len());
+                    actions.push((words, SheetAction::ForgetSeries));
+                }
+            }
             // Its file is there, on a disk that comes back.
             Presence::Away => {}
         }

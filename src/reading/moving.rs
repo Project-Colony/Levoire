@@ -135,7 +135,7 @@ impl Reader {
                 page: book.pages.unwrap_or(1).saturating_sub(1),
                 offset: 0.0,
             },
-            checksum: None,
+            ..Place::default()
         });
         self.open_other(book.clone(), at, desk.now)
     }
@@ -153,6 +153,7 @@ impl Reader {
         self.panel = None;
         self.bookmarks.clear();
         self.noting = false;
+        self.moved = None;
         self.guess = None;
         self.is_new = book.progress.opened.is_none();
         self.stage = Stage::Opening {

@@ -2,24 +2,24 @@
 //! moved.
 
 use super::BookId;
-use crate::archive::{self, Archive};
+use crate::archive::{self, PageKey, folder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How much of the end of a file makes its fingerprint. That is where a CBZ
-/// lists the name, size and checksum of each page.
+/// How much of a file makes its fingerprint. The end of a CBZ is enough: it
+/// lists the name, size and checksum of each page there.
 const FINGERPRINT: u64 = 64 << 10;
 /// Folders deeper than this are not looked into.
 const DEEPEST: usize = 32;
 
 /// What people also keep with their comics. It is counted, to say why these
 /// files are not on the shelves.
-const OTHER_FORMATS: &[&str] = &["cb7", "cbr", "cbt", "epub", "pdf"];
+const OTHER_FORMATS: &[&str] = &["epub", "pdf"];
 
 /// A book on the disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +29,8 @@ pub struct Found {
     /// The date of the last change, in nanoseconds since 1970.
     pub modified: i64,
     pub fingerprint: u32,
-    /// See [`Archive::pages_key`]. `None` for a file that is not readable.
+    /// See [`archive::pages_key`]. `None` for a file that has to be read whole
+    /// for it, or that is not readable.
     pub pages_key: Option<u64>,
 }
 
@@ -143,12 +144,13 @@ impl Walk<'_> {
                 return Some(());
             }
         };
+        let mut files = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
                     self.unreadable(folder, &error);
-                    break;
+                    return Some(());
                 }
             };
             // The bin of a disk, a sync tool's copies: hidden for a reason.
@@ -168,11 +170,18 @@ impl Walk<'_> {
                     self.folder(&path, depth + 1)?;
                 }
             } else if metadata.is_file() {
+                files.push(entry.file_name());
                 if archive::is_book(&path) {
                     self.book(path, &metadata);
                 } else if let Some(format) = other_format(&path) {
                     *self.scan.others.entry(format).or_default() += 1;
                 }
+            }
+        }
+        if folder::is_book(files.iter().map(|name| name.as_os_str())) {
+            match describe(folder) {
+                Ok(found) => self.scan.found.push(found),
+                Err(error) => self.unreadable(folder, &error),
             }
         }
         Some(())
@@ -222,18 +231,49 @@ fn other_format(path: &Path) -> Option<&'static str> {
         .copied()
 }
 
-/// Describes one file by reading the end of it, where its index is.
+/// Describes a book by reading a few parts of its file, or the names in its
+/// folder.
 pub fn describe(path: &Path) -> io::Result<Found> {
     let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::ErrorKind::IsADirectory.into());
+    if metadata.is_dir() {
+        return describe_folder(path);
     }
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (is_zip, pages_key) = archive::glance(path)?;
     Ok(Found {
         path: path.to_path_buf(),
         size: metadata.len(),
         modified: modified(&metadata),
-        fingerprint: fingerprint(path)?,
-        pages_key: Archive::open(path).ok().map(|archive| archive.pages_key()),
+        fingerprint: fingerprint(path, is_zip)?,
+        pages_key,
+    })
+}
+
+/// The names and the sizes are the contents of a folder, as far as a search can
+/// tell.
+fn describe_folder(path: &Path) -> io::Result<Found> {
+    let parts = folder::parts(path)?.ok_or(io::ErrorKind::IsADirectory)?;
+    let date = parts.iter().filter_map(|part| part.modified).max();
+    let keys = parts.into_iter().map(|part| PageKey {
+        name: part.name,
+        checksum: None,
+        size: part.size,
+    });
+    let keys: Vec<PageKey> = keys.collect();
+    let fingerprint = archive::pages_key(&keys) as u32;
+    let size = keys.iter().map(|key| key.size).sum();
+    let pages: Vec<PageKey> = keys
+        .into_iter()
+        .filter(|key| archive::is_page(&key.name))
+        .collect();
+    Ok(Found {
+        path: path.to_path_buf(),
+        size,
+        modified: date.map_or(0, nanoseconds),
+        fingerprint,
+        pages_key: Some(archive::pages_key(&pages)),
     })
 }
 
@@ -267,21 +307,35 @@ pub fn usual_path(known: &[Known], found: &Found) -> PathBuf {
 }
 
 fn modified(metadata: &fs::Metadata) -> i64 {
-    metadata
-        .modified()
+    metadata.modified().map_or(0, nanoseconds)
+}
+
+fn nanoseconds(date: SystemTime) -> i64 {
+    date.duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
         .and_then(|age| i64::try_from(age.as_nanos()).ok())
         .unwrap_or(0)
 }
 
-fn fingerprint(path: &Path) -> io::Result<u32> {
+/// Two chapters packed otherwise than in a CBZ can start and end with the same
+/// pictures of a team, and have the same size. The middle tells them apart.
+fn fingerprint(path: &Path, is_zip: bool) -> io::Result<u32> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
-    file.seek(SeekFrom::Start(length.saturating_sub(FINGERPRINT)))?;
-    let mut end = Vec::new();
-    file.take(FINGERPRINT).read_to_end(&mut end)?;
-    Ok(crc32fast::hash(&end))
+    let end = length.saturating_sub(FINGERPRINT);
+    let starts = if is_zip {
+        vec![end]
+    } else {
+        vec![0, end / 2, end]
+    };
+    let mut hash = crc32fast::Hasher::new();
+    for start in starts {
+        file.seek(SeekFrom::Start(start))?;
+        let mut part = Vec::new();
+        file.by_ref().take(FINGERPRINT).read_to_end(&mut part)?;
+        hash.update(&part);
+    }
+    Ok(hash.finalize())
 }
 
 /// What tells that a file is a known book, the surest first.
@@ -297,7 +351,8 @@ enum Sign {
 /// A book is first the file at the same place with the same contents, or at
 /// least the same pages. Then a known book whose file is gone is recognised
 /// somewhere else, by its contents and then by its pages: tools add a
-/// description to a file or compress it again. Last, another file at the same
+/// description to a file or pack it otherwise. When several books that are gone
+/// have these pages, nothing says which one it is, and it is a new one. Last, another file at the same
 /// place is still the same book, as a better scan of it. `exists` tells
 /// whether a file outside of the scanned folders is still there: then the new
 /// one is a copy, not a move.
@@ -320,11 +375,18 @@ pub fn reconcile(
     };
     let mut matched = vec![false; known.len()];
     let mut changes = Changes::default();
-    let update = |book: &Known, found: Found| Update {
-        id: book.id,
-        from: book.path.clone(),
-        other_contents: !same_contents(book, &found),
-        found,
+    let update = |book: &Known, mut found: Found| {
+        let other_contents = !same_contents(book, &found);
+        if !other_contents {
+            // Known since the whole file was read.
+            found.pages_key = found.pages_key.or(book.pages_key);
+        }
+        Update {
+            id: book.id,
+            from: book.path.clone(),
+            other_contents,
+            found,
+        }
     };
 
     let mut left = Vec::new();
@@ -378,9 +440,14 @@ pub fn reconcile(
                 Sign::Pages => by_pages.get(&found.pages_key).map(Vec::as_slice),
                 Sign::Place => by_path.get(found.path.as_path()).map(slice::from_ref),
             };
-            let candidates = candidates.unwrap_or_default();
-            match candidates.iter().find(|index| !matched[**index]) {
-                Some(&index) => {
+            let mut candidates = candidates
+                .unwrap_or_default()
+                .iter()
+                .filter(|index| !matched[**index]);
+            let candidate = candidates.next().copied();
+            let is_doubtful = matches!(sign, Sign::Pages) && candidates.next().is_some();
+            match candidate.filter(|_| !is_doubtful) {
+                Some(index) => {
                     matched[index] = true;
                     changes.updated.push(update(&known[index], found));
                 }
@@ -553,6 +620,36 @@ mod tests {
         broken[0].pages_key = None;
         tagged.pages_key = None;
         assert_eq!(compare(&broken, vec![tagged], &[]).new.len(), 1);
+    }
+
+    /// Two copies are gone, and a file with the same pages comes.
+    #[test]
+    fn pages_that_two_lost_books_have_belong_to_neither() {
+        let mut second = known(2, "/library/b.cbz", 11);
+        second.pages_key = Some(10);
+        let books = [known(1, "/library/a.cbz", 10), second];
+        let mut tagged = found("/library/c.cbz", 99);
+        tagged.pages_key = Some(10);
+        let changes = compare(&books, vec![tagged.clone()], &[]);
+        assert_eq!(changes.new, [tagged.clone()]);
+        assert_eq!(changes.missing, [BookId(1), BookId(2)]);
+
+        // One of them is still there: only the other can have moved.
+        let here = found("/library/a.cbz", 10);
+        let changes = compare(&books, vec![here, tagged], &[]);
+        assert_eq!(changes.updated[0].id, BookId(2));
+        assert!(changes.new.is_empty() && changes.missing.is_empty());
+    }
+
+    /// Reading a CBR whole for its pages is not done again for a new date.
+    #[test]
+    fn the_pages_of_an_unchanged_file_stay_known() {
+        let mut touched = found("/library/a.cbr", 10);
+        touched.pages_key = None;
+        touched.modified = 2;
+        let changes = compare(&[known(1, "/library/a.cbr", 10)], vec![touched], &[]);
+        assert_eq!(changes.updated[0].found.pages_key, Some(10));
+        assert!(!changes.updated[0].other_contents);
     }
 
     #[test]
@@ -750,6 +847,55 @@ mod tests {
         let (left, right) = (book("a.cbz", [1; 100_000]), book("b.cbz", [2; 100_000]));
         assert_eq!(left.size, right.size);
         assert_ne!(left.fingerprint, right.fingerprint);
+    }
+
+    #[test]
+    fn a_folder_of_pictures_is_found_unless_it_goes_with_books() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let write = |name: &str, contents: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        for page in 1..=3 {
+            write(&format!("Série/Ch 1.5/{page}.jpg"), "x");
+            write(&format!("Mixte/{page}.jpg"), "x");
+        }
+        write("Mixte/a.cbz", "x");
+
+        let look = || scan(&[root.into()], &[], &never()).unwrap();
+        let first = look();
+        let chapter = root.join("Série/Ch 1.5");
+        assert_eq!(paths(&first), [root.join("Mixte/a.cbz"), chapter.clone()]);
+        let before = describe(&chapter).unwrap();
+        assert_eq!(before.size, 3);
+
+        // A description changes the contents but not the pages.
+        write("Série/Ch 1.5/ComicInfo.xml", "<ComicInfo/>");
+        let after = describe(&chapter).unwrap();
+        assert_ne!(before.fingerprint, after.fingerprint);
+        assert_eq!(before.pages_key, after.pages_key);
+        write("Série/Ch 1.5/2.jpg", "another");
+        assert_ne!(describe(&chapter).unwrap().pages_key, after.pages_key);
+    }
+
+    /// Both start and end with the pictures of the same team.
+    #[test]
+    fn two_chapters_that_only_differ_in_the_middle_are_told_apart() {
+        let folder = tempfile::tempdir().unwrap();
+        let chapter = |name: &str, drawing: u8| {
+            let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
+            bytes.extend([1; 70_000]);
+            bytes.extend([drawing; 70_000]);
+            bytes.extend([1; 70_000]);
+            let path = folder.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            describe(&path).unwrap()
+        };
+        let (one, two) = (chapter("1.cbr", 5), chapter("2.cbr", 6));
+        assert_ne!(one.fingerprint, two.fingerprint);
+        assert_eq!((one.pages_key, two.pages_key), (None, None));
     }
 
     #[test]

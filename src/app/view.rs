@@ -383,6 +383,7 @@ fn preferences_page<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message>
         typo,
         &app.prefs,
         app.library(),
+        &app.copies,
         &app.expanded,
         app.category,
         app.preferences_file(),

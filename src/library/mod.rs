@@ -1,23 +1,28 @@
 //! The library: the books of the chosen folders, arranged in series.
 
+mod arrange;
 mod colour;
 mod examine;
+mod gaps;
 mod librarian;
+mod moment;
 pub mod natural;
 mod numbering;
 mod scan;
 mod store;
 mod watch;
 
-pub use librarian::{Command, Event, Librarian, Places};
+pub use gaps::Gap;
+pub use librarian::{Command, Event, KnownSizes, Librarian, Places};
+pub use moment::Moment;
 pub use numbering::{Kind, Number};
+pub use store::{CopyFacts, CopyProblem};
 
-use crate::archive::BookError;
+use crate::archive::{self, BookError};
 use crate::reader::{Direction, Fit, Mode, Position};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use store::StoredBook;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BookId(i64);
@@ -52,6 +57,8 @@ pub struct Library {
     pub unreadable: Vec<PathBuf>,
     /// How many files the folders have in other formats, such as "cbr".
     pub others: BTreeMap<&'static str, usize>,
+    /// When the last copy of the library was made by itself.
+    pub last_copy: Option<Moment>,
 }
 
 /// A folder chosen by the user.
@@ -66,13 +73,19 @@ pub struct Folder {
     pub watched: bool,
 }
 
-/// The books of one folder.
+/// The books of one folder. Right in a folder chosen by the user, where people
+/// also put books that have nothing to do with each other, it is those whose
+/// names say that they go together.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Series {
+    /// Its folder. A series or a lone book right in a chosen folder has a path
+    /// of its own instead, which is not always one on the disk.
     pub folder: PathBuf,
     pub name: String,
     /// In reading order. There is always at least one.
     pub books: Vec<Book>,
+    /// The numbers that are absent between two of them.
+    pub gaps: Vec<Gap>,
     pub choice: SeriesChoice,
 }
 
@@ -116,8 +129,22 @@ pub struct Book {
     /// cover has no colours, or was not read yet.
     pub colour: Option<[u8; 3]>,
     pub progress: Progress,
-    /// When it was first seen, in milliseconds since 1970.
-    pub added: i64,
+    /// The day it was read to its end, as "2026-12-22".
+    pub finished_on: Option<String>,
+    /// It came after its series was last read, and was never opened.
+    pub is_new: bool,
+    /// It has bookmarks.
+    pub is_marked: bool,
+    /// The other places where the same file is. They share what the reader did.
+    pub copies: Vec<Twin>,
+}
+
+/// Another place of a book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Twin {
+    pub id: BookId,
+    pub path: PathBuf,
+    pub is_here: bool,
 }
 
 /// What the reader did with a book. The default is a book never opened.
@@ -132,14 +159,21 @@ pub struct Progress {
     pub opened: Option<i64>,
     /// Taken off the shelf of the books being read, until it is opened again.
     pub put_back: bool,
+    /// When its end was reached, in milliseconds since 1970. A book marked as
+    /// read by hand has no such date.
+    pub finished_at: Option<i64>,
+    /// The number that the page of `place` had before its file changed, until
+    /// the book is opened.
+    pub moved_from: Option<usize>,
 }
 
 /// A saved position, with what finds it again in another version of the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Place {
     pub position: Position,
-    /// [`crate::archive::Archive::page_checksum`] of the page.
+    /// [`crate::archive::Archive::page_mark`] of the page.
     pub checksum: Option<u32>,
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +215,12 @@ impl Series {
     pub fn is_alone(&self) -> bool {
         self.books.len() == 1
     }
+
+    /// Whether all its files are gone.
+    pub fn is_missing(&self) -> bool {
+        let mut books = self.books.iter();
+        books.all(|book| book.presence == Presence::Missing)
+    }
 }
 
 impl Library {
@@ -190,8 +230,9 @@ impl Library {
 
     /// A book with its series and its place in it.
     pub fn find(&self, id: BookId) -> Option<(&Series, usize)> {
+        let is_it = |book: &Book| book.id == id || book.copies.iter().any(|copy| copy.id == id);
         self.series.iter().find_map(|series| {
-            let index = series.books.iter().position(|book| book.id == id)?;
+            let index = series.books.iter().position(is_it)?;
             Some((series, index))
         })
     }
@@ -282,163 +323,40 @@ impl Library {
     }
 }
 
-/// Arranges the books of the database for the shelves. Books outside of the
-/// chosen folders are left out.
-fn arrange(
-    books: Vec<StoredBook>,
-    folders: &[Folder],
-    choice: impl Fn(&Path) -> SeriesChoice,
-    cover: impl Fn(&StoredBook) -> PathBuf,
-) -> Vec<Series> {
-    let mut by_folder = HashMap::<PathBuf, Vec<StoredBook>>::new();
-    for book in books {
-        let in_library = folders
-            .iter()
-            .any(|folder| book.path.starts_with(&folder.path));
-        if in_library && let Some(folder) = book.path.parent() {
-            by_folder
-                .entry(folder.to_path_buf())
-                .or_default()
-                .push(book);
-        }
-    }
-
-    let mut series: Vec<Series> = by_folder
-        .into_iter()
-        .map(|(folder, books)| Series {
-            name: folder
-                .file_name()
-                .unwrap_or(folder.as_os_str())
-                .to_string_lossy()
-                .into_owned(),
-            books: arrange_books(books, folders, &cover),
-            choice: choice(&folder),
-            folder,
-        })
-        .collect();
-    series.sort_by_cached_key(|series| (natural::key(&series.name), series.folder.clone()));
-    series
-}
-
-fn arrange_books(
-    mut books: Vec<StoredBook>,
-    folders: &[Folder],
-    cover: impl Fn(&StoredBook) -> PathBuf,
-) -> Vec<Book> {
-    books.sort_by_cached_key(|book| natural::key(&file_stem(&book.path)));
-
-    let stems: Vec<String> = books.iter().map(|book| file_stem(&book.path)).collect();
-    let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
-    let numbers = numbering::numbers(&stems);
-
-    let mut books: Vec<Book> = books
-        .into_iter()
-        .zip(numbers)
-        .zip(stems)
-        .map(|((stored, number), stem)| {
-            let cover = cover(&stored);
-            let is_away = !folders
-                .iter()
-                .any(|folder| folder.available && stored.path.starts_with(&folder.path));
-            let presence = match (is_away, stored.missing) {
-                (true, _) => Presence::Away,
-                (false, true) => Presence::Missing,
-                (false, false) => Presence::Here,
-            };
-            book(stored, number, stem, presence, cover)
-        })
-        .collect();
-
-    // The order of the names is the right one, unless every book has a number
-    // of its own that says otherwise: some names start with the translator.
-    let numbers: Option<Vec<natural::Key>> = books
-        .iter()
-        .map(|book| {
-            let number = book.number.as_ref()?;
-            (number.declared || number.kind != Kind::Unknown).then(|| natural::key(&number.value))
-        })
-        .collect();
-    if let Some(mut numbers) = numbers {
-        numbers.sort();
-        if numbers.windows(2).all(|pair| pair[0] != pair[1]) {
-            books.sort_by_cached_key(|book| {
-                book.number
-                    .as_ref()
-                    .map(|number| natural::key(&number.value))
-            });
-        }
-    }
-    books
-}
-
-fn book(
-    stored: StoredBook,
-    number: Option<Number>,
-    stem: &str,
-    presence: Presence,
-    cover: PathBuf,
-) -> Book {
-    let (facts, problem) = match stored.facts {
-        Some(Ok(facts)) => (Some(facts), None),
-        Some(Err(problem)) => (None, Some(problem)),
-        None => (None, None),
-    };
-    let declared = facts.as_ref().and_then(|facts| {
-        let (kind, value) = match (&facts.number, &facts.volume) {
-            (Some(number), _) => (Kind::Chapter, number),
-            (None, volume) => (Kind::Volume, volume.as_ref()?),
-        };
-        Some(Number {
-            // An album without chapters often has its number there.
-            kind: match &number {
-                Some(from_name) if from_name.kind != Kind::Unknown => from_name.kind,
-                _ => kind,
-            },
-            value: numbering::tidy(value),
-            declared: true,
-        })
-    });
-    let has_cover = facts.as_ref().is_some_and(|facts| facts.cover);
-
-    Book {
-        id: stored.id,
-        title: facts
-            .as_ref()
-            .and_then(|facts| facts.title.clone())
-            .unwrap_or_else(|| stem.to_string()),
-        path: stored.path,
-        number: declared.or(number),
-        colour: facts.as_ref().and_then(|facts| facts.colour),
-        pages: facts.map(|facts| facts.pages),
-        problem,
-        presence,
-        cover: has_cover.then_some(cover),
-        progress: stored.progress,
-        added: stored.added,
-    }
-}
-
+/// The name of a book: that of its file without the extension, or that of its
+/// folder, where a point is only a point.
 fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or(path.as_os_str())
+    let name = if archive::is_book(path) {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use super::arrange::arrange;
     use super::examine::Facts;
+    use super::store::StoredBook;
     use super::*;
+    use std::collections::HashMap;
 
-    fn stored(id: i64, path: &str) -> StoredBook {
+    pub fn stored(id: i64, path: &str) -> StoredBook {
         StoredBook {
             id: BookId(id),
             path: path.into(),
             size: 1,
             fingerprint: 1,
+            pages_key: None,
             missing: false,
             added: 0,
             facts: None,
+            is_listed: true,
+            is_marked: false,
+            finished_on: None,
             progress: Progress::default(),
         }
     }
@@ -457,7 +375,11 @@ mod tests {
         }
     }
 
-    fn library(books: Vec<StoredBook>) -> Library {
+    pub fn library(books: Vec<StoredBook>) -> Library {
+        library_with(books, &HashMap::new())
+    }
+
+    fn library_with(books: Vec<StoredBook>, choices: &HashMap<PathBuf, SeriesChoice>) -> Library {
         let folders = vec![
             Folder {
                 path: "/l".into(),
@@ -471,12 +393,9 @@ mod tests {
             },
         ];
         Library {
-            series: arrange(
-                books,
-                &folders,
-                |_| SeriesChoice::default(),
-                |book| format!("/covers/{}.jpg", book.id.0).into(),
-            ),
+            series: arrange(books, &folders, choices, |book| {
+                format!("/covers/{}.jpg", book.id.0).into()
+            }),
             folders,
             ..Library::default()
         }
@@ -506,9 +425,9 @@ mod tests {
         assert_eq!(
             names,
             [
+                ("Akira", vec![4]),
                 ("B 2", vec![5]),
                 ("B 10", vec![6]),
-                ("l", vec![4]),
                 ("Série A", vec![2, 3, 1]),
             ]
         );
@@ -518,9 +437,9 @@ mod tests {
             .map(|book| book.number.as_ref().unwrap().value.as_str())
             .collect();
         assert_eq!(values, ["9", "9.5", "10"]);
-        assert_eq!(library.series[0].books[0].presence, Presence::Away);
-        assert_eq!(library.series[2].books[0].presence, Presence::Here);
-        assert_eq!(library.series[2].books[0].title, "Akira");
+        assert_eq!(library.series[1].books[0].presence, Presence::Away);
+        assert_eq!(library.series[0].books[0].presence, Presence::Here);
+        assert_eq!(library.series[0].books[0].title, "Akira");
     }
 
     #[test]
@@ -664,18 +583,189 @@ mod tests {
                 offset: 0.5,
             },
             checksum: Some(3),
+            size: Some(9),
         };
         let mut progress = Progress {
             place,
             share: 0.8,
             finished: true,
             opened: Some(1),
-            put_back: false,
+            ..Progress::default()
         };
         assert_eq!(progress.start(), place);
         assert!(progress.is_under_way());
         progress.share = 1.0;
         assert_eq!(progress.start(), Place::default());
         assert!(!Progress::read().is_under_way());
+    }
+
+    #[test]
+    fn only_books_that_go_together_make_a_series_in_a_chosen_folder() {
+        let library = library(vec![
+            stored(1, "/l/Naruto 2.cbz"),
+            stored(2, "/l/Naruto 10.cbz"),
+            stored(3, "/l/NARUTO.cbr"),
+            stored(4, "/l/Akira.cbz"),
+            stored(5, "/l/[Équipe] Bleach T1.cbz"),
+            stored(6, "/l/Bleach T2.cbz"),
+            stored(7, "/l/2001 Nights.cbz"),
+            stored(8, "/l/Série/Le départ.cbz"),
+            stored(9, "/l/Série/Le retour.cbz"),
+        ]);
+        let names: Vec<_> = library
+            .series
+            .iter()
+            .map(|series| (series.name.as_str(), ids(series)))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("2001 Nights", vec![7]),
+                ("Akira", vec![4]),
+                ("Bleach", vec![5, 6]),
+                ("NARUTO", vec![3, 1, 2]),
+                ("Série", vec![8, 9]),
+            ]
+        );
+        let mut folders: Vec<_> = library.series.iter().map(|series| &series.folder).collect();
+        folders.sort();
+        folders.dedup();
+        assert_eq!(
+            folders.len(),
+            5,
+            "each has a name of its own for the choices"
+        );
+    }
+
+    #[test]
+    fn a_chosen_folder_of_numbers_is_one_series() {
+        let library = library(vec![
+            stored(1, "/l/01.cbz"),
+            stored(2, "/l/02 - Le départ.cbz"),
+            stored(3, "/l/Ch 3.cbz"),
+        ]);
+        assert_eq!(library.series.len(), 1);
+        let series = &library.series[0];
+        assert_eq!(
+            (series.name.as_str(), series.folder.as_path()),
+            ("l", Path::new("/l"))
+        );
+    }
+
+    /// Version 0.1.0 had one choice for all that was right in a chosen folder.
+    #[test]
+    fn the_choices_made_for_a_whole_folder_go_to_what_it_became() {
+        let strip = SeriesChoice {
+            mode: Some(Mode::Strip),
+            ..SeriesChoice::default()
+        };
+        let page = SeriesChoice {
+            mode: Some(Mode::Page),
+            ..SeriesChoice::default()
+        };
+        let choices = [("/l", strip), ("/l/Akira.cbz", page)];
+        let choices = choices.map(|(folder, choice)| (PathBuf::from(folder), choice));
+        let library = library_with(
+            vec![
+                stored(1, "/l/Akira.cbz"),
+                stored(2, "/l/Naruto 1.cbz"),
+                stored(3, "/l/Naruto 2.cbz"),
+                stored(4, "/l/Série/1.cbz"),
+            ],
+            &choices.into(),
+        );
+        let modes: Vec<_> = library
+            .series
+            .iter()
+            .map(|series| series.choice.mode)
+            .collect();
+        assert_eq!(modes, [Some(Mode::Page), Some(Mode::Strip), None]);
+    }
+
+    fn twin(id: i64, path: &str) -> StoredBook {
+        StoredBook {
+            pages_key: Some(7),
+            ..stored(id, path)
+        }
+    }
+
+    #[test]
+    fn a_file_in_two_places_is_one_book_that_stands_with_its_series() {
+        let mut gone = twin(2, "/l/a/2.cbz");
+        gone.missing = true;
+        gone.fingerprint = 2;
+        let mut copy = twin(5, "/l/b/2.cbz");
+        copy.fingerprint = 2;
+        let library = library(vec![
+            stored(1, "/l/a/1.cbz"),
+            gone,
+            stored(3, "/l/a/3.cbz"),
+            twin(4, "/l/a/4.cbz"),
+            copy,
+            twin(6, "/l/b/4.cbz"),
+        ]);
+        assert_eq!(library.series.len(), 1);
+        assert_eq!(ids(&library.series[0]), [1, 2, 3, 4]);
+        let second = &library.series[0].books[1];
+        assert_eq!(second.presence, Presence::Here);
+        assert_eq!(second.path, Path::new("/l/b/2.cbz"), "what can be opened");
+        assert_eq!(second.copies[0].path, Path::new("/l/a/2.cbz"));
+        assert!(!second.copies[0].is_here);
+        let fourth = &library.series[0].books[3];
+        assert!(fourth.copies[0].is_here);
+        // Both numbers of the database name it.
+        assert_eq!(library.find(BookId(6)).unwrap().1, 3);
+        assert_eq!(library.find(BookId(4)).unwrap().1, 3);
+    }
+
+    #[test]
+    fn a_series_whose_folder_was_deleted_stands_where_its_copy_is() {
+        let mut gone = twin(1, "/l/old/1.cbz");
+        gone.missing = true;
+        let library = library(vec![gone, twin(2, "/l/new/1.cbz")]);
+        assert_eq!(library.series.len(), 1);
+        assert_eq!(library.series[0].name, "new");
+    }
+
+    /// Version 0.1.0 gave each copy its own place.
+    #[test]
+    fn two_copies_show_what_was_read_last() {
+        let one = read(twin(1, "/l/a/1.cbz"), 0.2, 10);
+        let two = read(twin(2, "/l/b/1.cbz"), 0.7, 20);
+        let library = library(vec![one, two]);
+        assert_eq!(library.series[0].books[0].progress.share, 0.7);
+    }
+
+    #[test]
+    fn a_book_that_comes_after_the_last_reading_is_new() {
+        let at = |id, path, added| StoredBook {
+            added,
+            ..stored(id, path)
+        };
+        let library = library(vec![
+            read(at(1, "/l/a/1.cbz", 5), 1.0, 100),
+            at(2, "/l/a/2.cbz", 5),
+            at(3, "/l/a/3.cbz", 200),
+            read(at(4, "/l/a/4.cbz", 200), 0.1, 50),
+            // Nobody has begun this one.
+            at(5, "/l/b/1.cbz", 5),
+            at(6, "/l/b/2.cbz", 900),
+        ]);
+        let new: Vec<i64> = library
+            .series
+            .iter()
+            .flat_map(|series| &series.books)
+            .filter(|book| book.is_new)
+            .map(|book| book.id.0)
+            .collect();
+        assert_eq!(new, [3]);
+    }
+
+    #[test]
+    fn a_folder_of_pictures_keeps_the_point_of_its_name() {
+        let library = library(vec![stored(1, "/l/s/Ch 9.5"), stored(2, "/l/s/Ch 9.cbz")]);
+        let books = &library.series[0].books;
+        assert_eq!(books[1].title, "Ch 9.5");
+        assert_eq!(books[1].number.as_ref().unwrap().value, "9.5");
     }
 }

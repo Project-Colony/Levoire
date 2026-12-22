@@ -12,7 +12,7 @@ const MOST: usize = 30;
 
 pub enum Undo {
     Progress(Vec<Given>),
-    Forgotten(BookId),
+    Forgotten(Vec<BookId>),
     /// A folder taken out of the library, with its rank.
     Folder(usize, PathBuf),
 }
@@ -59,9 +59,9 @@ impl App {
         while let Some(undo) = self.undo.pop() {
             let task = match undo {
                 Undo::Progress(books) => self.undo_progress(&books),
-                Undo::Forgotten(book) => {
+                Undo::Forgotten(books) => {
                     self.send(Command::SetForgotten {
-                        books: vec![book],
+                        books,
                         forgotten: false,
                     });
                     Some(Task::none())

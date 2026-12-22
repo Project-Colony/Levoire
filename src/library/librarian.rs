@@ -4,20 +4,21 @@
 //! The window sends [`Command`]s and never waits. The answers are [`Event`]s,
 //! mostly a new [`Library`] each time something changed.
 
-use super::examine::{self, Facts};
+use super::arrange::{alone, arrange};
+use super::examine::{self, Examined};
 use super::scan::{self, Scan};
-use super::store::{self, Store, StoreProblem, StoredBook};
+use super::store::{self, CopyFacts, CopyProblem, Store, StoreProblem, StoredBook, look_at};
 use super::watch::Watch;
 use super::{
-    Book, BookId, Bookmark, BookmarkId, Folder, Library, Place, Progress, SeriesChoice, arrange,
-    arrange_books,
+    Book, BookId, Bookmark, BookmarkId, Folder, Library, Moment, Place, Progress, SeriesChoice,
 };
 use crate::NAME;
-use crate::archive::{self, BookError};
+use crate::archive::{self, BookError, unpack};
+use crate::picture::PageSize;
 use colony_ui::paths;
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -60,6 +61,10 @@ impl Places {
         })
     }
 }
+
+/// What is known of the pages of a book: their size in bytes, and their
+/// dimensions once they were read.
+pub type KnownSizes = Vec<(u64, Option<PageSize>)>;
 
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -107,6 +112,53 @@ pub enum Command {
     },
     /// Deletes the covers, which are then made again.
     ClearCovers,
+    /// Asks for the pages of a book, for a thread that opens it.
+    TellSizes {
+        book: BookId,
+        to: Sender<KnownSizes>,
+    },
+    /// The dimensions of pages that had to be read, each with its number and its
+    /// size in bytes.
+    KeepSizes {
+        book: BookId,
+        sizes: Vec<(usize, u64, PageSize)>,
+    },
+    /// Answered by [`Event::Copies`].
+    ListCopies,
+    /// Asks what a file holds before restoring it. Answered by
+    /// [`Event::CopyFound`].
+    LookAtCopy(PathBuf),
+    /// Answered by [`Event::CopySaved`].
+    SaveCopy(PathBuf),
+    /// Puts a copy in the place of the library. Answered by [`Event::Restored`]:
+    /// every [`BookId`] known before that means nothing any more.
+    RestoreCopy(PathBuf),
+}
+
+impl Command {
+    /// Whether it writes that a book was read, or how.
+    pub fn leaves_trace(&self) -> bool {
+        match self {
+            Self::SavePlace { .. }
+            | Self::SetProgress(_)
+            | Self::SetChoice { .. }
+            | Self::AddBookmark { .. }
+            | Self::SetNote { .. }
+            | Self::RemoveBookmark { .. }
+            | Self::KeepSizes { .. } => true,
+            Self::SetFolders(_)
+            | Self::Refresh
+            | Self::Open(_)
+            | Self::SetForgotten { .. }
+            | Self::ListBookmarks(_)
+            | Self::ClearCovers
+            | Self::TellSizes { .. }
+            | Self::ListCopies
+            | Self::LookAtCopy(_)
+            | Self::SaveCopy(_)
+            | Self::RestoreCopy(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +182,11 @@ pub enum Event {
     /// The end of the search asked for with [`Command::Refresh`], with how many
     /// new books it found.
     Refreshed(usize),
+    /// The copies of the library that Levoire made, the most recent first.
+    Copies(Vec<CopyFacts>),
+    CopyFound(Result<CopyFacts, CopyProblem>),
+    CopySaved(Result<PathBuf, CopyProblem>),
+    Restored(Result<(), CopyProblem>),
     /// At the start: the database could not be used as it was.
     Store(StoreProblem),
     /// Something was not written in the database, with the reason in the active
@@ -153,7 +210,7 @@ enum Message {
     Examined {
         id: BookId,
         fingerprint: u32,
-        facts: Result<Facts, BookError>,
+        examined: Result<Examined, BookError>,
     },
     Close,
 }
@@ -217,6 +274,9 @@ struct Keeper {
     /// Books that failed for a reason that can pass. They wait for the next
     /// search.
     postponed: HashSet<BookId>,
+    /// Those forgotten in this session, which can still come back.
+    forgotten: HashSet<BookId>,
+    last_copy: Option<Moment>,
 
     /// Whether the window's library is out of date, and when it was sent.
     outdated: bool,
@@ -233,7 +293,6 @@ impl Keeper {
             }
         });
         let keeper = Self {
-            store,
             covers: places.covers,
             inbox,
             events,
@@ -249,8 +308,11 @@ impl Keeper {
             to_examine: VecDeque::new(),
             examining: HashSet::new(),
             postponed: HashSet::new(),
+            forgotten: HashSet::new(),
+            last_copy: store.last_copy(),
             outdated: false,
             sent: None,
+            store,
         };
         if let Some(problem) = problem {
             tracing::warn!("database: {problem:?}");
@@ -277,6 +339,20 @@ impl Keeper {
         }
         if let Some(search) = &self.search {
             search.store(true, Ordering::Relaxed);
+        }
+        self.remove_forgotten();
+    }
+
+    /// Nobody can take it back any more.
+    fn remove_forgotten(&mut self) {
+        let books: Vec<BookId> = self.forgotten.drain().collect();
+        match self.store.remove_forgotten(Some(&books)) {
+            Ok(files) => {
+                for (size, fingerprint) in files {
+                    let _ = fs::remove_file(examine::cover_path(&self.covers, size, fingerprint));
+                }
+            }
+            Err(error) => tracing::error!("the forgotten books are still there: {error}"),
         }
     }
 
@@ -346,8 +422,8 @@ impl Keeper {
             Message::Examined {
                 id,
                 fingerprint,
-                facts,
-            } => self.end_examination(id, fingerprint, &facts),
+                examined,
+            } => self.end_examination(id, fingerprint, &examined),
             // Handled by the loop.
             Message::Close => Ok(()),
         }
@@ -382,6 +458,9 @@ impl Keeper {
             }
             Command::SetForgotten { books, forgotten } => {
                 self.outdated = true;
+                if forgotten {
+                    self.forgotten.extend(&books);
+                }
                 self.store.set_forgotten(&books, forgotten)
             }
             Command::SetProgress(books) => {
@@ -410,7 +489,40 @@ impl Keeper {
                 self.list_bookmarks(book, None)
             }
             Command::ClearCovers => self.clear_covers(),
+            Command::TellSizes { book, to } => {
+                // The book can be closed already.
+                let _ = to.send(self.store.known_pages(book)?);
+                Ok(())
+            }
+            Command::KeepSizes { book, sizes } => self.store.keep_sizes(book, &sizes),
+            Command::ListCopies => {
+                self.tell(Event::Copies(self.store.list_copies()));
+                Ok(())
+            }
+            Command::LookAtCopy(path) => {
+                self.tell(Event::CopyFound(look_at(&path)));
+                Ok(())
+            }
+            Command::SaveCopy(path) => {
+                let saved = self.store.save_copy(&path).map(|()| path);
+                self.tell(Event::CopySaved(saved));
+                Ok(())
+            }
+            Command::RestoreCopy(path) => self.restore(&path),
         }
+    }
+
+    fn restore(&mut self, copy: &Path) -> rusqlite::Result<()> {
+        let restored = self.store.restore(copy);
+        let is_done = restored.is_ok();
+        self.tell(Event::Restored(restored));
+        if !is_done {
+            return Ok(());
+        }
+        self.to_examine.clear();
+        self.postponed.clear();
+        self.forgotten.clear();
+        self.start_search()
     }
 
     fn list_bookmarks(&self, book: BookId, added: Option<BookmarkId>) -> rusqlite::Result<()> {
@@ -530,7 +642,12 @@ impl Keeper {
             .filter(|book| {
                 let due = match &book.facts {
                     None => true,
-                    Some(Ok(facts)) => facts.cover && !self.cover(book).exists(),
+                    // Version 0.1.0 did not keep the table of the pages.
+                    Some(Ok(facts)) => {
+                        !book.is_listed || (facts.cover && !self.cover(book).exists())
+                    }
+                    // bsdtar can have been installed since.
+                    Some(Err(BookError::NoTool)) => unpack::is_possible(),
                     Some(Err(_)) => false,
                 };
                 due && !book.missing
@@ -562,12 +679,12 @@ impl Keeper {
             let cover = self.cover(&book);
             let inbox = self.inbox.clone();
             thread::spawn(move || {
-                let facts =
+                let examined =
                     panic::catch_unwind(AssertUnwindSafe(|| examine::examine(&book.path, &cover)));
                 let _ = inbox.send(Message::Examined {
                     id: book.id,
                     fingerprint: book.fingerprint,
-                    facts: facts.unwrap_or(Err(BookError::Damaged)),
+                    examined: examined.unwrap_or(Err(BookError::Damaged)),
                 });
             });
         }
@@ -577,17 +694,17 @@ impl Keeper {
         &mut self,
         id: BookId,
         fingerprint: u32,
-        facts: &Result<Facts, BookError>,
+        examined: &Result<Examined, BookError>,
     ) -> rusqlite::Result<()> {
         self.examining.remove(&id);
         self.outdated = true;
-        let saved = match facts {
-            Err(error @ (BookError::Missing | BookError::Unreadable(_))) => {
+        let saved = match examined {
+            Err(error @ (BookError::Missing | BookError::Unreadable(_) | BookError::NoRoom)) => {
                 tracing::warn!("book {} not examined: {error:?}", id.0);
                 self.postponed.insert(id);
                 Ok(())
             }
-            facts => self.store.set_facts(id, fingerprint, facts),
+            examined => self.store.set_facts(id, fingerprint, examined),
         };
         self.examine_next();
         saved
@@ -612,19 +729,11 @@ impl Keeper {
     // What the window gets.
 
     fn library(&self) -> rusqlite::Result<Library> {
-        let books = self.store.books()?;
-        // Asked once for each folder, before the closure that cannot fail.
-        let mut choices = HashMap::new();
-        for folder in books.iter().filter_map(|book| book.path.parent()) {
-            if !choices.contains_key(folder) {
-                choices.insert(folder.to_path_buf(), self.store.choice(folder)?);
-            }
-        }
         Ok(Library {
             series: arrange(
-                books,
+                self.store.books()?,
                 &self.folders,
-                |folder| choices.get(folder).copied().unwrap_or_default(),
+                &self.store.choices()?,
                 |book| self.cover(book),
             ),
             folders: self.folders.clone(),
@@ -632,13 +741,14 @@ impl Keeper {
             to_examine: self.to_examine.len() + self.examining.len(),
             unreadable: self.unreadable.clone(),
             others: self.others.clone(),
+            last_copy: self.last_copy.clone(),
         })
     }
 
     fn open(&mut self, path: PathBuf) -> rusqlite::Result<()> {
         // A path typed in a terminal is relative to its folder.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let error = if archive::is_book(&path) {
+        let error = if archive::is_book(&path) || path.is_dir() {
             match scan::describe(&path) {
                 Ok(found) => {
                     let known = self.store.known()?;
@@ -668,28 +778,22 @@ impl Keeper {
         self.store.remember(&path)?;
         self.outdated = true;
 
-        let Some(stored) = self
-            .store
-            .books()?
-            .into_iter()
-            .find(|book| book.path == path)
-        else {
+        let Some(stored) = self.store.book_at(&path)? else {
             self.tell(Event::NotOpened {
                 path,
                 error: BookError::Missing,
             });
             return Ok(());
         };
-        let choice = match path.parent() {
-            Some(folder) => self.store.choice(folder)?,
-            None => SeriesChoice::default(),
-        };
-        let here = [Folder {
-            path: path.clone(),
-            available: true,
-            watched: false,
-        }];
-        let book = arrange_books(vec![stored], &here, |book| self.cover(book)).remove(0);
+        let choices = self.store.choices()?;
+        // Version 0.1.0 kept them for the folder.
+        let choice = choices
+            .get(&path)
+            .or_else(|| choices.get(path.parent()?))
+            .copied()
+            .unwrap_or_default();
+        let cover = self.cover(&stored);
+        let book = alone(stored, cover);
         self.tell(Event::Opened {
             book: Box::new(book),
             choice,

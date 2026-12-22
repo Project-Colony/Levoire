@@ -154,7 +154,8 @@ fn top_bar<'a>(
     );
     let (book, _) = reader.chapter_in_the_middle();
     let name = wording::full_name(reader.series(library), book);
-    let room = (reader.size.width - 290.0 * typo.scale).max(80.0);
+    let taken = if reader.is_secret() { 390.0 } else { 290.0 };
+    let room = (reader.size.width - taken * typo.scale).max(80.0);
     let fits = |name: &String| wording::width(name, typo.sz(13), typo.bold) <= room;
     // The number says more than the start of the name of the series.
     let title = [name.clone(), wording::name(book), wording::short_name(book)]
@@ -170,6 +171,12 @@ fn top_bar<'a>(
     let bar = row![back]
         .push(chapter(false, PREVIOUS, "control_previous"))
         .push(title)
+        .push(reader.is_secret().then(|| {
+            text(t("secret_reading"))
+                .size(typo.sz(12))
+                .font(typo.regular)
+                .color(Palette::TEXT_MUTED().scale_alpha(shown))
+        }))
         .push(chapter(true, NEXT, "control_next"))
         .push(space().width(6))
         .spacing(10)

@@ -1,7 +1,7 @@
 //! How the books are named and described in the window.
 
 use crate::i18n::{t, t_with};
-use crate::library::{Book, Kind, Library, Presence, Series};
+use crate::library::{Book, Kind, Library, Moment, Presence, Series};
 use colony_ui::Typography;
 use colony_ui::fonts::is_dyslexia_font;
 use iced::advanced::graphics::text::Paragraph;
@@ -53,6 +53,56 @@ pub fn full_name(series: Option<&Series>, book: &Book) -> String {
     }
 }
 
+/// "Series A, chapters 1 to 60", for chapters bound together.
+pub fn volume_name(series: &Series, first: &Book, last: &Book) -> String {
+    let (Some(from), Some(to)) = (&first.number, &last.number) else {
+        return series.name.clone();
+    };
+    let key = match (from.kind, to.kind) {
+        (Kind::Chapter, Kind::Chapter) => "bound_chapters",
+        (Kind::Volume, Kind::Volume) => "bound_volumes",
+        _ => "bound_books",
+    };
+    let vars = [
+        ("series", series.name.as_str()),
+        ("first", &from.value),
+        ("last", &to.value),
+    ];
+    t_with(key, &vars)
+}
+
+/// How many of these books are read.
+pub fn count_read(books: &[Book]) -> String {
+    match books.iter().filter(|book| book.progress.finished).count() {
+        0 => t("state_unread_all").to_string(),
+        read if read == books.len() => t("state_read_all").to_string(),
+        read => counted("count_read", read),
+    }
+}
+
+/// "yesterday at 21:04", for the middle of a sentence.
+pub fn moment(moment: &Moment) -> String {
+    let time = ("time", moment.time.as_str());
+    match moment.days_ago {
+        0 => t_with("moment_today", &[time]),
+        1 => t_with("moment_yesterday", &[time]),
+        _ => t_with("moment_day", &[time, ("day", &day(&moment.day))]),
+    }
+}
+
+/// A day written as "2026-12-22", the way people write it.
+pub fn day(day: &str) -> String {
+    let mut parts = day.splitn(3, '-');
+    let year = parts.next().unwrap_or_default();
+    let month: Option<usize> = parts.next().and_then(|month| month.parse().ok());
+    let number = parts.next().unwrap_or_default().trim_start_matches('0');
+    let mut months = t("months").split(' ');
+    match month.and_then(|month| months.nth(month.checked_sub(1)?)) {
+        Some(month) => t_with("date", &[("day", number), ("month", month), ("year", year)]),
+        None => day.to_string(),
+    }
+}
+
 /// For the middle of a sentence.
 pub fn lowercase_first(text: &str) -> String {
     let mut letters = text.chars();
@@ -63,6 +113,11 @@ pub fn lowercase_first(text: &str) -> String {
 
 /// "80 chapters", for a series.
 pub fn count(series: &Series) -> String {
+    count_as(series, series.books.len())
+}
+
+/// So many of the books of a series: "59 chapters".
+pub fn count_as(series: &Series, count: usize) -> String {
     let all = |kind| {
         let mut numbers = series.books.iter().map(|book| &book.number);
         numbers.all(|number| number.as_ref().is_some_and(|number| number.kind == kind))
@@ -74,7 +129,7 @@ pub fn count(series: &Series) -> String {
     } else {
         "count_books"
     };
-    counted(key, series.books.len())
+    counted(key, count)
 }
 
 /// A string that has another form for one. Its key then ends with `_one`.
@@ -111,12 +166,12 @@ pub fn state(book: &Book) -> String {
     if progress.is_under_way() {
         return t_with("state_reading", &[("percent", &percent(progress.share))]);
     }
-    t(if progress.finished {
-        "state_read"
-    } else {
-        "state_unread"
-    })
-    .to_string()
+    match &book.finished_on {
+        Some(end) if progress.finished => t_with("state_read_on", &[("day", &day(end))]),
+        _ if progress.finished => t("state_read").to_string(),
+        _ if book.is_new => t("state_new").to_string(),
+        _ => t("state_unread").to_string(),
+    }
 }
 
 pub fn percent(share: f64) -> String {
@@ -272,6 +327,26 @@ mod tests {
     }
 
     #[test]
+    fn a_moment_is_said_as_people_say_it() {
+        let said = |days_ago| {
+            moment(&Moment {
+                day: "2026-08-03".into(),
+                time: "21:04".into(),
+                days_ago,
+            })
+        };
+        assert_ne!(said(0), said(1));
+        assert!(said(0).contains("21:04") && !said(0).contains("2026"));
+        let day = said(9);
+        assert!(day.contains('3') && !day.contains("03"), "{day}");
+        assert!(day.contains("2026") && day.contains("21:04"), "{day}");
+        assert_eq!(super::day("someday"), "someday");
+        for locale in [crate::i18n::Locale::En, crate::i18n::Locale::Fr] {
+            assert_eq!(crate::i18n::t_in(locale, "months").split(' ').count(), 12);
+        }
+    }
+
+    #[test]
     fn every_counted_string_has_its_two_forms() {
         for key in [
             "count_chapters",
@@ -282,8 +357,12 @@ mod tests {
             "forgotten",
             "other_formats",
             "unreadable_places",
-            "action_all_before",
+            "copies_of_file",
             "found_new",
+            "action_forget_series",
+            "copy_books",
+            "copy_series",
+            "copy_read",
         ] {
             assert_ne!(counted(key, 1), format!("{key}_one"));
             assert!(counted(key, 80).contains("80"), "{key}");

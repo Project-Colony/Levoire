@@ -18,8 +18,8 @@ use crate::library::{
 use crate::motion::{Fade, Glide};
 use crate::picture::{PageError, PageSize};
 use crate::reader::{
-    self, Chapters, Direction, Fit, LoadedPage, Mode, OpenBook, PageState, Pages, Position,
-    Reading, Which,
+    self, Chapters, Direction, Fit, LoadedPage, Mode, OpenBook, PageSizes, PageState, Pages,
+    Position, Reading, Which,
 };
 use crate::wording;
 use iced::advanced::image::Allocation;
@@ -28,7 +28,6 @@ use iced::task;
 use iced::time::{Duration, Instant};
 use iced::widget::operation;
 use iced::{Point, Size, Task};
-use std::path::PathBuf;
 
 /// How long the book takes to fill the window.
 const OPENING: Duration = Duration::from_millis(260);
@@ -51,7 +50,7 @@ pub const FIELD: &str = "reading-field";
 pub enum Message {
     Opened(BookId, Result<OpenBook, BookError>),
     NeighbourOpened(Which, BookId, Result<OpenBook, BookError>),
-    Sizes(u64, Vec<(usize, Result<PageSize, PageError>)>),
+    Sizes(u64, PageSizes),
     Decoded(LoadedPage),
     /// The tiles of a page are on the graphics card.
     Ready(LoadedPage, Vec<Allocation>),
@@ -146,6 +145,11 @@ pub struct Reader {
     guess: Option<Mode>,
     /// The book was never opened before.
     is_new: bool,
+    /// Nothing of this reading is written: neither the place nor the date.
+    is_secret: bool,
+    /// The number that the page had before the file changed, and the one it has
+    /// now, until it is said.
+    moved: Option<(usize, usize)>,
     stage: Stage,
     /// Whether it fills the window.
     whole: Fade,
@@ -251,6 +255,8 @@ impl Reader {
             choice,
             guess: None,
             is_new: book.progress.opened.is_none(),
+            is_secret: false,
+            moved: None,
             stage: Stage::Opening {
                 since: now,
                 at: at.unwrap_or_else(|| book.progress.start()),
@@ -280,6 +286,15 @@ impl Reader {
         };
         let task = open_file(&reader.book, choice.mode, Message::Opened);
         (reader, task)
+    }
+
+    /// Reads without a trace, in this book and the next ones.
+    pub fn leave_no_trace(&mut self) {
+        self.is_secret = true;
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.is_secret
     }
 
     pub fn book(&self) -> &Book {
@@ -353,6 +368,7 @@ impl Reader {
             // Opening a book is enough to make it the last one read.
             self.touch(desk.now);
             self.pointer_moved = desk.now;
+            self.say_what_moved(desk.now);
         }
     }
 
@@ -494,12 +510,12 @@ impl Reader {
     // The choices of the series.
 
     fn keep_choice(&self, desk: &Desk<'_>) {
-        if let Some(folder) = self.book.path.parent() {
-            (desk.send)(Command::SetChoice {
-                folder: PathBuf::from(folder),
-                choice: self.choice,
-            });
-        }
+        // A book from outside of the library has choices of its own.
+        let series = self.series(desk.library);
+        (desk.send)(Command::SetChoice {
+            folder: series.map_or_else(|| self.book.path.clone(), |series| series.folder.clone()),
+            choice: self.choice,
+        });
     }
 
     fn change(&mut self, desk: &Desk<'_>, change: impl Fn(&mut Reading)) -> Task<Message> {
@@ -585,6 +601,10 @@ impl Reader {
     }
 
     fn remove_bookmark(&mut self, id: BookmarkId, desk: &Desk<'_>) {
+        if self.is_secret {
+            self.say(t("secret_no_bookmark").to_string(), None, desk.now);
+            return;
+        }
         let Some(bookmark) = self.bookmarks.iter().find(|bookmark| bookmark.id == id) else {
             return;
         };
@@ -598,6 +618,10 @@ impl Reader {
     }
 
     fn toggle_bookmark(&mut self, desk: &Desk<'_>) {
+        if self.is_secret {
+            self.say(t("secret_no_bookmark").to_string(), None, desk.now);
+            return;
+        }
         if let Some(bookmark) = self.bookmark_here() {
             self.remove_bookmark(bookmark.id, desk);
             self.panel = None;
@@ -609,10 +633,7 @@ impl Reader {
         let position = open.chapters.current().position();
         (desk.send)(Command::AddBookmark {
             book: self.book.id,
-            place: Place {
-                position,
-                checksum: Some(open.current.archive.page_checksum(position.page)),
-            },
+            place: open.current.place(position),
             note: String::new(),
         });
         self.noting = true;
@@ -635,13 +656,16 @@ impl Reader {
                 }
             }
             Message::NeighbourOpened(which, id, opened) => {
-                self.neighbour_opened(which, id, opened, desk.library)
+                self.neighbour_opened(which, id, opened, desk)
             }
-            Message::Sizes(archive, sizes) => {
+            Message::Sizes(archive, PageSizes { sizes, are_new }) => {
                 let Stage::Open(open) = &mut self.stage else {
                     return Task::none();
                 };
                 if let Some(which) = open.which(archive) {
+                    if are_new && let Some(chapter) = open.chapter(which) {
+                        chapter.keep_sizes(&sizes, desk);
+                    }
                     let sizes = sizes.into_iter().map(|(page, size)| (page, size.ok()));
                     open.chapters
                         .update(which, |reading| reading.set_sizes(sizes));
@@ -1002,6 +1026,29 @@ impl Open {
     }
 }
 
+impl Chapter {
+    fn place(&self, position: Position) -> Place {
+        let (checksum, size) = self.archive.page_mark(position.page);
+        Place {
+            position,
+            checksum,
+            size: Some(size),
+        }
+    }
+
+    /// The next opening of the book does not read them again.
+    fn keep_sizes(&self, sizes: &[(usize, Result<PageSize, PageError>)], desk: &Desk<'_>) {
+        let sizes = sizes.iter().filter_map(|(page, size)| {
+            let bytes = self.archive.page_mark(*page).1;
+            Some((*page, bytes, *size.as_ref().ok()?))
+        });
+        (desk.send)(Command::KeepSizes {
+            book: self.book.id,
+            sizes: sizes.collect(),
+        });
+    }
+}
+
 impl Neighbour {
     fn chapter(&self) -> Option<&Chapter> {
         match self {
@@ -1032,13 +1079,9 @@ fn set_view(reading: &mut Reading, view: Size, scale: f32, strip_zoom: Option<f6
 }
 
 fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
-    let position = reading.position();
     (desk.send)(Command::SavePlace {
         book: chapter.book.id,
-        place: Place {
-            position,
-            checksum: Some(chapter.archive.page_checksum(position.page)),
-        },
+        place: chapter.place(reading.position()),
         share: reading.progress(),
     });
 }

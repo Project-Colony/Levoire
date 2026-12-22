@@ -13,7 +13,10 @@ fn book(id: i64, name: &str) -> Book {
         cover: None,
         colour: None,
         progress: Progress::default(),
-        added: 0,
+        finished_on: None,
+        is_new: false,
+        is_marked: false,
+        copies: Vec::new(),
     }
 }
 
@@ -25,6 +28,7 @@ fn series(name: &str, first_id: i64, chapters: usize, read: usize) -> Series {
             book.number = Some(Number {
                 kind: Kind::Chapter,
                 value: (index + 1).to_string(),
+                volume: None,
                 declared: false,
             });
             if index < read {
@@ -40,6 +44,7 @@ fn series(name: &str, first_id: i64, chapters: usize, read: usize) -> Series {
         folder: format!("/l/{name}").into(),
         name: name.to_string(),
         books,
+        gaps: Vec::new(),
         choice: SeriesChoice::default(),
     }
 }
@@ -50,6 +55,7 @@ fn alone(id: i64) -> Series {
         folder: format!("/l/{name}").into(),
         books: vec![book(id, &format!("{name}/{name}"))],
         name,
+        gaps: Vec::new(),
         choice: SeriesChoice::default(),
     }
 }
@@ -75,6 +81,7 @@ fn plan_with(
             typo: Typography::current(),
             opened: opened.map(Path::new),
             starts: &HashMap::new(),
+            unbound: None,
             shown,
         },
     )
@@ -111,6 +118,111 @@ fn a_long_series_shows_the_place_being_read() {
     assert!(run.visible.contains(&499) && run.visible.contains(&500));
     assert!(run.books.len() < 40, "only what shows is there");
     assert_eq!(run.all.len(), 1_000);
+    // The rest is bound on both sides, and each book is somewhere.
+    let (first, last) = (&run.books[0], &run.books[run.books.len() - 1]);
+    assert!(first.is_volume() && last.is_volume());
+    assert_eq!((first.ranks.start, last.ranks.end), (0, 1_000));
+    let words = |standing: &Standing| match &standing.words {
+        Words::Spine { number, .. } => number.clone(),
+        Words::Cover { .. } => panic!("a spine"),
+    };
+    assert_eq!(words(first), format!("1-{}", first.ranks.end));
+    assert_eq!(words(last), format!("{}-1000", last.ranks.start + 1));
+    let id = |index: usize| library.series[0].books[index].id;
+    let shelf = Shelf::Series("/l/A".into());
+    assert_eq!(plan.find(&shelf, id(3)).unwrap().2.id, id(0));
+}
+
+#[test]
+fn every_book_of_a_series_is_on_the_shelf_at_any_width() {
+    let shelf = Shelf::Series("/l/A".into());
+    for count in [15, 80, 1_000] {
+        let library = library(vec![series("A", 1, count, count / 2)]);
+        for width in [200.0, 320.0, 782.0, 1_160.0, 1_920.0, 3_840.0] {
+            for scale in [0.72, 1.0, 1.68] {
+                let typo = Typography {
+                    scale,
+                    ..Typography::current()
+                };
+                let room = Room {
+                    size: Size::new(width, 700.0),
+                    header: 72.0,
+                    typo,
+                    opened: None,
+                    starts: &HashMap::new(),
+                    unbound: None,
+                    shown: &[],
+                };
+                let plan = Plan::new(&library, &room);
+                let run = plan.run(&shelf).unwrap();
+                let mut next = 0;
+                for standing in &run.books {
+                    assert_eq!(standing.ranks.start, next, "{count} in {width}");
+                    next = standing.ranks.end;
+                }
+                assert_eq!(next, count, "{count} in {width} at {scale}");
+                let last = run.books.last().unwrap().bounds;
+                assert!(last.x + last.width <= width - BOARD_MARGIN + 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_opened_volume_has_a_whole_shelf() {
+    let library = library(vec![series("A", 1, 80, 70), alone(200)]);
+    let shelf = Shelf::Series("/l/A".into());
+    let starts = HashMap::from([(shelf.clone(), 0)]);
+    let room = Room {
+        size: Size::new(1_160.0, 700.0),
+        header: 72.0,
+        typo: Typography::current(),
+        opened: None,
+        starts: &starts,
+        unbound: Some(&shelf),
+        shown: &[],
+    };
+    let plan = Plan::new(&library, &room);
+    let run = plan.run(&shelf).unwrap();
+    assert_eq!(run.visible.start, 0);
+    assert!(run.visible.len() > 30, "{:?}", run.visible);
+    let row = plan.rows.iter().find(|row| row.runs[0].shelf == shelf);
+    assert_eq!(row.unwrap().runs.len(), 1);
+}
+
+#[test]
+fn an_absent_chapter_leaves_its_place_empty() {
+    let mut library = library(vec![series("A", 1, 12, 3)]);
+    library.series[0].gaps = vec![crate::library::Gap {
+        before: 5,
+        numbers: "5-6".into(),
+    }];
+    let shelf = Shelf::Series("/l/A".into());
+    for opened in [None, Some("/l/A")] {
+        let plan = plan_with(&library, (1_160.0, 700.0), opened, &[]);
+        let run = plan.run(&shelf).unwrap();
+        let (place, numbers) = &run.gaps[0];
+        assert_eq!(numbers, "5-6");
+        let (before, after) = (&run.books[4].bounds, &run.books[5].bounds);
+        assert!(before.x + before.width < place.x && place.x + place.width < after.x + 0.6);
+        assert_eq!(run.books.len(), 12);
+    }
+}
+
+/// What the reader has to see is never hidden in a volume while there is room.
+#[test]
+fn a_new_a_marked_and_a_lost_chapter_stand_out_of_the_volumes() {
+    let mut library = library(vec![series("A", 1, 200, 150)]);
+    let books = &mut library.series[0].books;
+    books[199].is_new = true;
+    books[20].is_marked = true;
+    books[90].presence = Presence::Missing;
+    let plan = plan(&library, (1_160.0, 700.0));
+    let run = plan.run(&Shelf::Series("/l/A".into())).unwrap();
+    for index in [20, 90, 199] {
+        let standing = run.books.iter().find(|book| book.ranks.contains(&index));
+        assert!(!standing.unwrap().is_volume(), "{index}");
+    }
 }
 
 #[test]
@@ -195,6 +307,7 @@ fn the_number_of_a_spine_is_whole_and_leaves_room_for_the_ribbon() {
                 typo,
                 opened: None,
                 starts: &HashMap::new(),
+                unbound: None,
                 shown: &[],
             },
         );

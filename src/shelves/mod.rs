@@ -1,5 +1,6 @@
 //! The shelves: what is in focus, what is searched for, and which part shows.
 
+mod binding;
 mod covers;
 mod draw;
 mod foot;
@@ -103,6 +104,8 @@ pub struct Shelves {
     /// The series shown alone.
     opened: Option<PathBuf>,
     starts: HashMap<Shelf, usize>,
+    /// The series one of whose volumes is opened, on a shelf of its own.
+    unbound: Option<Shelf>,
     covers: Covers,
 }
 
@@ -122,6 +125,7 @@ impl Default for Shelves {
             matches: HashSet::new(),
             opened: None,
             starts: HashMap::new(),
+            unbound: None,
             covers: Covers::default(),
         }
     }
@@ -192,6 +196,11 @@ impl Shelves {
             series.any(|series| series.folder == *folder)
         };
         self.opened = self.opened.take().filter(still_there);
+        if let Some(Shelf::Series(folder)) = &self.unbound
+            && !still_there(folder)
+        {
+            self.unbound = None;
+        }
         self.search_again();
         self.arrange()
     }
@@ -215,23 +224,25 @@ impl Shelves {
                 }
             }
         }
-        if let Some(focus) = &self.focus {
+        // The focus of a series can be on a volume, which stays bound.
+        let is_followed =
+            |focus: &&Spot| self.query.is_some() || !matches!(focus.shelf, Shelf::Series(_));
+        if let Some(focus) = self.focus.as_ref().filter(is_followed) {
             shown.insert(0, (focus.shelf.clone(), focus.book));
         }
-        let (size, header) = self.room;
-        self.plan = Plan::new(
-            &self.library,
-            &Room {
-                size,
-                header,
-                typo: typography(),
-                opened: self.opened.as_deref(),
-                starts: &self.starts,
-                shown: &shown,
-            },
-        );
+        self.plan = self.planned(&shown);
+        // In a place too narrow for a volume, it could be nowhere.
+        if let Some(focus) = &self.focus
+            && self.plan.find(&focus.shelf, focus.book).is_none()
+        {
+            shown.insert(0, (focus.shelf.clone(), focus.book));
+            self.plan = self.planned(&shown);
+        }
         // A run stays where the focus took it.
         for run in self.plan.rows.iter().flat_map(|row| &row.runs) {
+            if matches!(run.shelf, Shelf::Series(_)) {
+                continue;
+            }
             if self.starts.contains_key(&run.shelf)
                 || shown.iter().any(|(shelf, _)| *shelf == run.shelf)
             {
@@ -242,10 +253,25 @@ impl Shelves {
         self.load_covers()
     }
 
+    fn planned(&self, shown: &[(Shelf, BookId)]) -> Plan {
+        let (size, header) = self.room;
+        Plan::new(
+            &self.library,
+            &Room {
+                size,
+                header,
+                typo: typography(),
+                opened: self.opened.as_deref(),
+                starts: &self.starts,
+                unbound: self.unbound.as_ref(),
+                shown,
+            },
+        )
+    }
+
     pub fn set_query(&mut self, query: Option<String>) -> Task<Message> {
-        if query.is_none() {
-            self.starts.clear();
-        }
+        self.unbound = None;
+        self.starts.clear();
         self.query = query;
         self.search_again();
         if let Some((shelf, book)) = self
@@ -288,6 +314,45 @@ impl Shelves {
             if self.focus.as_ref().is_none_or(|spot| spot.shelf != shelf) {
                 self.focus = None;
             }
+        }
+        let task = self.arrange();
+        self.show_focus();
+        task
+    }
+
+    // Volumes.
+
+    /// The first book of the volume that is at a spot, when one is.
+    pub fn volume_at(&self, spot: &Spot) -> Option<Spot> {
+        let (_, _, standing) = self.plan.find(&spot.shelf, spot.book)?;
+        standing.is_volume().then(|| Spot {
+            shelf: spot.shelf.clone(),
+            book: standing.id,
+        })
+    }
+
+    /// Whether a volume is opened.
+    pub fn is_unbound(&self) -> bool {
+        self.unbound.is_some()
+    }
+
+    /// Gives a series a whole shelf, on which the volume that starts with this
+    /// book is opened.
+    pub fn open_volume(&mut self, volume: Spot) -> Task<Message> {
+        let Some(run) = self.plan.run(&volume.shelf) else {
+            return Task::none();
+        };
+        let start = run.all.iter().position(|id| *id == volume.book);
+        self.starts
+            .insert(volume.shelf.clone(), start.unwrap_or_default());
+        self.unbound = Some(volume.shelf.clone());
+        self.set_focus(Some(volume))
+    }
+
+    /// Binds the volumes again.
+    pub fn close_volume(&mut self) -> Task<Message> {
+        if let Some(shelf) = self.unbound.take() {
+            self.starts.remove(&shelf);
         }
         let task = self.arrange();
         self.show_focus();
@@ -370,6 +435,10 @@ impl Shelves {
         let Some(run) = self.plan.run(shelf) else {
             return Task::none();
         };
+        // Nothing moves in a run that shows every book.
+        if run.goes_on || run.visible.len() == run.all.len() {
+            return Task::none();
+        }
         let step = if books < 0.0 {
             books.floor()
         } else {
@@ -451,12 +520,21 @@ impl Shelves {
             })
         };
         let index = stops.iter().position(|id| *id == focus.book);
+        // A volume is passed over at once.
+        let ranks = run
+            .standing(focus.book)
+            .filter(|standing| self.matches.is_empty() && standing.is_volume())
+            .map(|standing| standing.ranks.clone());
+        let (left, right) = match ranks {
+            Some(ranks) => (Some(ranks.start), Some(ranks.end - 1)),
+            None => (index, index),
+        };
         match toward {
-            Toward::Left => match index.and_then(|index| index.checked_sub(1)) {
+            Toward::Left => match left.and_then(|index| index.checked_sub(1)) {
                 Some(index) => at(index),
                 None => self.beside(&focus.shelf, false),
             },
-            Toward::Right => match index.and_then(|index| at(index + 1)) {
+            Toward::Right => match right.and_then(|index| at(index + 1)) {
                 Some(spot) => Some(spot),
                 None => self.beside(&focus.shelf, true),
             },
@@ -500,16 +578,18 @@ impl Shelves {
 
     // Books that rise from their row.
 
-    /// The book to look at: under the pointer, or else in focus.
-    fn raised(&self) -> Option<&Spot> {
-        match &self.hover {
-            Some(Target::Book(spot)) => Some(spot),
-            _ => self.focus.as_ref(),
-        }
+    /// The book to look at: under the pointer, or else in focus. A volume is
+    /// named by its first book.
+    fn raised(&self) -> Option<Spot> {
+        let spot = match &self.hover {
+            Some(Target::Book(spot)) => spot,
+            _ => self.focus.as_ref()?,
+        };
+        Some(self.volume_at(spot).unwrap_or_else(|| spot.clone()))
     }
 
     fn raise(&mut self, now: Instant) {
-        let raised = self.raised().cloned();
+        let raised = self.raised();
         let was = self
             .risen
             .iter()
@@ -551,7 +631,7 @@ impl Shelves {
     }
 
     /// The book that shows its card, and how much of it.
-    fn card(&self, now: Instant) -> Option<(&Spot, f32)> {
+    fn card(&self, now: Instant) -> Option<(Spot, f32)> {
         let spot = self.raised()?;
         let time = now.saturating_duration_since(self.risen_since?);
         // The keyboard stops where the user wants.

@@ -1,0 +1,370 @@
+//! Binding the far chapters of a long series into thick volumes, so that all of
+//! it stands in the place there is.
+
+use std::ops::Range;
+
+/// The fewest books that make a volume.
+const FEWEST: usize = 3;
+/// The share of the free place for what comes before the place being read.
+const BEFORE: f32 = 0.75;
+/// The share of the whole place that the volumes of one side can take to show
+/// where they stop.
+const ONE_SIDE: f32 = 0.3;
+
+/// What stands in the run of a series.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Item {
+    pub width: f32,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Read,
+    Unread,
+    /// Something to see: a new chapter, one that is gone, one with a bookmark,
+    /// the place of one that is absent. A volume stops there.
+    Apart,
+}
+
+/// The place for a run.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    pub room: f32,
+    /// Between two spines.
+    pub gap: f32,
+    /// The thinnest and the thickest volume.
+    pub volume: (f32, f32),
+}
+
+impl Place {
+    /// More books make a thicker volume, up to a point.
+    fn volume_width(&self, books: usize) -> f32 {
+        let (thinnest, thickest) = self.volume;
+        let share = (books as f32 / FEWEST as f32).log2() / 6.0;
+        (thinnest + (thickest - thinnest) * share.clamp(0.0, 1.0)).round()
+    }
+}
+
+/// Items that stand as one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub items: Range<usize>,
+    pub width: f32,
+}
+
+/// How the items of a run stand in it.
+#[derive(Debug, PartialEq)]
+pub struct Bound {
+    /// The parts, in order: one item each, or several bound together.
+    pub parts: Vec<Part>,
+    /// The items around the place to show, which are all single.
+    pub window: Range<usize>,
+}
+
+/// Cuts a run into the parts that stand in it. All the items are single when
+/// they fit. Otherwise those from `shown.start` on show first, up to its end,
+/// then those around. A place too narrow for a volume on each side only has the
+/// first one of them.
+pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
+    let single = |index: usize| items[index].width + place.gap;
+    if (0..items.len()).map(single).sum::<f32>() <= place.room + place.gap + 0.5 {
+        return Bound {
+            parts: singles(items, 0..items.len()),
+            window: 0..items.len(),
+        };
+    }
+
+    let mut start = shown.start.min(items.len() - 1);
+    let mut end = start + 1;
+    // Three things have to fit: this item, and a volume on each side of it.
+    let for_volumes = (place.room - items[start].width) / 2.0 - place.gap;
+    if for_volumes < place.volume.0 {
+        return Bound {
+            parts: singles(items, start..end),
+            window: start..end,
+        };
+    }
+    let place = &Place {
+        volume: (place.volume.0, place.volume.1.min(for_volumes)),
+        ..*place
+    };
+
+    // How wide what stays on each side would be, by the end of the window.
+    let left = widths(items.iter(), place);
+    let right = widths(items.iter().rev(), place);
+    let most = (place.room * ONE_SIDE).max(place.volume.1 + place.gap);
+    let sides =
+        |start: usize, end: usize| (left[start].min(most), right[items.len() - end].min(most));
+
+    let (mut before, mut after) = (0.0, single(start));
+    let fits = |start: usize, end: usize, window: f32| {
+        let (left, right) = sides(start, end);
+        window + left + right <= place.room + place.gap + 0.5
+    };
+    loop {
+        let to_the_right = end < items.len() && fits(start, end + 1, before + after + single(end));
+        let to_the_left = start > 0 && fits(start - 1, end, before + after + single(start - 1));
+        let wants_right = end < shown.end || before * (1.0 - BEFORE) > after * BEFORE;
+        if to_the_right && (wants_right || !to_the_left) {
+            after += single(end);
+            end += 1;
+        } else if to_the_left {
+            before += single(start - 1);
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let (left, right) = sides(start, end);
+    let mut parts = merged(cut(items, 0..start, place), left, place, false);
+    parts.extend(singles(items, start..end));
+    parts.extend(merged(
+        cut(items, end..items.len(), place),
+        right,
+        place,
+        true,
+    ));
+    Bound {
+        parts,
+        window: start..end,
+    }
+}
+
+fn singles(items: &[Item], range: Range<usize>) -> Vec<Part> {
+    range
+        .map(|index| Part {
+            items: index..index + 1,
+            width: items[index].width,
+        })
+        .collect()
+}
+
+/// Whether books next to each other take less place in a volume.
+fn is_volume(books: usize, singles: f32, place: &Place) -> bool {
+    books >= FEWEST && place.volume_width(books) + place.gap < singles
+}
+
+/// How wide the first items are once bound, for every number of them.
+fn widths<'a>(items: impl Iterator<Item = &'a Item>, place: &Place) -> Vec<f32> {
+    let mut widths = vec![0.0];
+    // What is before the last run of books that are alike, and this run.
+    let mut closed = 0.0;
+    let mut run = (0, 0.0, None);
+    for item in items {
+        let single = item.width + place.gap;
+        if run.2 == Some(item.kind) && item.kind != Kind::Apart {
+            run.0 += 1;
+            run.1 += single;
+        } else {
+            closed = widths[widths.len() - 1];
+            run = (1, single, Some(item.kind));
+        }
+        let bound = if is_volume(run.0, run.1, place) {
+            place.volume_width(run.0) + place.gap
+        } else {
+            run.1
+        };
+        widths.push(closed + bound);
+    }
+    widths
+}
+
+/// Binds the books of one side, stopping at each one that is to be seen.
+fn cut(items: &[Item], side: Range<usize>, place: &Place) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut start = side.start;
+    while start < side.end {
+        let kind = items[start].kind;
+        let alike = items[start..side.end]
+            .iter()
+            .take_while(|item| item.kind == kind && kind != Kind::Apart)
+            .count()
+            .max(1);
+        let end = start + alike;
+        let apart = items[start..end].iter().map(|item| item.width + place.gap);
+        if is_volume(alike, apart.sum(), place) {
+            parts.push(Part {
+                items: start..end,
+                width: place.volume_width(alike),
+            });
+        } else {
+            parts.extend(singles(items, start..end));
+        }
+        start = end;
+    }
+    parts
+}
+
+/// Joins the parts that are the furthest from the window until the side fits,
+/// whatever stood out there. `furthest_last` is for the side after the window.
+fn merged(mut parts: Vec<Part>, room: f32, place: &Place, furthest_last: bool) -> Vec<Part> {
+    let mut left: f32 = parts.iter().map(|part| part.width + place.gap).sum();
+    if left <= room + 0.5 {
+        return parts;
+    }
+    if furthest_last {
+        parts.reverse();
+    }
+    // From the furthest on: how many go together.
+    let mut joined = parts[0].items.clone();
+    let mut count = 1;
+    left -= parts[0].width + place.gap;
+    while count < parts.len() && left + place.volume_width(joined.len()) + place.gap > room + 0.5 {
+        let next = &parts[count];
+        left -= next.width + place.gap;
+        joined = joined.start.min(next.items.start)..joined.end.max(next.items.end);
+        count += 1;
+    }
+    let volume = Part {
+        width: place.volume_width(joined.len()),
+        items: joined,
+    };
+    parts.splice(..count, [volume]);
+    if furthest_last {
+        parts.reverse();
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPINE: f32 = 20.0;
+
+    fn place(room: f32) -> Place {
+        Place {
+            room,
+            gap: 2.0,
+            volume: (28.0, 52.0),
+        }
+    }
+
+    /// The first `read` of `count` chapters are read.
+    fn chapters(count: usize, read: usize) -> Vec<Item> {
+        let kind = |index| {
+            if index < read {
+                Kind::Read
+            } else {
+                Kind::Unread
+            }
+        };
+        (0..count)
+            .map(|index| Item {
+                width: SPINE,
+                kind: kind(index),
+            })
+            .collect()
+    }
+
+    fn total(parts: &[Part], place: &Place) -> f32 {
+        let widths = parts.iter().map(|part| part.width + place.gap);
+        widths.sum::<f32>() - place.gap
+    }
+
+    fn ranges(parts: &[Part]) -> Vec<Range<usize>> {
+        parts.iter().map(|part| part.items.clone()).collect()
+    }
+
+    fn check(items: &[Item], at: usize, room: f32) -> Vec<Range<usize>> {
+        let place = place(room);
+        let Bound { parts, window } = bind(items, at..at + 1, &place);
+        assert!(window.contains(&at));
+        let mut next = 0;
+        for part in &parts {
+            assert_eq!(part.items.start, next, "every book once, in order");
+            next = part.items.end;
+        }
+        assert_eq!(next, items.len());
+        let used = total(&parts, &place);
+        assert!(used <= room + 1.0, "{used} in {room}: {parts:?}");
+        let parts = ranges(&parts);
+        assert!(parts.contains(&(at..at + 1)), "the place being read shows");
+        parts
+    }
+
+    #[test]
+    fn a_run_that_fits_is_not_bound() {
+        let parts = check(&chapters(15, 11), 11, 15.0 * 22.0);
+        assert_eq!(parts.len(), 15);
+        assert!(bind(&[], 0..1, &place(100.0)).parts.is_empty());
+    }
+
+    #[test]
+    fn read_chapters_and_far_ones_are_bound_on_each_side() {
+        let parts = check(&chapters(80, 70), 70, 400.0);
+        let (first, last) = (parts[0].clone(), parts[parts.len() - 1].clone());
+        assert!(first.start == 0 && first.len() > 40, "{parts:?}");
+        assert!(last.end == 80 && last.start > 70, "{parts:?}");
+        assert!(parts[1..parts.len() - 1].iter().all(|part| part.len() == 1));
+        // Most of what shows was read just before.
+        let window = parts.len() - 2;
+        let before = 70 - first.end;
+        assert!(before * 2 > window, "{before} of {window}");
+    }
+
+    #[test]
+    fn everything_fits_whatever_the_number_and_the_width() {
+        for count in [15, 80, 1_000] {
+            for at in [0, 1, count / 3, count / 2, count - 1] {
+                let items = chapters(count, at);
+                for room in [106.0, 160.0, 380.0, 725.0, 1_800.0, 3_760.0] {
+                    let parts = check(&items, at, room);
+                    assert!(parts.len() as f32 <= room / SPINE + 1.0);
+                }
+            }
+        }
+    }
+
+    /// The room is used: no spine more would fit.
+    #[test]
+    fn as_many_books_as_possible_stand_alone() {
+        let items = chapters(1_000, 500);
+        let place = place(725.0);
+        let parts = bind(&items, 500..501, &place).parts;
+        assert!(total(&parts, &place) > 725.0 - 2.0 * SPINE);
+    }
+
+    #[test]
+    fn a_volume_stops_at_what_is_to_be_seen() {
+        let mut items = chapters(80, 60);
+        items[30].kind = Kind::Apart;
+        items[79].kind = Kind::Apart;
+        let parts = check(&items, 60, 500.0);
+        assert!(parts.contains(&(30..31)) && parts.contains(&(79..80)));
+        assert_eq!(parts[0], 0..30);
+    }
+
+    /// Each second chapter has a bookmark: they cannot all show.
+    #[test]
+    fn too_much_to_see_is_bound_from_the_far_end() {
+        let mut items = chapters(400, 200);
+        for item in items.iter_mut().step_by(2) {
+            item.kind = Kind::Apart;
+        }
+        for room in [106.0, 380.0, 1_800.0] {
+            let parts = check(&items, 200, room);
+            assert!(parts[0].len() > 1);
+            assert!(parts[parts.len() - 1].len() > 1);
+        }
+    }
+
+    #[test]
+    fn a_volume_that_is_opened_shows_from_its_first_book() {
+        let items = chapters(80, 70);
+        let place = place(1_000.0);
+        let Bound { parts, window } = bind(&items, 0..60, &place);
+        assert_eq!((parts[0].items.clone(), window.start), (0..1, 0));
+        let shown = ranges(&parts).iter().filter(|part| part.len() == 1).count();
+        assert!(shown > 35, "{shown}");
+        assert!(total(&parts, &place) <= 1_001.0);
+    }
+
+    #[test]
+    fn a_place_for_one_book_has_one_book() {
+        let parts = bind(&chapters(80, 40), 40..41, &place(10.0)).parts;
+        assert_eq!((parts.len(), parts[0].items.start), (1, 40));
+    }
+}

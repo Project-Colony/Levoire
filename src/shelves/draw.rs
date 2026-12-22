@@ -47,6 +47,10 @@ const LINE: f32 = 1.25;
 /// The wood of the boards, the same whatever the theme, but darker at night.
 const WOOD: Color = Color::from_rgb8(0xa9, 0x84, 0x5d);
 const WOOD_AT_NIGHT: Color = Color::from_rgb8(0x76, 0x5a, 0x3e);
+/// The paper around a new book, and what is printed on it: the same whatever
+/// the theme.
+const PAPER: Color = Color::from_rgb8(0xf7, 0xf2, 0xe6);
+const ON_PAPER: Color = Color::from_rgb8(0x3a, 0x2f, 0x2a);
 const ARROW: Size = Size::new(18.0, 44.0);
 /// The line that shows how far down the shelves are.
 const SCROLLBAR: f32 = 4.0;
@@ -103,8 +107,8 @@ pub fn arrows(row: &Row, run: &Run, margin: f32) -> impl Iterator<Item = (bool, 
         (true, Rectangle::new(Point::new(x, y), ARROW))
     });
     // The spines of the first shelf that do not show are in the runs below, and
-    // a whole series goes on with the shelf under it.
-    let can_move = run.shelf != Shelf::Reading && !run.goes_on;
+    // the books of a series are all there, in volumes or on the next shelf.
+    let can_move = run.shelf == Shelf::Alone;
     before.into_iter().chain(after).filter(move |_| can_move)
 }
 
@@ -116,6 +120,37 @@ fn mix(from: Color, to: Color, share: f32) -> Color {
         b: channel(from.b, to.b),
         a: channel(from.a, to.a),
     }
+}
+
+/// The colour of a book that is not there.
+fn grey() -> Color {
+    mix(Palette::TEXT_DIM(), Palette::BG_PRIMARY(), 0.85)
+}
+
+/// Words that stay legible on it.
+fn on_grey() -> Color {
+    let wanted = if is_high_contrast() { 7.0 } else { 4.5 };
+    let (from, to) = (Palette::TEXT_MUTED(), Palette::TEXT_PRIMARY());
+    (0..=10)
+        .map(|step| mix(from, to, step as f32 / 10.0))
+        .find(|words| contrast_ratio(*words, grey()) >= wanted)
+        .unwrap_or(to)
+}
+
+/// The outline of a book whose file is gone.
+fn dashed(frame: &mut canvas::Frame, bounds: Rectangle, radius: f32) {
+    let inside = bounds.shrink(0.75);
+    let outline = canvas::Path::rounded_rectangle(inside.position(), inside.size(), radius.into());
+    let stroke = canvas::Stroke {
+        line_dash: canvas::LineDash {
+            segments: &[4.0, 3.0],
+            offset: 0,
+        },
+        ..canvas::Stroke::default()
+            .with_color(on_grey())
+            .with_width(1.5)
+    };
+    frame.stroke(&outline, stroke);
 }
 
 /// `color`, darker until white is legible on it.
@@ -279,8 +314,15 @@ impl Painter<'_> {
             if !is_first || !self.shelves.finds_nothing() {
                 self.label(renderer, row, run);
             }
+            for (place, _) in &run.gaps {
+                self.gap(renderer, *place + self.offset);
+            }
             for standing in run.books.iter().filter(|standing| !standing.facing) {
-                self.spine(renderer, run, standing);
+                if standing.is_volume() {
+                    self.volume(renderer, run, standing);
+                } else {
+                    self.spine(renderer, run, standing);
+                }
             }
         }
         self.spine_words(renderer, row);
@@ -376,9 +418,13 @@ impl Painter<'_> {
         }
         if book.presence != Presence::Here {
             let mut quad = plain(bounds, radius);
-            quad.border.width = 1.0;
-            quad.border.color = Palette::TEXT_DIM();
-            renderer.fill_quad(quad, mix(Palette::TEXT_DIM(), Palette::BG_PRIMARY(), 0.85));
+            // The outline of a file that is gone is drawn with the words.
+            if book.presence == Presence::Away {
+                quad.border.width = 1.0;
+                quad.border.color = Palette::TEXT_DIM();
+            }
+            renderer.fill_quad(quad, grey());
+            self.thread(renderer, book, bounds);
             return;
         }
 
@@ -393,7 +439,12 @@ impl Painter<'_> {
         }
         renderer.fill_quad(quad, if is_full { tones.full } else { tones.pale });
         let unit = self.unit();
-        for y in [12.0 * unit, bounds.height - 18.0 * unit] {
+        let foot = bounds.height - 18.0 * unit;
+        for y in [12.0 * unit, foot] {
+            // The paper band is over the second one.
+            if y == foot && book.is_new {
+                continue;
+            }
             let band = Rectangle {
                 x: bounds.x + 3.0 * unit,
                 y: (bounds.y + y).round(),
@@ -402,6 +453,10 @@ impl Painter<'_> {
             };
             renderer.fill_quad(plain(band, 0.0), line(0.4));
         }
+        if book.is_new {
+            self.paper(renderer, bounds, standing);
+        }
+        self.thread(renderer, book, bounds);
         if progress.is_under_way()
             && let Words::Spine { free, .. } = &standing.words
         {
@@ -415,6 +470,138 @@ impl Painter<'_> {
             };
             renderer.fill_quad(plain(ribbon, 0.0), Palette::ERROR_LIGHT());
         }
+    }
+
+    /// The empty place of a book that is absent.
+    fn gap(&self, renderer: &mut Renderer, bounds: Rectangle) {
+        // The dust left on the shelf.
+        let mark = Rectangle {
+            y: bounds.y + bounds.height - 1.0,
+            height: 1.0,
+            ..bounds
+        };
+        renderer.fill_quad(plain(mark, 0.0), Palette::TEXT_DIM());
+    }
+
+    /// Several chapters bound together, with a fine line for each one.
+    fn volume(&self, renderer: &mut Renderer, run: &Run, standing: &Standing) {
+        let books = self.books(run, standing);
+        let Some(first) = books.first() else {
+            return;
+        };
+        let left_out = self.is_out(run, standing);
+        let bounds = self.place(run, standing, left_out);
+        let tones = self.tones(run, first);
+        let unit = self.unit();
+        let radius = 3.0 * unit;
+        if left_out {
+            let color = mix(tones.pale, Palette::BG_PRIMARY(), 0.6);
+            renderer.fill_quad(plain(bounds, radius), color);
+            return;
+        }
+        let is_read = books.iter().all(|book| book.progress.finished);
+        let is_away = books.iter().all(|book| book.presence == Presence::Away);
+        let mut quad = plain(bounds, radius);
+        if is_away {
+            quad.border.width = 1.0;
+            quad.border.color = Palette::TEXT_DIM();
+        } else if !is_read {
+            quad.border.width = 1.0;
+            quad.border.color = mix(tones.full, tones.pale, 0.45);
+        }
+        let color = match (is_away, is_read) {
+            (true, _) => grey(),
+            (false, true) => tones.full,
+            (false, false) => tones.pale,
+        };
+        renderer.fill_quad(quad, color);
+
+        let fine = if is_read && !is_away {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.3)
+        } else {
+            tones.on_pale.scale_alpha(0.28)
+        };
+        let Words::Spine { free, .. } = &standing.words else {
+            return;
+        };
+        // No more lines than there are chapters, nor than can be told apart.
+        let inside = bounds.width - 8.0 * unit;
+        let most = (inside / (3.0 * unit).max(3.0)) as usize;
+        let lines = standing.ranks.len().min(most).max(2);
+        for index in 0..lines {
+            let line = Rectangle {
+                x: (bounds.x + 4.0 * unit + inside * index as f32 / (lines - 1) as f32).round(),
+                y: bounds.y + 12.0 * unit,
+                width: 1.0,
+                height: (free - 18.0 * unit).max(6.0 * unit),
+            };
+            renderer.fill_quad(plain(line, 0.0), fine);
+        }
+        let band = Rectangle {
+            x: bounds.x + 3.0 * unit,
+            y: (bounds.y + bounds.height - 18.0 * unit).round(),
+            width: bounds.width - 6.0 * unit,
+            height: (3.0 * unit).round(),
+        };
+        renderer.fill_quad(plain(band, 0.0), fine);
+    }
+
+    /// Whether a search leaves out all that stands here.
+    fn is_out(&self, run: &Run, standing: &Standing) -> bool {
+        if standing.is_volume() {
+            let mut books = self.books(run, standing).iter();
+            books.all(|book| self.is_left_out(book))
+        } else {
+            self.book(standing)
+                .is_some_and(|book| self.is_left_out(book))
+        }
+    }
+
+    fn books(&self, run: &Run, standing: &Standing) -> &[Book] {
+        let found = run.all.get(standing.ranks.start);
+        let series = found.and_then(|id| self.shelves.library.find(*id));
+        series
+            .and_then(|(series, first)| series.books.get(first..first + standing.ranks.len()))
+            .unwrap_or_default()
+    }
+
+    /// The band of paper around a book that has just arrived. Its number is on
+    /// it.
+    fn paper(&self, renderer: &mut Renderer, bounds: Rectangle, standing: &Standing) {
+        let Words::Spine { free, .. } = &standing.words else {
+            return;
+        };
+        let unit = self.unit();
+        let top = (free - 5.0 * unit).max(bounds.height * 0.4);
+        let paper = Rectangle {
+            y: (bounds.y + top).round(),
+            height: bounds.height - top - 9.0 * unit,
+            ..bounds
+        };
+        renderer.fill_quad(plain(paper, 0.0), PAPER);
+        for y in [paper.y, paper.y + paper.height - 2.0 * unit] {
+            let edge = Rectangle {
+                y,
+                height: 2.0 * unit,
+                ..paper
+            };
+            renderer.fill_quad(plain(edge, 0.0), Palette::ERROR_LIGHT());
+        }
+    }
+
+    /// What hangs under a book with bookmarks.
+    fn thread(&self, renderer: &mut Renderer, book: &Book, bounds: Rectangle) {
+        if !book.is_marked {
+            return;
+        }
+        let unit = self.unit();
+        let thread = Rectangle {
+            x: (bounds.x + 4.0 * unit).round(),
+            y: bounds.y + bounds.height - 9.0 * unit,
+            width: (2.5 * unit).round().max(2.0),
+            height: 9.0 * unit + BOARD,
+        };
+        renderer.fill_quad(plain(thread, 0.0), Palette::ERROR_LIGHT());
     }
 
     /// The numbers and titles on the spines of a row. They stand on their side,
@@ -431,6 +618,9 @@ impl Painter<'_> {
         let area = Size::new(self.bounds.width, row.base);
         let kept = row.words.draw(renderer, area, |frame| {
             for run in &row.runs {
+                for (place, numbers) in &run.gaps {
+                    self.write_in_gap(frame, *place, numbers);
+                }
                 for standing in &run.books {
                     if resting(run, standing) {
                         self.write_on_spine(frame, run, standing, standing.bounds);
@@ -466,13 +656,24 @@ impl Painter<'_> {
         let Some(book) = self.book(standing) else {
             return;
         };
-        if standing.facing || self.is_left_out(book) {
+        if standing.facing || self.is_out(run, standing) {
             return;
         }
         let tones = self.tones(run, book);
+        let is_read = if standing.is_volume() {
+            let books = self.books(run, standing);
+            books.iter().all(|book| book.progress.finished)
+        } else {
+            book.progress.finished
+        };
+        if book.presence == Presence::Missing && !standing.is_volume() {
+            dashed(frame, bounds, 2.0 * self.unit());
+        }
         let color = if book.presence != Presence::Here {
-            Palette::TEXT_MUTED()
-        } else if book.progress.finished || run.shelf == Shelf::Reading {
+            on_grey()
+        } else if book.is_new && !standing.is_volume() {
+            ON_PAPER
+        } else if is_read || run.shelf == Shelf::Reading {
             Color::WHITE
         } else {
             tones.on_pale
@@ -516,6 +717,24 @@ impl Painter<'_> {
                 ..words(letter.to_string())
             });
         }
+    }
+
+    /// The number of an absent book, in its place.
+    fn write_in_gap(&self, frame: &mut canvas::Frame, bounds: Rectangle, numbers: &str) {
+        frame.with_save(|frame| {
+            let foot = bounds.y + bounds.height - SPINE_FOOT * self.unit();
+            frame.translate(Vector::new(bounds.center_x(), foot));
+            frame.rotate(Radians(-FRAC_PI_2));
+            frame.fill_text(canvas::Text {
+                content: numbers.to_string(),
+                color: Palette::TEXT_MUTED(),
+                size: Pixels(words_size(self.unit(), self.typo.scale)),
+                font: self.typo.regular,
+                align_y: Vertical::Center,
+                shaping: text::Shaping::Advanced,
+                ..canvas::Text::default()
+            });
+        });
     }
 
     fn cover(&self, renderer: &mut Renderer, run: &Run, standing: &Standing) {
@@ -657,7 +876,8 @@ impl Painter<'_> {
             return;
         };
         let book = &series.books[index];
-        let picture = if standing.facing {
+        let books = &series.books[index..(index + standing.ranks.len()).min(series.books.len())];
+        let picture = if standing.facing || standing.is_volume() {
             None
         } else {
             book.cover
@@ -677,7 +897,10 @@ impl Painter<'_> {
         };
         let room = (230.0 * self.typo.scale).min(self.bounds.width - cover.width - 60.0);
         let (title, line) = (self.typo.sz(13), self.typo.sz(12));
-        let name = wording::full_name(Some(series), book);
+        let name = match books {
+            [first, .., last] if standing.is_volume() => wording::volume_name(series, first, last),
+            _ => wording::full_name(Some(series), book),
+        };
         // A name can have a hundred letters.
         let name = wording::fitted(&name, title, self.typo.bold, room * 2.6);
         let quiet = Palette::TEXT_MUTED();
@@ -689,11 +912,17 @@ impl Painter<'_> {
         let pages = book
             .pages
             .map(|pages| (wording::counted("count_pages", pages), quiet));
-        let hint = (t("card_hint").to_string(), quiet);
+        let (state_words, pages, hint) = if standing.is_volume() {
+            (wording::count_read(books), None, t("card_volume"))
+        } else {
+            (wording::state(book), pages, t("card_hint"))
+        };
+        let state = if standing.is_volume() { quiet } else { state };
+        let hint = (hint.to_string(), quiet);
         let lines: Vec<_> = [(name, title, self.typo.bold, Palette::TEXT_PRIMARY())]
             .into_iter()
             .chain(
-                [Some((wording::state(book), state)), pages, Some(hint)]
+                [Some((state_words, state)), pages, Some(hint)]
                     .into_iter()
                     .flatten()
                     .map(|(words, color)| (words, line, self.typo.regular, color)),
@@ -926,15 +1155,36 @@ impl Painter<'_> {
         for item in &self.shelves.plan.foot {
             let mut bounds = item.bounds + self.offset;
             let is_hovered = item.is_link() && self.shelves.hover == Some(Target::Foot(item.kind));
-            if let foot::Kind::Spine { read } = item.kind {
+            if let foot::Kind::Sample(sample) = item.kind {
                 let (spine, after) = foot::sample(&self.typo);
                 let top = bounds.y + (size * 1.3 - spine.height) / 2.0;
-                let mut quad = plain(Rectangle::new(Point::new(bounds.x, top), spine), 1.0);
-                if !read {
+                let place = Rectangle::new(Point::new(bounds.x, top), spine);
+                let mut quad = plain(place, 1.0);
+                if sample != foot::Sample::Read {
                     quad.border.width = 1.0;
-                    quad.border.color = tones.full;
+                    quad.border.color = match sample {
+                        foot::Sample::Gone => on_grey(),
+                        _ => tones.full,
+                    };
                 }
-                renderer.fill_quad(quad, if read { tones.full } else { tones.pale });
+                let color = match sample {
+                    foot::Sample::Read => tones.full,
+                    foot::Sample::Unread | foot::Sample::New => tones.pale,
+                    foot::Sample::Gone => grey(),
+                };
+                renderer.fill_quad(quad, color);
+                if sample == foot::Sample::New {
+                    let paper = Rectangle {
+                        x: place.x - 1.0,
+                        y: place.y + place.height * 0.45,
+                        width: place.width + 2.0,
+                        height: place.height * 0.4,
+                    };
+                    let mut paper = plain(paper, 0.0);
+                    paper.border.width = 1.0;
+                    paper.border.color = Palette::ERROR_LIGHT();
+                    renderer.fill_quad(paper, PAPER);
+                }
                 bounds.x += spine.width + after;
             }
             let color = if is_hovered {

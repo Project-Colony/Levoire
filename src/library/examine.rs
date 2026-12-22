@@ -2,7 +2,7 @@
 //! has, its cover and the colour of its spine.
 
 use super::{colour, natural};
-use crate::archive::{Archive, BookError, ComicInfo};
+use crate::archive::{self, Archive, BookError, ComicInfo, PageKey, unpack};
 use crate::picture::{self, PageError};
 use image::RgbaImage;
 use image::codecs::jpeg::JpegEncoder;
@@ -21,7 +21,7 @@ const LONG: f64 = 1.9;
 /// How many pages are tried until one can be decoded.
 const TRIED_PAGES: usize = 3;
 
-/// What one reading of the file gives.
+/// What the shelves show of a book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     pub pages: usize,
@@ -34,13 +34,21 @@ pub struct Facts {
     pub colour: Option<[u8; 3]>,
 }
 
+/// What one reading of the file gives, with the table of its pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Examined {
+    pub facts: Facts,
+    pub pages: Vec<PageKey>,
+}
+
 /// The cover of a file, named after its contents: it is found again when the
 /// file moves, and a file that changes gets a new one.
 pub fn cover_path(covers: &Path, size: u64, fingerprint: u32) -> PathBuf {
     covers.join(format!("{size:x}-{fingerprint:08x}.jpg"))
 }
 
-pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
+pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
+    let _turn = archive::is_packed(book).then(unpack::turn);
     let archive = Archive::open(book)?;
     let info = archive.info();
     let picture = make_cover(&archive, &info)?;
@@ -53,13 +61,16 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
         tracing::warn!("cannot save the cover {}: {error}", cover.display());
     }
 
-    Ok(Facts {
-        pages: archive.page_count(),
-        title: info.title,
-        number: info.number,
-        volume: info.volume,
-        cover: has_cover,
-        colour,
+    Ok(Examined {
+        facts: Facts {
+            pages: archive.page_count(),
+            title: info.title,
+            number: info.number,
+            volume: info.volume,
+            cover: has_cover,
+            colour,
+        },
+        pages: archive.page_keys(),
     })
 }
 
@@ -156,9 +167,10 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("covers").join("a.jpg");
 
-        let facts = examine(&book, &cover).unwrap();
+        let Examined { facts, pages } = examine(&book, &cover).unwrap();
 
         assert_eq!(facts.pages, 2);
+        assert_eq!(pages[1].name, "2.jpg");
         assert_eq!(facts.title.as_deref(), Some("Le départ"));
         assert_eq!(facts.number.as_deref(), Some("4"));
         assert!(facts.cover, "the second page is the cover");
@@ -216,7 +228,7 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("a.jpg");
 
-        assert!(!examine(&book, &cover).unwrap().cover);
+        assert!(!examine(&book, &cover).unwrap().facts.cover);
         assert!(!cover.exists());
     }
 

@@ -14,6 +14,8 @@ pub enum Request {
     /// Nothing more than coming to the front, or asking for it.
     Show,
     Open(PathBuf),
+    /// Going on with the last book, at its place.
+    Resume,
 }
 
 pub enum Claim {
@@ -52,6 +54,8 @@ mod unix {
 
     /// The longest path the system accepts, and then some.
     const LONGEST_REQUEST: u64 = 16 * 1024;
+    /// What is sent for [`Request::Resume`]. A path always starts with a slash.
+    const RESUME: &[u8] = b"resume";
     /// How long the other side has to answer.
     const PATIENCE: Duration = Duration::from_secs(2);
     /// How long between two tries, while the other one starts or ends.
@@ -121,9 +125,13 @@ mod unix {
     fn send(socket: &Path, request: &Request) -> io::Result<()> {
         let mut stream = UnixStream::connect(socket)?;
         stream.set_write_timeout(Some(PATIENCE))?;
-        if let Request::Open(path) = request {
+        match request {
+            Request::Show => {}
             // The other one does not run in the same folder.
-            stream.write_all(std::path::absolute(path)?.as_os_str().as_bytes())?;
+            Request::Open(path) => {
+                stream.write_all(std::path::absolute(path)?.as_os_str().as_bytes())?;
+            }
+            Request::Resume => stream.write_all(RESUME)?,
         }
         stream.shutdown(std::net::Shutdown::Write)
     }
@@ -134,6 +142,8 @@ mod unix {
         stream.take(LONGEST_REQUEST).read_to_end(&mut path)?;
         Ok(if path.is_empty() {
             Request::Show
+        } else if path == RESUME {
+            Request::Resume
         } else {
             Request::Open(OsString::from_vec(path).into())
         })
@@ -161,9 +171,11 @@ mod unix {
                 Claim::Sent
             ));
             assert!(matches!(claim(Request::Show), Claim::Sent));
+            assert!(matches!(claim(Request::Resume), Claim::Sent));
 
-            let requests = block_on(first.receiver.by_ref().take(2).collect::<Vec<_>>());
-            assert_eq!(requests, [Request::Open(name.into()), Request::Show]);
+            let requests = block_on(first.receiver.by_ref().take(3).collect::<Vec<_>>());
+            let sent = [Request::Open(name.into()), Request::Show, Request::Resume];
+            assert_eq!(requests, sent);
 
             drop(first);
             assert!(matches!(claim(Request::Show), Claim::First(Some(_))));
