@@ -9,6 +9,7 @@ use colony_ui::widgets::{self, ABOUT_CATEGORY, PreferencesView, STANDARD_CATEGOR
 use colony_ui::{Typography, paths};
 use iced::Element;
 use iced::widget::{Column, column, text};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -24,8 +25,11 @@ const LANGUAGE_SECTION: &str = "language";
 pub struct Prefs {
     #[serde(flatten)]
     pub standard: StandardPreferences,
-    #[serde(default, deserialize_with = "lenient_language")]
+    #[serde(default, deserialize_with = "lenient")]
     pub language: Language,
+    /// The folders of the library.
+    #[serde(default, deserialize_with = "lenient")]
+    pub folders: Vec<PathBuf>,
 }
 
 impl Prefs {
@@ -68,9 +72,11 @@ impl Language {
 }
 
 /// A language this build does not know, or a value of the wrong type, falls
-/// back to Automatic instead of discarding the whole file, as the Colony keys
-/// next to it do.
-fn lenient_language<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
+/// back to its default instead of discarding the whole file, as the Colony
+/// keys next to it do.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -247,6 +253,7 @@ pub mod tests {
     fn custom() -> Prefs {
         let mut prefs = Prefs {
             language: Language::Fr,
+            folders: vec!["/home/tester/BD".into(), "/mnt/Élan/Séries".into()],
             ..Prefs::default()
         };
         prefs.standard.selected_theme = "nord".to_string();
@@ -291,13 +298,14 @@ pub mod tests {
         let path = folder.0.join("preferences.json");
         fs::write(
             &path,
-            r#"{"language": 42, "selected_theme": "nord", "font_size": "huge", "unknown": true}"#,
+            r#"{"language": 42, "folders": "/a", "selected_theme": "nord", "font_size": "huge", "unknown": true}"#,
         )
         .unwrap();
 
         let prefs = load(&path).unwrap();
 
         assert_eq!(prefs.language, Language::Auto);
+        assert!(prefs.folders.is_empty());
         assert_eq!(prefs.standard.selected_theme, "nord");
         assert_eq!(prefs.standard.font_size, FontSize::Default);
     }

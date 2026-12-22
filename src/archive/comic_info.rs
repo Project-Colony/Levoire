@@ -14,6 +14,8 @@ pub struct ComicInfo {
     pub direction: Option<Direction>,
     /// The page marked as the front cover, counted from 0.
     pub cover: Option<usize>,
+    /// The parts of a volume: the page each starts at, and its name.
+    pub parts: Vec<(usize, String)>,
 }
 
 #[derive(Deserialize, Default)]
@@ -40,6 +42,14 @@ struct Page {
     image: Option<String>,
     #[serde(rename = "@Type")]
     kind: Option<String>,
+    #[serde(rename = "@Bookmark")]
+    bookmark: Option<String>,
+}
+
+impl Page {
+    fn number(&self) -> Option<usize> {
+        self.image.as_deref()?.trim().parse().ok()
+    }
 }
 
 pub fn parse(bytes: &[u8]) -> ComicInfo {
@@ -60,7 +70,13 @@ pub fn parse(bytes: &[u8]) -> ComicInfo {
         .page
         .iter()
         .find(|page| page.kind.as_deref() == Some("FrontCover"))
-        .and_then(|page| page.image.as_deref()?.trim().parse().ok());
+        .and_then(Page::number);
+    let parts = xml
+        .pages
+        .page
+        .iter()
+        .filter_map(|page| Some((page.number()?, filled(page.bookmark.clone())?)))
+        .collect();
 
     ComicInfo {
         title: filled(xml.title),
@@ -68,6 +84,7 @@ pub fn parse(bytes: &[u8]) -> ComicInfo {
         volume: filled(xml.volume),
         direction,
         cover,
+        parts,
     }
 }
 
@@ -90,7 +107,7 @@ mod tests {
               <Title>Le roi &amp; l’élève</Title><Series>Série A</Series>
               <Number> 12.5 </Number><Volume>-1</Volume><Web/>
               <Manga>YesAndRightToLeft</Manga>
-              <Pages><Page Image=\"0\"/><Page Image=\"2\" Type=\"FrontCover\"/></Pages>
+              <Pages><Page Image=\"0\" Bookmark=\"Ch. 1\"/><Page Image=\"2\" Type=\"FrontCover\"/></Pages>
             </ComicInfo>"
                 .as_bytes(),
         );
@@ -103,6 +120,7 @@ mod tests {
                 volume: None,
                 direction: Some(Direction::RightToLeft),
                 cover: Some(2),
+                parts: vec![(0, "Ch. 1".into())],
             }
         );
     }

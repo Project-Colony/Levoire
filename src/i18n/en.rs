@@ -50,6 +50,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "For now, Levoire only reads CBZ files.",
     ),
     (
+        "book_disguised",
+        "This file is a RAR or 7-Zip archive with the name of a CBZ. Levoire cannot read it: turn it into a real CBZ, which is a ZIP archive.",
+    ),
+    (
         "page_damaged",
         "This page is damaged. The others can still be read.",
     ),
@@ -70,6 +74,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "library_newer",
         "Your library was saved by a newer Levoire. Update this one to get it back. Until then, your place in the books and your bookmarks are not saved.",
+    ),
+    (
+        "library_restored",
+        "The library file was damaged. The copy of {day} took its place, so what you read since is not in it. The damaged file is kept as {path}.",
     ),
     (
         "library_set_aside",

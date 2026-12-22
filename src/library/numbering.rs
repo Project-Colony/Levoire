@@ -6,7 +6,7 @@ use super::natural::fold;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Number {
     pub kind: Kind,
-    /// Without leading zeros: "12", "9.5".
+    /// As it is written, without leading zeros: "12", "9.5", "12b".
     pub value: String,
     /// Whether the file says it itself, instead of only its name.
     pub declared: bool,
@@ -30,6 +30,8 @@ const VOLUME_SUFFIXES: &[&str] = &["권", "巻", "卷"];
 /// A number in a name, with the word just before it.
 struct Found<'a> {
     word: &'a str,
+    /// Whether nothing separates them: "v3", but not "v 3".
+    touches: bool,
     value: &'a str,
     after: &'a str,
     start: usize,
@@ -49,7 +51,9 @@ pub fn numbers(names: &[&str]) -> Vec<Option<Number>> {
                 found
                     .iter()
                     .find(|number| {
-                        words.contains(&number.word)
+                        // A single letter alone can be anything: "Plan C 3".
+                        let is_word = number.touches || number.word.chars().count() > 1;
+                        (is_word && words.contains(&number.word))
                             || suffixes
                                 .iter()
                                 .any(|suffix| number.after.starts_with(&fold(suffix)))
@@ -118,6 +122,15 @@ fn find_numbers(name: &str) -> Vec<Found<'_>> {
         {
             end += 1 + digits(decimals);
         }
+        // "12b", but not "3rd".
+        let mut rest = name[end..].chars();
+        if rest
+            .next()
+            .is_some_and(|letter| letter.is_ascii_alphabetic())
+            && !rest.next().is_some_and(char::is_alphanumeric)
+        {
+            end += 1;
+        }
 
         let before = name[from..start].trim_end_matches([' ', '.', '_', '-', '#', '\u{b0}']);
         let word_start = before
@@ -127,6 +140,7 @@ fn find_numbers(name: &str) -> Vec<Found<'_>> {
             });
         found.push(Found {
             word: &before[word_start..],
+            touches: from + before.len() == start,
             value: &name[start..end],
             after: name[end..].trim_start(),
             start,
@@ -181,6 +195,12 @@ mod tests {
             &["Album 1", "Album 10", "Album 1.5"],
             Kind::Unknown,
             &["1", "10", "1.5"],
+        );
+        check(&["Tome 12b", "Tome 12"], Kind::Volume, &["12b", "12"]);
+        check(
+            &["Plan C 3", "Plan C 4 - The 3rd Man"],
+            Kind::Unknown,
+            &["3", "4"],
         );
         check(&["001", "002"], Kind::Unknown, &["1", "2"]);
     }

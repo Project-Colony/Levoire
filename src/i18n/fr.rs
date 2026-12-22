@@ -52,6 +52,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Pour l’instant, Levoire ne lit que les fichiers CBZ.",
     ),
     (
+        "book_disguised",
+        "Ce fichier est une archive RAR ou 7-Zip qui porte le nom d’un CBZ. Levoire ne sait pas la lire\u{a0}: transformez-la en vrai CBZ, qui est une archive ZIP.",
+    ),
+    (
         "page_damaged",
         "Cette page est abîmée. Les autres restent lisibles.",
     ),
@@ -75,6 +79,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "library_newer",
         "Votre bibliothèque a été enregistrée par un Levoire plus récent. Mettez celui-ci à jour pour la retrouver. D’ici là, votre place dans les livres et vos marque-pages ne sont pas enregistrés.",
+    ),
+    (
+        "library_restored",
+        "Le fichier de la bibliothèque était abîmé. La copie du {day} l’a remplacé, sans ce que vous avez lu depuis. Le fichier abîmé est gardé sous le nom {path}.",
     ),
     (
         "library_set_aside",

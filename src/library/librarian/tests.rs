@@ -1,6 +1,8 @@
 use super::*;
 use crate::archive::tests::Cbz;
+use crate::library::Presence;
 use crate::picture::tests::page;
+use crate::reader::Position;
 use iced::futures::StreamExt;
 use iced::futures::executor::block_on_stream;
 use image::ImageFormat;
@@ -112,8 +114,11 @@ fn paths(library: &Library) -> Vec<String> {
         .collect()
 }
 
-fn at(page: usize) -> Position {
-    Position { page, offset: 0.5 }
+fn at(page: usize) -> Place {
+    Place {
+        position: Position { page, offset: 0.5 },
+        checksum: None,
+    }
 }
 
 #[test]
@@ -122,9 +127,11 @@ fn the_books_of_a_folder_appear_then_their_covers() {
     desk.add("a/10.cbz", 2);
     desk.add("a/9.cbz", 1);
     fs::write(desk.books().join("broken.cbz"), "not an archive").unwrap();
+    fs::write(desk.books().join("other.cbr"), "").unwrap();
     desk.use_books();
 
     let library = desk.settled();
+    assert_eq!(library.others, BTreeMap::from([("cbr", 1)]));
     assert_eq!(paths(&library), ["a/9.cbz", "a/10.cbz", "books/broken.cbz"]);
     let folder = &library.folders[0];
     assert!(folder.available && folder.watched);
@@ -149,13 +156,13 @@ fn a_place_in_a_book_survives_a_restart_and_a_move_made_meanwhile() {
         folder: desk.books().join("a"),
         choice: SeriesChoice {
             mode: Some(crate::reader::Mode::Strip),
-            direction: None,
+            ..SeriesChoice::default()
         },
     });
     // Closed right after, as when the window is.
     desk.librarian.send(Command::SavePlace {
         book: id,
-        position: at(3),
+        place: at(3),
         share: 0.7,
     });
 
@@ -169,9 +176,39 @@ fn a_place_in_a_book_survives_a_restart_and_a_move_made_meanwhile() {
     assert_eq!(paths(&library), ["a/2.cbz", "b/moved.cbz"]);
     let (series, index) = library.find(id).unwrap();
     assert_eq!(series.name, "b");
-    assert_eq!(series.books[index].progress.position, at(3));
+    assert_eq!(series.books[index].progress.place, at(3));
     assert_eq!(series.choice.mode, Some(crate::reader::Mode::Strip));
     assert_eq!(library.reading()[0].id, id);
+}
+
+/// A tool that writes `ComicInfo.xml` rewrites the whole file.
+#[test]
+fn an_edited_book_keeps_its_place_and_shows_its_new_title() {
+    let desk = Desk::new();
+    let path = desk.add("a/1.cbz", 3);
+    desk.use_books();
+    let id = desk.settled().series[0].books[0].id;
+    desk.librarian.send(Command::SavePlace {
+        book: id,
+        place: at(2),
+        share: 0.9,
+    });
+
+    let mut book = Cbz::new().file(
+        "ComicInfo.xml",
+        "<ComicInfo><Title>Neuf</Title></ComicInfo>",
+    );
+    for number in 0..3 {
+        let page = page(20, 30 + number, ImageFormat::Png);
+        book = book.file(&format!("{number}.png"), page);
+    }
+    fs::remove_file(&path).unwrap();
+    book.save(&path.with_file_name("neuf.cbz"));
+
+    let library = desk.library(|library| library.series[0].books[0].title == "Neuf");
+    assert_eq!(library.series[0].books.len(), 1);
+    let book = &library.series[0].books[0];
+    assert_eq!((book.id, book.progress.place), (id, at(2)));
 }
 
 #[test]
@@ -185,9 +222,27 @@ fn files_that_come_and_go_are_noticed() {
     let library = desk.library(|library| library.series.len() == 2);
     assert_eq!(paths(&library), ["a/1.cbz", "b/2.cbz"]);
 
-    fs::remove_file(first).unwrap();
-    let library = desk.library(|library| library.series.len() == 1);
-    assert_eq!(paths(&library), ["b/2.cbz"]);
+    let bytes = fs::read(&first).unwrap();
+    fs::remove_file(&first).unwrap();
+    let presence = |library: &Library| library.series[0].books[0].presence;
+    let library = desk.library(|library| presence(library) == Presence::Missing);
+    assert_eq!(library.series.len(), 2, "it stays on its shelf");
+
+    let id = library.series[0].books[0].id;
+    let forget = |forgotten| {
+        desk.librarian.send(Command::SetForgotten {
+            books: vec![id],
+            forgotten,
+        });
+    };
+    forget(true);
+    desk.library(|library| library.find(id).is_none());
+    forget(false);
+    desk.library(|library| library.find(id).is_some());
+
+    forget(true);
+    fs::write(&first, bytes).unwrap();
+    desk.library(|library| library.find(id).is_some() && presence(library) == Presence::Here);
 }
 
 #[test]
@@ -202,12 +257,12 @@ fn an_unplugged_disk_keeps_its_books_until_it_is_back() {
     desk.librarian.send(Command::Refresh);
     let library = desk.library(|library| !library.searching && !library.folders[0].available);
     assert_eq!(paths(&library), ["a/1.cbz"]);
-    assert!(!library.series[0].books[0].available);
+    assert_eq!(library.series[0].books[0].presence, Presence::Away);
     assert!(library.unreadable.is_empty(), "said by the folder already");
 
     fs::rename(&away, desk.books()).unwrap();
     let library = desk.library(|library| library.folders[0].available && !library.searching);
-    assert!(library.series[0].books[0].available);
+    assert_eq!(library.series[0].books[0].presence, Presence::Here);
     assert!(library.folders[0].watched);
 }
 
@@ -219,7 +274,7 @@ fn a_folder_taken_out_of_the_library_takes_its_books_but_not_the_places() {
     let id = desk.settled().series[0].books[0].id;
     desk.librarian.send(Command::SavePlace {
         book: id,
-        position: at(2),
+        place: at(2),
         share: 0.5,
     });
 
@@ -227,7 +282,7 @@ fn a_folder_taken_out_of_the_library_takes_its_books_but_not_the_places() {
     desk.library(Library::is_empty);
     desk.use_books();
     let library = desk.library(|library| !library.is_empty());
-    assert_eq!(library.series[0].books[0].progress.position, at(2));
+    assert_eq!(library.series[0].books[0].progress.place, at(2));
 }
 
 #[test]
@@ -239,13 +294,13 @@ fn a_file_outside_the_library_keeps_its_place_too() {
     assert_eq!(book.title, "1");
     desk.librarian.send(Command::SavePlace {
         book: book.id,
-        position: at(4),
+        place: at(4),
         share: 0.9,
     });
     let moved = path.with_file_name("renamed.cbz");
     fs::rename(path, &moved).unwrap();
     let again = desk.open(moved.clone()).unwrap();
-    assert_eq!((again.id, again.progress.position), (book.id, at(4)));
+    assert_eq!((again.id, again.progress.place), (book.id, at(4)));
 
     let copy = moved.with_file_name("copy.cbz");
     fs::copy(&moved, &copy).unwrap();
@@ -278,7 +333,7 @@ fn bookmarks_are_answered_after_each_change() {
     assert!(answer(Command::ListBookmarks(book)).is_empty());
     let marks = answer(Command::AddBookmark {
         book,
-        position: at(1),
+        place: at(1),
         note: "ici".into(),
     });
     assert_eq!((marks.len(), marks[0].note.as_str()), (1, "ici"));
@@ -303,7 +358,7 @@ fn marking_as_read_can_be_undone() {
     let id = desk.settled().series[0].books[0].id;
     desk.librarian.send(Command::SavePlace {
         book: id,
-        position: at(2),
+        place: at(2),
         share: 0.5,
     });
     let progress = |library: &Library| library.series[0].books[0].progress;

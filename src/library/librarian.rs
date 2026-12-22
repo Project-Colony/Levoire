@@ -9,16 +9,15 @@ use super::scan::{self, Scan};
 use super::store::{Store, StoreProblem, StoredBook};
 use super::watch::Watch;
 use super::{
-    Book, BookId, Bookmark, BookmarkId, Folder, Library, Progress, SeriesChoice, arrange,
+    Book, BookId, Bookmark, BookmarkId, Folder, Library, Place, Progress, SeriesChoice, arrange,
     arrange_books,
 };
 use crate::NAME;
 use crate::archive::{self, BookError};
-use crate::reader::Position;
 use colony_ui::paths;
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -74,12 +73,18 @@ pub enum Command {
     /// The place in the book being read. It also makes it the last one read.
     SavePlace {
         book: BookId,
-        position: Position,
+        place: Place,
         share: f64,
     },
-    /// Marks books as read or not, or gives them back what they had before.
+    /// Marks books as read or not, puts them back on their shelf, or gives them
+    /// what they had before.
     SetProgress(Vec<(BookId, Progress)>),
-    /// The mode and direction for all the books of a folder.
+    /// Takes books off the shelves, or puts them back. Their files stay.
+    SetForgotten {
+        books: Vec<BookId>,
+        forgotten: bool,
+    },
+    /// The mode, direction and width for all the books of a folder.
     SetChoice {
         folder: PathBuf,
         choice: SeriesChoice,
@@ -88,7 +93,7 @@ pub enum Command {
     ListBookmarks(BookId),
     AddBookmark {
         book: BookId,
-        position: Position,
+        place: Place,
         note: String,
     },
     SetNote {
@@ -190,6 +195,7 @@ struct Keeper {
 
     folders: Vec<Folder>,
     unreadable: Vec<PathBuf>,
+    others: BTreeMap<&'static str, usize>,
     /// The way to stop the search under way.
     search: Option<Arc<AtomicBool>>,
     /// A search was asked for while another one was under way.
@@ -227,6 +233,7 @@ impl Keeper {
             watch,
             folders: Vec::new(),
             unreadable: Vec::new(),
+            others: BTreeMap::new(),
             search: None,
             search_again: false,
             changes: None,
@@ -352,18 +359,19 @@ impl Keeper {
                     })
                     .collect();
                 self.unreadable.clear();
+                self.others.clear();
                 self.outdated = true;
                 self.start_search()
             }
             Command::Refresh => self.start_search(),
             Command::Open(path) => self.open(path),
-            Command::SavePlace {
-                book,
-                position,
-                share,
-            } => {
+            Command::SavePlace { book, place, share } => {
                 self.outdated = true;
-                self.store.save_place(book, position, share)
+                self.store.save_place(book, place, share)
+            }
+            Command::SetForgotten { books, forgotten } => {
+                self.outdated = true;
+                self.store.set_forgotten(&books, forgotten)
             }
             Command::SetProgress(books) => {
                 self.outdated = true;
@@ -374,12 +382,8 @@ impl Keeper {
                 self.store.set_choice(&folder, choice)
             }
             Command::ListBookmarks(book) => self.list_bookmarks(book),
-            Command::AddBookmark {
-                book,
-                position,
-                note,
-            } => {
-                self.store.add_bookmark(book, position, &note)?;
+            Command::AddBookmark { book, place, note } => {
+                self.store.add_bookmark(book, place, &note)?;
                 self.list_bookmarks(book)
             }
             Command::SetNote {
@@ -467,6 +471,7 @@ impl Keeper {
             .filter(|path| self.folders.iter().all(|folder| folder.path != **path))
             .cloned()
             .collect();
+        self.others = scan.others.clone();
 
         let folders: Vec<PathBuf> = self
             .folders
@@ -497,10 +502,12 @@ impl Keeper {
             .filter(|book| {
                 let due = match &book.facts {
                     None => true,
-                    Some(Ok(facts)) => facts.colour.is_some() && !self.cover(book).exists(),
+                    Some(Ok(facts)) => facts.cover && !self.cover(book).exists(),
                     Some(Err(_)) => false,
                 };
-                due && self.is_reachable(&book.path) && !self.postponed.contains(&book.id)
+                due && !book.missing
+                    && self.is_reachable(&book.path)
+                    && !self.postponed.contains(&book.id)
             })
             .collect();
         self.examine_next();
@@ -596,6 +603,7 @@ impl Keeper {
             searching: self.search.is_some(),
             to_examine: self.to_examine.len() + self.examining.len(),
             unreadable: self.unreadable.clone(),
+            others: self.others.clone(),
         })
     }
 

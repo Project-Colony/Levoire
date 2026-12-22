@@ -264,3 +264,65 @@ fn only_the_formats_levoire_reads_are_books() {
         assert!(!is_book(Path::new(other)), "{other}");
     }
 }
+
+#[test]
+fn a_page_is_found_again_in_another_version_of_the_file() {
+    let before = open_bytes(&Cbz::new().file("1.png", "a").file("2.png", "b").bytes()).unwrap();
+    let after = open_bytes(
+        &Cbz::new()
+            .file("0.png", "credits")
+            .file("1.png", "a")
+            .file("2.png", "b")
+            .file("3.png", "credits")
+            .bytes(),
+    )
+    .unwrap();
+    assert_eq!(after.find_page(before.page_checksum(1), 1), Some(2));
+    assert_eq!(after.find_page(after.page_checksum(0), 3), Some(3));
+    assert_eq!(after.find_page(0, 0), None);
+    assert_ne!(before.pages_key(), after.pages_key());
+}
+
+#[test]
+fn the_key_of_the_pages_ignores_what_a_tool_changes() {
+    let page = vec![7; 10_000];
+    let plain = open_bytes(&Cbz::new().file("1.png", &page).bytes()).unwrap();
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("folder/001.png", stored).unwrap();
+    writer.write_all(&page).unwrap();
+    writer.start_file("ComicInfo.xml", stored).unwrap();
+    let tagged = open_bytes(&writer.finish().unwrap().into_inner()).unwrap();
+    assert_eq!(plain.pages_key(), tagged.pages_key());
+}
+
+#[test]
+fn the_parts_of_a_volume_come_from_its_folders_or_its_description() {
+    let book = |info: &str| {
+        let archive = open_bytes(
+            &Cbz::new()
+                .file("cover.png", "x")
+                .file("Ch 1/1.png", "a")
+                .file("Ch 1/2.png", "b")
+                .file("Ch 2/1.png", "c")
+                .file("ComicInfo.xml", info)
+                .bytes(),
+        )
+        .unwrap();
+        archive.parts(&archive.info())
+    };
+    assert_eq!(book(""), [(0, "Ch 1".into()), (2, "Ch 2".into())]);
+    let info = "<ComicInfo><Pages><Page Image=\"3\" Bookmark=\"Fin\"/>\
+                <Page Image=\"99\" Bookmark=\"x\"/></Pages></ComicInfo>";
+    assert_eq!(book(info), [(3, "Fin".into())]);
+
+    let one = open_bytes(&Cbz::new().file("a/1.png", "a").file("a/2.png", "b").bytes()).unwrap();
+    assert!(one.parts(&one.info()).is_empty());
+}
+
+#[test]
+fn a_rar_named_cbz_is_recognised() {
+    for start in [&b"Rar!\x1a\x07\x01\x00...."[..], b"7z\xbc\xaf\x27\x1c\0\0"] {
+        assert_eq!(open_bytes(start).unwrap_err(), BookError::Disguised);
+    }
+}

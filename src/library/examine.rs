@@ -1,7 +1,7 @@
 //! Reading what the shelves show of one book: its title, how many pages it
 //! has, its cover and the colour of its spine.
 
-use super::colour;
+use super::{colour, natural};
 use crate::archive::{Archive, BookError, ComicInfo};
 use crate::picture::{self, PageError};
 use image::RgbaImage;
@@ -27,7 +27,9 @@ pub struct Facts {
     pub title: Option<String>,
     pub number: Option<String>,
     pub volume: Option<String>,
-    /// The colour of the spine, when a cover could be made.
+    /// Whether a cover could be made.
+    pub cover: bool,
+    /// The colour of the spine, unless the cover has none.
     pub colour: Option<[u8; 3]>,
 }
 
@@ -41,7 +43,8 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
     let archive = Archive::open(book)?;
     let info = archive.info();
     let picture = make_cover(&archive, &info)?;
-    let colour = picture.as_ref().map(colour::dominant);
+    let colour = picture.as_ref().and_then(colour::dominant);
+    let has_cover = picture.is_some();
     if let Some(picture) = picture
         && let Err(error) = save(&picture, cover)
     {
@@ -54,6 +57,7 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
         title: info.title,
         number: info.number,
         volume: info.volume,
+        cover: has_cover,
         colour,
     })
 }
@@ -61,11 +65,12 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
 /// `None` when none of the first pages can be decoded. A disk that fails is an
 /// error, so that the book is examined again later.
 fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, BookError> {
-    let marked = info.cover.filter(|page| *page < archive.page_count());
-    for page in marked
-        .into_iter()
-        .chain(0..archive.page_count().min(TRIED_PAGES))
-    {
+    let count = archive.page_count();
+    let marked = info.cover.filter(|page| *page < count);
+    // The notice of a translation team is not a cover, when there is a choice.
+    let (notices, first): (Vec<usize>, Vec<usize>) =
+        (0..count.min(TRIED_PAGES)).partition(|page| is_notice(archive.page_name(*page)));
+    for page in marked.into_iter().chain(first).chain(notices) {
         match archive.page(page).and_then(|bytes| cover_of(&bytes)) {
             Ok(cover) => return Ok(Some(cover)),
             Err(PageError::Unreadable(reason)) => return Err(BookError::Unreadable(reason)),
@@ -77,21 +82,33 @@ fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, 
     Ok(None)
 }
 
+fn is_notice(name: &str) -> bool {
+    let name = natural::fold(name);
+    ["credit", "banner", "notice", "recruit"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
 fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
     let size = picture::size(bytes)?;
     let (width, height) = (f64::from(size.width), f64::from(size.height));
     let kept_width = width.min(height * WIDEST);
     let page_width = (width * f64::from(COVER_WIDTH) / kept_width).ceil();
-    let page = picture::decode(bytes, page_width as u32)?;
+    let page = picture::decode(bytes, page_width as u32, None)?;
 
     let (width, height) = page.dimensions();
     let kept_width = width.min((f64::from(height) * WIDEST) as u32).max(1);
     let kept_height = height
         .min((f64::from(kept_width) / NARROWEST) as u32)
         .max(1);
-    // The middle of a wide page, the top of a long one.
+    // The middle of a wide page.
     let left = (width - kept_width) / 2;
-    Ok(image::imageops::crop_imm(&page, left, 0, kept_width, kept_height).to_image())
+    // The first drawing of a long one, which can start with an empty space.
+    let top = match picture::empty_bands(&page, 1).first() {
+        Some((0, end)) if height > kept_height => (*end).min(height - kept_height),
+        _ => 0,
+    };
+    Ok(image::imageops::crop_imm(&page, left, top, kept_width, kept_height).to_image())
 }
 
 /// Writes under another name first: an interrupted write leaves no half cover.
@@ -140,7 +157,8 @@ mod tests {
         assert_eq!(facts.pages, 2);
         assert_eq!(facts.title.as_deref(), Some("Le départ"));
         assert_eq!(facts.number.as_deref(), Some("4"));
-        assert!(facts.colour.is_some(), "the second page is the cover");
+        assert!(facts.cover, "the second page is the cover");
+        assert!(facts.colour.is_some());
         assert_eq!(image::image_dimensions(&cover).unwrap(), (400, 600));
         assert_eq!(fs::read_dir(cover.parent().unwrap()).unwrap().count(), 1);
     }
@@ -161,6 +179,32 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_is_a_cover_only_when_there_is_nothing_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let cover = folder.path().join("a.jpg");
+        let notice = || Cbz::new().file("00 Crédits.png", page(10, 14, ImageFormat::Png));
+        let path = folder.path().join("a.cbz");
+
+        examine(&notice().save(&path), &cover).unwrap();
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (10, 14));
+        let book = notice().file("01.png", page(20, 28, ImageFormat::Png));
+        examine(&book.save(&path), &cover).unwrap();
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (20, 28));
+    }
+
+    #[test]
+    fn the_cover_of_a_strip_skips_the_empty_space_above_the_drawing() {
+        let strip = RgbaImage::from_fn(100, 2_000, |x, y| {
+            let drawn = y >= 700 && x % 40 < 20;
+            image::Rgba(if drawn { [0, 0, 0, 255] } else { [255; 4] })
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        strip.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        let cover = cover_of(&bytes.into_inner()).unwrap();
+        assert_eq!(cover.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
     fn a_book_without_a_readable_page_has_no_cover() {
         let folder = tempfile::tempdir().unwrap();
         let book = Cbz::new()
@@ -168,7 +212,7 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("a.jpg");
 
-        assert_eq!(examine(&book, &cover).unwrap().colour, None);
+        assert!(!examine(&book, &cover).unwrap().cover);
         assert!(!cover.exists());
     }
 

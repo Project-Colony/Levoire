@@ -1,13 +1,15 @@
 //! Reading a book: how its pages are laid out, which ones are loaded, and
 //! where the reader is.
 
+mod chapters;
 mod layout;
 mod open;
 mod pages;
 
-pub use layout::{Placed, Reading, Step, Wanted};
+pub use chapters::{Band, Chapters, Crossed, Which};
+pub use layout::{Gutter, Placed, Reading, Step, Wanted};
 pub use open::{OpenBook, open, page_sizes};
-pub use pages::{LoadedPage, PageJob, PageState, Pages};
+pub use pages::{LoadedPage, PageJob, PageState, Pages, Picture, Tile};
 
 /// How the pages follow each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,8 +31,8 @@ pub enum Direction {
 pub enum Fit {
     /// As wide as the window.
     Width,
-    /// Whole in the window. A strip, which has no whole page, gets a column of
-    /// a comfortable width.
+    /// Whole in the window. A strip, which is never whole, gets a comfortable
+    /// width.
     Page,
 }
 

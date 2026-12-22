@@ -15,12 +15,11 @@ const LIGHTEST: f32 = 1.05 / 4.5 - 0.05;
 const DARKEST: f32 = 0.02;
 
 /// The colour that stands out on `cover`, made dark enough for white text.
-pub fn dominant(cover: &RgbaImage) -> [u8; 3] {
+/// `None` for a cover without colours: the theme has better greys.
+pub fn dominant(cover: &RgbaImage) -> Option<[u8; 3]> {
     let mut families = [[0.0_f32; 4]; HUES];
-    let mut all = [0.0_f32; 4];
     for pixel in cover.pixels() {
         let rgb = [0, 1, 2].map(|channel| f32::from(pixel.0[channel]) / 255.0);
-        add(&mut all, rgb, 1.0);
         let (hue, chroma) = hue(rgb);
         if chroma > GREY {
             add(&mut families[hue], rgb, chroma);
@@ -41,13 +40,10 @@ pub fn dominant(cover: &RgbaImage) -> [u8; 3] {
         .max_by(|left, right| left[3].total_cmp(&right[3]))
         .unwrap_or_default();
 
-    let chosen = if strongest[3] > all[3] * COLOURED_SHARE {
-        strongest
-    } else {
-        all
-    };
-    let weight = chosen[3].max(f32::MIN_POSITIVE);
-    legible([0, 1, 2].map(|channel| chosen[channel] / weight))
+    let pixels = cover.width() as f32 * cover.height() as f32;
+    let weight = strongest[3];
+    (weight > pixels * COLOURED_SHARE)
+        .then(|| legible([0, 1, 2].map(|channel| strongest[channel] / weight)))
 }
 
 /// Sums colours, with their weight in the fourth place.
@@ -125,29 +121,28 @@ mod tests {
     #[test]
     fn a_colour_wins_over_a_larger_black_and_white_area() {
         let [red, green, blue] =
-            dominant(&cover(&[([255; 3], 50), ([0; 3], 35), ([40, 90, 180], 15)]));
+            dominant(&cover(&[([255; 3], 50), ([0; 3], 35), ([40, 90, 180], 15)])).unwrap();
         assert!(blue > green && green > red, "{red} {green} {blue}");
         assert!(blue > 150);
     }
 
     #[test]
-    fn a_grey_cover_gives_a_grey_spine() {
-        let [red, green, blue] = dominant(&cover(&[([90; 3], 99), ([200, 0, 0], 1)]));
-        assert!(red.abs_diff(green) < 12 && green.abs_diff(blue) < 12);
+    fn a_cover_without_colours_has_none() {
+        assert_eq!(dominant(&cover(&[([90; 3], 99), ([200, 0, 0], 1)])), None);
+        assert_eq!(dominant(&RgbaImage::new(0, 0)), None);
     }
 
     #[test]
     fn white_text_is_readable_on_every_spine_and_black_ones_show() {
         for colour in [
-            [255, 255, 255],
             [255, 255, 0],
             [0, 255, 255],
             [217, 164, 65],
             [62, 144, 201],
-            [0, 0, 0],
+            [40, 0, 0],
             [0, 0, 40],
         ] {
-            let spine = dominant(&cover(&[(colour, 4)]));
+            let spine = dominant(&cover(&[(colour, 4)])).unwrap();
             let linear = spine.map(|channel| {
                 let channel = f32::from(channel) / 255.0;
                 if channel <= 0.040_45 {
@@ -160,10 +155,5 @@ mod tests {
             assert!(1.05 / (luminance + 0.05) >= 4.5, "{colour:?}: {spine:?}");
             assert!(luminance > 0.015, "{colour:?}: {spine:?}");
         }
-    }
-
-    #[test]
-    fn an_empty_picture_is_not_a_crash() {
-        dominant(&RgbaImage::new(0, 0));
     }
 }

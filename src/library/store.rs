@@ -6,10 +6,10 @@
 
 use super::examine::Facts;
 use super::scan::{Changes, Found, Known};
-use super::{BookId, Bookmark, BookmarkId, Progress, SeriesChoice};
+use super::{BookId, Bookmark, BookmarkId, Place, Progress, SeriesChoice};
 use crate::archive::BookError;
 use crate::i18n::{t, t_with};
-use crate::reader::{Direction, Mode, Position};
+use crate::reader::{Direction, Fit, Mode, Position};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 use std::ffi::OsString;
 use std::fs;
@@ -26,7 +26,9 @@ const MIGRATIONS: &[&str] = &["
         size INTEGER NOT NULL,
         modified INTEGER NOT NULL,
         fingerprint INTEGER NOT NULL,
+        pages_key INTEGER,
         missing INTEGER NOT NULL DEFAULT 0,
+        forgotten INTEGER NOT NULL DEFAULT 0,
         added INTEGER NOT NULL,
 
         -- Read from the file. NULL in `pages` means: not read yet.
@@ -35,22 +37,26 @@ const MIGRATIONS: &[&str] = &["
         title TEXT,
         number TEXT,
         volume TEXT,
+        cover INTEGER NOT NULL DEFAULT 0,
         colour INTEGER,
 
         -- What the reader did.
         page INTEGER NOT NULL DEFAULT 0,
         offset REAL NOT NULL DEFAULT 0,
+        -- The checksum of that page, to find it in another version of the file.
+        page_checksum INTEGER,
         progress REAL NOT NULL DEFAULT 0,
         finished INTEGER NOT NULL DEFAULT 0,
+        put_back INTEGER NOT NULL DEFAULT 0,
         opened INTEGER
     );
-    CREATE INDEX books_by_contents ON books (size, fingerprint);
 
     CREATE TABLE bookmarks (
         id INTEGER PRIMARY KEY,
         book INTEGER NOT NULL REFERENCES books (id) ON DELETE CASCADE,
         page INTEGER NOT NULL,
         offset REAL NOT NULL,
+        page_checksum INTEGER,
         note TEXT NOT NULL,
         created INTEGER NOT NULL
     );
@@ -59,9 +65,14 @@ const MIGRATIONS: &[&str] = &["
     CREATE TABLE series (
         folder BLOB PRIMARY KEY,
         mode TEXT,
-        direction TEXT
+        direction TEXT,
+        fit TEXT,
+        strip_zoom REAL
     );
 "];
+
+/// How many daily copies of the database are kept.
+const COPIES: usize = 7;
 
 /// Why a database could not be opened as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +80,11 @@ pub enum StoreProblem {
     /// Written by a more recent Levoire. It is left alone, and what happens in
     /// this session is not saved.
     Newer,
-    /// Damaged. It was set aside under this name and a new one was started.
+    /// Damaged. It was set aside under this name, and the copy made that day
+    /// took its place.
+    Restored { aside: PathBuf, day: String },
+    /// Damaged and without a good copy. It was set aside under this name and a
+    /// new one was started.
     SetAside(PathBuf),
     /// It cannot be opened, with the reason. This session is not saved.
     Unavailable(String),
@@ -80,6 +95,10 @@ impl StoreProblem {
     pub fn message(&self) -> String {
         match self {
             Self::Newer => t("library_newer").to_string(),
+            Self::Restored { aside, day } => t_with(
+                "library_restored",
+                &[("path", &aside.display().to_string()), ("day", day)],
+            ),
             Self::SetAside(path) => t_with(
                 "library_set_aside",
                 &[("path", &path.display().to_string())],
@@ -100,6 +119,7 @@ pub struct StoredBook {
     pub path: PathBuf,
     pub size: u64,
     pub fingerprint: u32,
+    pub missing: bool,
     pub added: i64,
     /// `None` until the file has been examined.
     pub facts: Option<Result<Facts, BookError>>,
@@ -110,18 +130,19 @@ impl Store {
     /// Opens the database, and always gives one that works: when the file
     /// cannot be used, the problem says what became of it.
     pub fn open(path: &Path) -> (Self, Option<StoreProblem>) {
-        match Self::at(path) {
+        let (store, problem) = match Self::at(path) {
             Ok(store) => (store, None),
-            Err(OpenError::Newer) => (Self::in_memory(), Some(StoreProblem::Newer)),
-            Err(OpenError::Damaged) => match set_aside(path) {
-                Ok(aside) => match Self::at(path) {
-                    Ok(store) => (store, Some(StoreProblem::SetAside(aside))),
-                    Err(error) => Self::unavailable(error),
-                },
-                Err(error) => Self::unavailable(OpenError::Other(error.to_string())),
+            Err(OpenError::Newer) => return (Self::in_memory(), Some(StoreProblem::Newer)),
+            Err(OpenError::Damaged) => match Self::repair(path) {
+                Ok((store, problem)) => (store, Some(problem)),
+                Err(error) => return Self::unavailable(error),
             },
-            Err(error) => Self::unavailable(error),
+            Err(error) => return Self::unavailable(error),
+        };
+        if let Err(error) = store.copy_of_the_day(path) {
+            tracing::warn!("the database was not copied: {error:?}");
         }
+        (store, problem)
     }
 
     fn unavailable(error: OpenError) -> (Self, Option<StoreProblem>) {
@@ -132,38 +153,118 @@ impl Store {
         (Self::in_memory(), Some(StoreProblem::Unavailable(reason)))
     }
 
+    /// Sets a damaged database aside and puts the most recent good copy in its
+    /// place, or a new one.
+    fn repair(path: &Path) -> Result<(Self, StoreProblem), OpenError> {
+        let aside = set_aside(path)?;
+        for copy in copies(path)?.into_iter().rev() {
+            fs::copy(&copy, path)?;
+            if let Ok(store) = Self::at(path) {
+                let name = copy.file_stem().unwrap_or_default().to_string_lossy();
+                let day = name.trim_start_matches(COPY_NAME).to_string();
+                return Ok((store, StoreProblem::Restored { aside, day }));
+            }
+        }
+        // The last copy tried is not good either.
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok((Self::at(path)?, StoreProblem::SetAside(aside)))
+    }
+
+    /// Copies the database the first time it is opened each day.
+    fn copy_of_the_day(&self, path: &Path) -> Result<(), OpenError> {
+        let day: String = self
+            .db
+            .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))?;
+        let folder = copies_folder(path);
+        let copy = folder.join(format!("{COPY_NAME}{day}.db"));
+        if copy.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(&folder)?;
+        self.copy_to(&copy)?;
+        let copies = copies(path)?;
+        for old in &copies[..copies.len().saturating_sub(COPIES)] {
+            fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+
+    /// Writes under another name first, so that a copy is never half made.
+    fn copy_to(&self, copy: &Path) -> Result<(), OpenError> {
+        let temporary = copy.with_extension("tmp");
+        if temporary.exists() {
+            fs::remove_file(&temporary)?;
+        }
+        let name = temporary
+            .to_str()
+            .ok_or_else(|| OpenError::Other("the folder has a name that is not text".into()))?;
+        self.db.execute("VACUUM INTO ?1", [name])?;
+        Ok(fs::rename(&temporary, copy)?)
+    }
+
     /// A database that is lost when the program ends.
     pub fn in_memory() -> Self {
-        let db = Connection::open_in_memory().expect("SQLite opens a database in memory");
-        Self::prepare(db).expect("the migrations apply to an empty database")
+        let mut store = Self {
+            db: Connection::open_in_memory().expect("SQLite opens a database in memory"),
+        };
+        store
+            .migrate(MIGRATIONS)
+            .expect("the migrations apply to an empty database");
+        store
     }
 
     fn at(path: &Path) -> Result<Self, OpenError> {
         if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder).map_err(|error| OpenError::Other(error.to_string()))?;
+            fs::create_dir_all(folder)?;
         }
-        Self::prepare(Connection::open(path)?)
-    }
+        let mut store = Self {
+            db: Connection::open(path)?,
+        };
+        let check: String = store
+            .db
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if check != "ok" {
+            tracing::error!("the database is damaged: {check}");
+            return Err(OpenError::Damaged);
+        }
 
-    fn prepare(mut db: Connection) -> Result<Self, OpenError> {
+        let version = store.version()?;
+        if version > MIGRATIONS.len() {
+            return Err(OpenError::Newer);
+        }
+        if version > 0 && version < MIGRATIONS.len() {
+            let folder = copies_folder(path);
+            fs::create_dir_all(&folder)?;
+            store.copy_to(&folder.join(format!("before-update-of-version-{version}.db")))?;
+        }
+
         // With the write-ahead log, a power cut can lose the last seconds but
         // not damage the file, and saving a position does not wait for the
         // disk.
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "NORMAL")?;
-        db.pragma_update(None, "foreign_keys", true)?;
+        store.db.pragma_update(None, "journal_mode", "WAL")?;
+        store.db.pragma_update(None, "synchronous", "NORMAL")?;
+        store.migrate(MIGRATIONS)?;
+        Ok(store)
+    }
 
-        let change = db.transaction()?;
-        let version: usize = change.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let Some(missing) = MIGRATIONS.get(version..) else {
-            return Err(OpenError::Newer);
-        };
-        for migration in missing {
+    fn version(&self) -> rusqlite::Result<usize> {
+        self.db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+    }
+
+    /// Applies the migrations that this database does not have yet, all of
+    /// them or none.
+    fn migrate(&mut self, migrations: &[&str]) -> rusqlite::Result<()> {
+        self.db.pragma_update(None, "foreign_keys", true)?;
+        let version = self.version()?;
+        let change = self.db.transaction()?;
+        for migration in &migrations[version..] {
             change.execute_batch(migration)?;
         }
-        change.pragma_update(None, "user_version", MIGRATIONS.len())?;
-        change.commit()?;
-        Ok(Self { db })
+        change.pragma_update(None, "user_version", migrations.len())?;
+        change.commit()
     }
 
     // The library.
@@ -171,7 +272,9 @@ impl Store {
     /// Every book ever seen, to compare with the disk.
     pub fn known(&self) -> rusqlite::Result<Vec<Known>> {
         self.db
-            .prepare_cached("SELECT id, path, size, modified, fingerprint, missing FROM books")?
+            .prepare_cached(
+                "SELECT id, path, size, modified, fingerprint, pages_key, missing FROM books",
+            )?
             .query_map([], |row| {
                 Ok(Known {
                     id: BookId(row.get(0)?),
@@ -179,27 +282,21 @@ impl Store {
                     size: row.get(2)?,
                     modified: row.get(3)?,
                     fingerprint: row.get(4)?,
-                    missing: row.get(5)?,
+                    pages_key: row.get(5)?,
+                    missing: row.get(6)?,
                 })
             })?
             .collect()
     }
 
-    /// The books that are where they were last seen.
+    /// The books that have a place on the shelves, missing ones included.
     pub fn books(&self) -> rusqlite::Result<Vec<StoredBook>> {
         self.db
             .prepare_cached(&format!(
-                "{SELECT_BOOK} WHERE missing = 0 AND path IS NOT NULL"
+                "{SELECT_BOOK} WHERE forgotten = 0 AND path IS NOT NULL"
             ))?
             .query_map([], stored_book)?
             .collect()
-    }
-
-    pub fn book(&self, id: BookId) -> rusqlite::Result<Option<StoredBook>> {
-        self.db
-            .prepare_cached(&format!("{SELECT_BOOK} WHERE id = ?1 AND path IS NOT NULL"))?
-            .query_row([id.0], stored_book)
-            .optional()
     }
 
     /// Writes what a scan found, all of it or nothing.
@@ -231,14 +328,16 @@ impl Store {
             change
                 .prepare_cached(
                     "UPDATE books SET path = ?2, size = ?3, modified = ?4, fingerprint = ?5,
-                        missing = 0 WHERE id = ?1",
+                        pages_key = ?6, missing = 0,
+                        forgotten = forgotten AND NOT missing WHERE id = ?1",
                 )?
                 .execute(params![
                     update.id.0,
                     path_bytes(&found.path),
                     found.size,
                     found.modified,
-                    found.fingerprint
+                    found.fingerprint,
+                    found.pages_key
                 ])?;
             if update.other_contents {
                 change
@@ -267,7 +366,7 @@ impl Store {
         self.db
             .prepare_cached(
                 "UPDATE books SET pages = ?3, problem = ?4, title = ?5, number = ?6, volume = ?7,
-                    colour = ?8 WHERE id = ?1 AND fingerprint = ?2",
+                    cover = ?8, colour = ?9 WHERE id = ?1 AND fingerprint = ?2",
             )?
             .execute(params![
                 id.0,
@@ -277,6 +376,7 @@ impl Store {
                 facts.and_then(|facts| facts.title.as_deref()),
                 facts.and_then(|facts| facts.number.as_deref()),
                 facts.and_then(|facts| facts.volume.as_deref()),
+                facts.is_some_and(|facts| facts.cover),
                 colour,
             ])?;
         Ok(())
@@ -288,25 +388,33 @@ impl Store {
         Ok(())
     }
 
+    /// Takes books off the shelves, or puts them back. A missing one also comes
+    /// back when its file does.
+    pub fn set_forgotten(&mut self, books: &[BookId], forgotten: bool) -> rusqlite::Result<()> {
+        let change = self.db.transaction()?;
+        for id in books {
+            change
+                .prepare_cached("UPDATE books SET forgotten = ?2 WHERE id = ?1")?
+                .execute(params![id.0, forgotten])?;
+        }
+        change.commit()
+    }
+
     // What the reader did.
 
     /// Saves the place in a book that is being read.
-    pub fn save_place(
-        &self,
-        id: BookId,
-        position: Position,
-        progress: f64,
-    ) -> rusqlite::Result<()> {
+    pub fn save_place(&self, id: BookId, place: Place, share: f64) -> rusqlite::Result<()> {
         self.db
             .prepare_cached(
-                "UPDATE books SET page = ?2, offset = ?3, progress = ?4, opened = ?5,
-                    finished = finished OR ?4 >= 1 WHERE id = ?1",
+                "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, progress = ?5,
+                    opened = ?6, finished = finished OR ?5 >= 1, put_back = 0 WHERE id = ?1",
             )?
             .execute(params![
                 id.0,
-                position.page,
-                position.offset,
-                progress,
+                place.position.page,
+                place.position.offset,
+                place.checksum,
+                share,
                 now()
             ])?;
         Ok(())
@@ -319,16 +427,18 @@ impl Store {
         for (id, progress) in books {
             change
                 .prepare_cached(
-                    "UPDATE books SET page = ?2, offset = ?3, progress = ?4, finished = ?5,
-                        opened = ?6 WHERE id = ?1",
+                    "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, progress = ?5,
+                        finished = ?6, opened = ?7, put_back = ?8 WHERE id = ?1",
                 )?
                 .execute(params![
                     id.0,
-                    progress.position.page,
-                    progress.position.offset,
+                    progress.place.position.page,
+                    progress.place.position.offset,
+                    progress.place.checksum,
                     progress.share,
                     progress.finished,
-                    progress.opened
+                    progress.opened,
+                    progress.put_back
                 ])?;
         }
         change.commit()
@@ -337,29 +447,33 @@ impl Store {
     pub fn bookmarks(&self, book: BookId) -> rusqlite::Result<Vec<Bookmark>> {
         self.db
             .prepare_cached(
-                "SELECT id, page, offset, note, created FROM bookmarks WHERE book = ?1
+                "SELECT id, page, offset, page_checksum, note, created FROM bookmarks
+                    WHERE book = ?1
                     ORDER BY page, offset, id",
             )?
             .query_map([book.0], |row| {
                 Ok(Bookmark {
                     id: BookmarkId(row.get(0)?),
-                    position: position(row, 1, 2)?,
-                    note: row.get(3)?,
-                    created: row.get(4)?,
+                    place: place(row, 1)?,
+                    note: row.get(4)?,
+                    created: row.get(5)?,
                 })
             })?
             .collect()
     }
 
-    pub fn add_bookmark(
-        &self,
-        book: BookId,
-        position: Position,
-        note: &str,
-    ) -> rusqlite::Result<()> {
+    pub fn add_bookmark(&self, book: BookId, place: Place, note: &str) -> rusqlite::Result<()> {
         self.db.execute(
-            "INSERT INTO bookmarks (book, page, offset, note, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![book.0, position.page, position.offset, note, now()],
+            "INSERT INTO bookmarks (book, page, offset, page_checksum, note, created)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                book.0,
+                place.position.page,
+                place.position.offset,
+                place.checksum,
+                note,
+                now()
+            ],
         )?;
         Ok(())
     }
@@ -382,11 +496,15 @@ impl Store {
     pub fn choice(&self, folder: &Path) -> rusqlite::Result<SeriesChoice> {
         let choice = self
             .db
-            .prepare_cached("SELECT mode, direction FROM series WHERE folder = ?1")?
+            .prepare_cached(
+                "SELECT mode, direction, fit, strip_zoom FROM series WHERE folder = ?1",
+            )?
             .query_row([path_bytes(folder)], |row| {
                 Ok(SeriesChoice {
                     mode: row.get::<_, Option<String>>(0)?.and_then(mode_from),
                     direction: row.get::<_, Option<String>>(1)?.and_then(direction_from),
+                    fit: row.get::<_, Option<String>>(2)?.and_then(fit_from),
+                    strip_zoom: row.get(3)?,
                 })
             })
             .optional()?;
@@ -395,12 +513,14 @@ impl Store {
 
     pub fn set_choice(&self, folder: &Path, choice: SeriesChoice) -> rusqlite::Result<()> {
         self.db.execute(
-            "INSERT INTO series (folder, mode, direction) VALUES (?1, ?2, ?3)
-                ON CONFLICT (folder) DO UPDATE SET mode = ?2, direction = ?3",
+            "INSERT OR REPLACE INTO series (folder, mode, direction, fit, strip_zoom)
+                VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 path_bytes(folder),
                 choice.mode.map(mode_code),
-                choice.direction.map(direction_code)
+                choice.direction.map(direction_code),
+                choice.fit.map(fit_code),
+                choice.strip_zoom
             ],
         )?;
         Ok(())
@@ -415,8 +535,8 @@ fn follow_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Resu
     };
     change
         .prepare_cached(
-            "INSERT OR IGNORE INTO series (folder, mode, direction)
-                SELECT ?2, mode, direction FROM series WHERE folder = ?1",
+            "INSERT OR IGNORE INTO series (folder, mode, direction, fit, strip_zoom)
+                SELECT ?2, mode, direction, fit, strip_zoom FROM series WHERE folder = ?1",
         )?
         .execute(params![path_bytes(from), path_bytes(to)])?;
     Ok(())
@@ -424,31 +544,35 @@ fn follow_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Resu
 
 fn insert(db: &Connection, found: &Found) -> rusqlite::Result<()> {
     db.prepare_cached(
-        "INSERT INTO books (path, size, modified, fingerprint, added) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO books (path, size, modified, fingerprint, pages_key, added)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
     .execute(params![
         path_bytes(&found.path),
         found.size,
         found.modified,
         found.fingerprint,
+        found.pages_key,
         now()
     ])?;
     Ok(())
 }
 
-const SELECT_BOOK: &str = "SELECT id, path, size, fingerprint, added, pages, problem, title,
-    number, volume, colour, page, offset, progress, finished, opened FROM books";
+const SELECT_BOOK: &str = "SELECT id, path, size, fingerprint, missing, added,
+    pages, problem, title, number, volume, cover, colour,
+    page, offset, page_checksum, progress, finished, opened, put_back FROM books";
 
 fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
-    let facts = match (row.get(5)?, row.get::<_, Option<String>>(6)?) {
+    let facts = match (row.get(6)?, row.get::<_, Option<String>>(7)?) {
         (None, _) => None,
         (Some(_), Some(problem)) => Some(Err(problem_from(&problem))),
         (Some(pages), None) => Some(Ok(Facts {
             pages,
-            title: row.get(7)?,
-            number: row.get(8)?,
-            volume: row.get(9)?,
-            colour: row.get::<_, Option<u32>>(10)?.map(|colour| {
+            title: row.get(8)?,
+            number: row.get(9)?,
+            volume: row.get(10)?,
+            cover: row.get(11)?,
+            colour: row.get::<_, Option<u32>>(12)?.map(|colour| {
                 let [_, red, green, blue] = colour.to_be_bytes();
                 [red, green, blue]
             }),
@@ -459,21 +583,27 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
         path: path_from(row.get(1)?),
         size: row.get(2)?,
         fingerprint: row.get(3)?,
-        added: row.get(4)?,
+        missing: row.get(4)?,
+        added: row.get(5)?,
         facts,
         progress: Progress {
-            position: position(row, 11, 12)?,
-            share: row.get(13)?,
-            finished: row.get(14)?,
-            opened: row.get(15)?,
+            place: place(row, 13)?,
+            share: row.get(16)?,
+            finished: row.get(17)?,
+            opened: row.get(18)?,
+            put_back: row.get(19)?,
         },
     })
 }
 
-fn position(row: &Row, page: usize, offset: usize) -> rusqlite::Result<Position> {
-    Ok(Position {
-        page: row.get(page)?,
-        offset: row.get(offset)?,
+/// Reads a place from three columns: page, offset and checksum.
+fn place(row: &Row, first: usize) -> rusqlite::Result<Place> {
+    Ok(Place {
+        position: Position {
+            page: row.get(first)?,
+            offset: row.get(first + 1)?,
+        },
+        checksum: row.get(first + 2)?,
     })
 }
 
@@ -518,12 +648,28 @@ fn direction_from(code: String) -> Option<Direction> {
     }
 }
 
+fn fit_code(fit: Fit) -> &'static str {
+    match fit {
+        Fit::Page => "page",
+        Fit::Width => "width",
+    }
+}
+
+fn fit_from(code: String) -> Option<Fit> {
+    match code.as_str() {
+        "page" => Some(Fit::Page),
+        "width" => Some(Fit::Width),
+        _ => None,
+    }
+}
+
 /// Only for the errors that stay as long as the file does not change. The
 /// others are never saved.
 fn problem_code(error: &BookError) -> &'static str {
     match error {
         BookError::TooLarge => "too large",
         BookError::NoPages => "no pages",
+        BookError::Disguised => "disguised",
         BookError::Damaged
         | BookError::Missing
         | BookError::Unreadable(_)
@@ -535,6 +681,7 @@ fn problem_from(code: &str) -> BookError {
     match code {
         "too large" => BookError::TooLarge,
         "no pages" => BookError::NoPages,
+        "disguised" => BookError::Disguised,
         _ => BookError::Damaged,
     }
 }
@@ -580,6 +727,36 @@ impl From<rusqlite::Error> for OpenError {
     }
 }
 
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.to_string())
+    }
+}
+
+/// The start of the name of a daily copy. The day follows.
+const COPY_NAME: &str = "library-";
+
+fn copies_folder(path: &Path) -> PathBuf {
+    path.with_file_name("backups")
+}
+
+/// The daily copies, the oldest first.
+fn copies(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let folder = match fs::read_dir(copies_folder(path)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        folder => folder?,
+    };
+    let mut copies: Vec<PathBuf> = folder
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with(COPY_NAME) && name.ends_with(".db")
+        })
+        .collect();
+    copies.sort();
+    Ok(copies)
+}
+
 /// Renames a damaged database instead of deleting it: someone could still save
 /// the positions it holds.
 fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
@@ -608,6 +785,7 @@ mod tests {
             size: 5_000_000_000,
             modified: 1,
             fingerprint: contents,
+            pages_key: Some(u64::from(contents) | 5 << 32),
         }
     }
 
@@ -637,8 +815,16 @@ mod tests {
         }
     }
 
-    fn at(page: usize, offset: f64) -> Position {
-        Position { page, offset }
+    fn at(page: usize, offset: f64) -> Place {
+        Place {
+            position: Position { page, offset },
+            checksum: Some(u32::MAX - page as u32),
+        }
+    }
+
+    fn book(store: &Store, id: BookId) -> StoredBook {
+        let books = store.books().unwrap();
+        books.into_iter().find(|book| book.id == id).unwrap()
     }
 
     fn facts() -> Facts {
@@ -647,6 +833,7 @@ mod tests {
             title: Some("Le départ".into()),
             number: Some("4.5".into()),
             volume: None,
+            cover: true,
             colour: Some([200, 0, 7]),
         }
     }
@@ -673,7 +860,7 @@ mod tests {
             .books()
             .unwrap()
             .into_iter()
-            .map(|book| (book.path, book.progress.position.page))
+            .map(|book| (book.path, book.progress.place.position.page))
             .collect();
         places.sort();
         assert_eq!(
@@ -693,11 +880,14 @@ mod tests {
         let (mut store, ids) = with_books(&["/l/old/1.cbz"]);
         let strip = SeriesChoice {
             mode: Some(Mode::Strip),
+            fit: Some(Fit::Width),
+            strip_zoom: Some(1.1),
             direction: None,
         };
         let manga = SeriesChoice {
             mode: Some(Mode::Page),
             direction: Some(Direction::RightToLeft),
+            ..SeriesChoice::default()
         };
         store.set_choice(Path::new("/l/old"), manga).unwrap();
         store.set_choice(Path::new("/l/old"), strip).unwrap();
@@ -725,12 +915,12 @@ mod tests {
     fn facts_are_kept_until_the_file_changes() {
         let (mut store, ids) = with_books(&["/l/1.cbz"]);
         let id = ids[0];
-        assert_eq!(store.book(id).unwrap().unwrap().facts, None);
+        assert_eq!(book(&store, id).facts, None);
 
         store.set_facts(id, 77, &Ok(facts())).unwrap();
-        assert_eq!(store.book(id).unwrap().unwrap().facts, None, "an old file");
+        assert_eq!(book(&store, id).facts, None, "an old file");
         store.set_facts(id, 0, &Ok(facts())).unwrap();
-        assert_eq!(store.book(id).unwrap().unwrap().facts, Some(Ok(facts())));
+        assert_eq!(book(&store, id).facts, Some(Ok(facts())));
 
         store.save_place(id, at(3, 0.0), 0.2).unwrap();
         store
@@ -742,14 +932,19 @@ mod tests {
                 ..Changes::default()
             })
             .unwrap();
-        let book = store.book(id).unwrap().unwrap();
-        assert_eq!((book.facts, book.fingerprint), (None, 5));
-        assert_eq!(book.progress.position, at(3, 0.0));
+        let stored = book(&store, id);
+        assert_eq!((stored.facts, stored.fingerprint), (None, 5));
+        assert_eq!(stored.progress.place, at(3, 0.0));
 
-        for problem in [BookError::Damaged, BookError::TooLarge, BookError::NoPages] {
+        for problem in [
+            BookError::Damaged,
+            BookError::TooLarge,
+            BookError::NoPages,
+            BookError::Disguised,
+        ] {
             store.set_facts(id, 5, &Err(problem.clone())).unwrap();
-            let book = store.book(id).unwrap().unwrap();
-            assert_eq!(book.facts, Some(Err(problem)));
+            let stored = book(&store, id);
+            assert_eq!(stored.facts, Some(Err(problem)));
         }
     }
 
@@ -759,17 +954,17 @@ mod tests {
         store.save_place(ids[0], at(9, 0.25), 1.0).unwrap();
         store.save_place(ids[0], at(1, 0.0), 0.2).unwrap();
 
-        let read = store.book(ids[0]).unwrap().unwrap().progress;
+        let read = book(&store, ids[0]).progress;
         assert!(read.finished && read.opened.is_some());
-        assert_eq!((read.position, read.share), (at(1, 0.0), 0.2));
+        assert_eq!((read.place, read.share), (at(1, 0.0), 0.2));
 
         store
             .set_progress(&[(ids[0], Progress::default())])
             .unwrap();
-        let unread = store.book(ids[0]).unwrap().unwrap().progress;
+        let unread = book(&store, ids[0]).progress;
         assert_eq!(unread, Progress::default());
         store.set_progress(&[(ids[0], read)]).unwrap();
-        assert_eq!(store.book(ids[0]).unwrap().unwrap().progress, read);
+        assert_eq!(book(&store, ids[0]).progress, read);
     }
 
     #[test]
@@ -782,7 +977,7 @@ mod tests {
         let marks = store.bookmarks(ids[0]).unwrap();
         let places: Vec<_> = marks
             .iter()
-            .map(|mark| (mark.position.page, mark.note.as_str()))
+            .map(|mark| (mark.place.position.page, mark.note.as_str()))
             .collect();
         assert_eq!(places, [(2, ""), (5, "le duel")]);
 
@@ -829,7 +1024,117 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_database_is_set_aside() {
+    fn a_forgotten_book_leaves_the_shelves_until_its_file_is_back() {
+        let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz"]);
+        store
+            .apply(&Changes {
+                missing: vec![ids[0]],
+                ..Changes::default()
+            })
+            .unwrap();
+        assert!(book(&store, ids[0]).missing, "still on its shelf");
+        store.save_place(ids[0], at(4, 0.0), 0.5).unwrap();
+
+        store.set_forgotten(&ids, true).unwrap();
+        assert!(store.books().unwrap().is_empty());
+        store
+            .apply(&Changes {
+                updated: vec![
+                    moved(ids[0], "/l/1.cbz", "/l/a.cbz", 0),
+                    moved(ids[1], "/l/2.cbz", "/l/b.cbz", 1),
+                ],
+                ..Changes::default()
+            })
+            .unwrap();
+        assert_eq!(book(&store, ids[0]).progress.place, at(4, 0.0));
+        assert_eq!(store.books().unwrap().len(), 1, "the other never left");
+        store.set_forgotten(&ids, false).unwrap();
+        assert_eq!(store.books().unwrap().len(), 2);
+    }
+
+    /// Writes in the middle of the file, as a failing disk would.
+    fn damage(path: &Path) {
+        let mut bytes = fs::read(path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[4_096..middle + 4_096].fill(0x5a);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_database_is_replaced_by_the_last_good_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        let (mut store, _) = Store::open(&path);
+        store
+            .apply(&Changes {
+                new: vec![found("/l/1.cbz", 0)],
+                ..Changes::default()
+            })
+            .unwrap();
+        drop(store);
+        let backups = copies_folder(&path);
+        for old in fs::read_dir(&backups).unwrap() {
+            fs::remove_file(old.unwrap().path()).unwrap();
+        }
+        drop(Store::open(&path));
+        // A more recent copy, but a bad one.
+        fs::write(backups.join("library-9999-01-01.db"), "nothing").unwrap();
+        damage(&path);
+
+        let (store, problem) = Store::open(&path);
+        assert_eq!(store.known().unwrap().len(), 1);
+        let Some(StoreProblem::Restored { aside, day }) = problem else {
+            panic!("{problem:?}");
+        };
+        assert!(aside.exists());
+        assert_eq!((day.len(), day.starts_with("20")), (10, true), "{day}");
+    }
+
+    #[test]
+    fn a_copy_is_made_each_day_and_a_week_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        let backups = copies_folder(&path);
+        fs::create_dir(&backups).unwrap();
+        for day in 1..=9 {
+            fs::write(backups.join(format!("library-2020-01-0{day}.db")), "").unwrap();
+        }
+        fs::write(backups.join("mine.db"), "").unwrap();
+
+        drop(Store::open(&path));
+        let kept = copies(&path).unwrap();
+        assert_eq!(kept.len(), COPIES);
+        assert!(kept[0].ends_with("library-2020-01-04.db"));
+        assert!(backups.join("mine.db").exists());
+        let today = fs::metadata(&kept[6]).unwrap().modified().unwrap();
+        drop(Store::open(&path));
+        let again = fs::metadata(&kept[6]).unwrap().modified().unwrap();
+        assert_eq!(today, again, "once a day");
+    }
+
+    #[test]
+    fn a_migration_adds_to_what_is_there_or_does_nothing() {
+        let (mut store, _) = with_books(&["/l/1.cbz"]);
+        let more = [
+            MIGRATIONS[0],
+            "ALTER TABLE books ADD COLUMN rating INTEGER;",
+        ];
+        store.migrate(&more).unwrap();
+        assert_eq!(
+            (store.version().unwrap(), store.known().unwrap().len()),
+            (2, 1)
+        );
+
+        let broken = [more[0], more[1], "DELETE FROM books; NOT SQL;"];
+        assert!(store.migrate(&broken).is_err());
+        assert_eq!(
+            (store.version().unwrap(), store.known().unwrap().len()),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn a_damaged_database_without_a_copy_is_set_aside() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("library.db");
         fs::write(&path, vec![b'x'; 5_000]).unwrap();

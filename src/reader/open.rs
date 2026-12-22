@@ -1,46 +1,74 @@
 //! Opening a book and learning the size of its pages, off the window's thread.
 
-use super::{Direction, Mode};
+use super::{Direction, Mode, Position};
 use crate::archive::{Archive, BookError};
 use crate::picture::{self, PageError, PageSize};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc;
+use image::RgbaImage;
 use std::path::PathBuf;
 use std::thread;
 
 /// How many pages are looked at to choose the mode.
 const SAMPLED_PAGES: usize = 12;
-/// Sizes are sent in groups: each one makes the window lay the pages out again.
-const GROUP: usize = 32;
+/// How many places where one page follows another are looked at when the shapes
+/// do not tell. Each means decoding two pages.
+const SAMPLED_SEAMS: usize = 4;
+/// Sizes are sent in groups: each one makes the window lay the pages out
+/// again. The first is small, to draw the first screen at once.
+const FIRST_GROUP: usize = 4;
+const GROUP: usize = 64;
 /// The proportion, height over width, from which a page is part of a strip. A
 /// printed page is around 1.5.
 const LONG_PAGE: f64 = 1.9;
+/// How far apart, on average, the pixels on both sides of a cut can be. The
+/// two rows were next to each other in the drawing.
+const SAME_DRAWING: f64 = 16.0;
 
 /// A book ready to be read.
 #[derive(Debug, Clone)]
 pub struct OpenBook {
     pub archive: Archive,
-    /// What the shape of the pages suggests. The user's choice for the series
-    /// comes first.
+    /// The mode that was given, or the one the pages suggest.
     pub mode: Mode,
     /// What `ComicInfo.xml` says, if it does.
     pub direction: Option<Direction>,
+    /// The parts of a volume, with the page each starts at.
+    pub parts: Vec<(usize, String)>,
 }
 
-/// Opens a book, reads its description and guesses the mode.
-pub async fn open(path: PathBuf) -> Result<OpenBook, BookError> {
+impl OpenBook {
+    /// Brings back a saved place. When the file was replaced by another
+    /// version, the page is found by its contents.
+    pub fn find(&self, saved: Position, checksum: Option<u32>) -> Position {
+        let page = checksum.and_then(|checksum| self.archive.find_page(checksum, saved.page));
+        Position {
+            page: page.unwrap_or(saved.page),
+            ..saved
+        }
+    }
+}
+
+/// Opens a book and reads its description. `mode` is the one chosen or guessed
+/// before for this series. Without it, the pages are looked at, which takes a
+/// moment longer.
+pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<OpenBook, BookError> {
     tokio::task::spawn_blocking(move || {
         let archive = Archive::open(&path)?;
-        let direction = archive.info().direction;
-        let mode = guess_mode(&sample(&archive));
+        let info = archive.info();
+        let mode = mode.unwrap_or_else(|| match info.direction {
+            // Only a manga is read from right to left.
+            Some(Direction::RightToLeft) => Mode::Page,
+            _ => guess_mode(&archive),
+        });
         Ok(OpenBook {
-            archive,
+            parts: archive.parts(&info),
+            direction: info.direction,
             mode,
-            direction,
+            archive,
         })
     })
     .await
-    // A panic in a decoder: the file is hostile or damaged.
     .unwrap_or(Err(BookError::Damaged))
 }
 
@@ -51,11 +79,12 @@ pub fn page_sizes(
     first: usize,
 ) -> impl Stream<Item = Vec<(usize, Result<PageSize, PageError>)>> {
     let (sender, receiver) = mpsc::unbounded();
-    let count = archive.page_count();
-    let first = first.min(count);
     thread::spawn(move || {
+        let count = archive.page_count();
+        let first = first.min(count);
         let pages: Vec<usize> = (first..count).chain(0..first).collect();
-        for group in pages.chunks(GROUP) {
+        let (start, rest) = pages.split_at(FIRST_GROUP.min(count));
+        for group in [start].into_iter().chain(rest.chunks(GROUP)) {
             let sizes = group
                 .iter()
                 .map(|page| (*page, page_size(&archive, *page)))
@@ -79,39 +108,90 @@ fn page_size(archive: &Archive, page: usize) -> Result<PageSize, PageError> {
     }
 }
 
-/// Sizes of pages spread over the book. The first and last ones are often
-/// covers or credits of another shape, so they are left out when there are
-/// enough others.
-fn sample(archive: &Archive) -> Vec<PageSize> {
+/// Whether the pages are the pieces of a long strip. A manhwa is cut into
+/// pictures that are very long, or that have one width and all sorts of
+/// heights. When the shapes could be those of a printed book, the cuts decide:
+/// a drawing that goes on from one picture to the next was a strip.
+fn guess_mode(archive: &Archive) -> Mode {
+    // The first and last pages are often a cover and credits.
     let count = archive.page_count();
     let pages = if count > 4 { 1..count - 1 } else { 0..count };
     let step = pages.len().div_ceil(SAMPLED_PAGES).max(1);
-    pages
+    let sizes: Vec<PageSize> = pages
+        .clone()
         .step_by(step)
         .filter_map(|page| page_size(archive, page).ok())
-        .collect()
+        // A double page says nothing.
+        .filter(|size| size.height > size.width || count == 1)
+        .collect();
+    if let Some(mode) = guess_from_shapes(&sizes) {
+        return mode;
+    }
+
+    let seams = pages.len().saturating_sub(1);
+    let step = seams.div_ceil(SAMPLED_SEAMS).max(1);
+    let is_cut = thread::scope(|scope| {
+        let seams: Vec<_> = pages
+            .take(seams)
+            .step_by(step)
+            .map(|page| scope.spawn(move || goes_on(archive, page)))
+            .collect();
+        seams.into_iter().any(|seam| seam.join().unwrap_or(false))
+    });
+    if is_cut { Mode::Strip } else { Mode::Page }
 }
 
-/// A manhwa is cut into pictures that are very long, or that have one width
-/// and all sorts of heights. The pages of a printed book look alike.
-fn guess_mode(sizes: &[PageSize]) -> Mode {
-    if sizes.is_empty() {
-        return Mode::Page;
-    }
+/// `None` when the shapes do not settle it.
+fn guess_from_shapes(sizes: &[PageSize]) -> Option<Mode> {
     let ratio = |size: &PageSize| f64::from(size.height) / f64::from(size.width);
     let mut ratios: Vec<f64> = sizes.iter().map(ratio).collect();
     ratios.sort_by(f64::total_cmp);
-    let (shortest, longest) = (ratios[0], ratios[ratios.len() - 1]);
-
+    if *ratios.get(ratios.len() / 2)? >= LONG_PAGE {
+        return Some(Mode::Strip);
+    }
     let widths = || sizes.iter().map(|size| f64::from(size.width));
     let one_width = widths().fold(0.0, f64::max) <= widths().fold(f64::MAX, f64::min) * 1.02;
-    let uneven = sizes.len() >= 4 && one_width && longest >= shortest * 1.5;
+    let uneven = ratios[ratios.len() - 1] >= ratios[0] * 1.5;
+    (sizes.len() >= 4 && one_width && uneven).then_some(Mode::Strip)
+}
 
-    if ratios[ratios.len() / 2] >= LONG_PAGE || uneven {
-        Mode::Strip
-    } else {
-        Mode::Page
-    }
+/// Whether the drawing of a page continues on the next one.
+fn goes_on(archive: &Archive, page: usize) -> bool {
+    let decode = |page| {
+        let bytes = archive.page(page).ok()?;
+        picture::decode(&bytes, u32::MAX, None).ok()
+    };
+    let (Some(above), Some(below)) = (decode(page), decode(page + 1)) else {
+        return false;
+    };
+    above.width() == below.width() && is_same_drawing(&above, &below)
+}
+
+fn is_same_drawing(above: &RgbaImage, below: &RgbaImage) -> bool {
+    let row = |page: &RgbaImage, row: u32| -> Vec<f64> {
+        (0..page.width())
+            .map(|x| {
+                let [red, green, blue, _] = page.get_pixel(x, row).0;
+                0.3 * f64::from(red) + 0.6 * f64::from(green) + 0.1 * f64::from(blue)
+            })
+            .collect()
+    };
+    let last = row(above, above.height() - 1);
+    let first = row(below, 0);
+    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let spread = |values: &[f64]| {
+        let mean = mean(values);
+        let squares = values.iter().map(|value| (value - mean).powi(2));
+        (squares.sum::<f64>() / values.len() as f64).sqrt()
+    };
+    let apart: Vec<f64> = last
+        .iter()
+        .zip(&first)
+        .map(|(last, first)| (last - first).abs())
+        .collect();
+    // Two blank margins are alike too, and prove nothing.
+    let drawn = spread(&last).min(spread(&first));
+    drawn > SAME_DRAWING && mean(&apart) < SAME_DRAWING && mean(&apart) < drawn / 2.0
 }
 
 #[cfg(test)]
@@ -121,9 +201,17 @@ mod tests {
     use crate::picture::tests::page;
     use iced::futures::StreamExt;
     use iced::futures::executor::block_on;
-    use image::ImageFormat;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
 
-    fn guess(sizes: &[(u32, u32)]) -> Mode {
+    fn run<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn guess(sizes: &[(u32, u32)]) -> Option<Mode> {
         let sizes: Vec<_> = sizes
             .iter()
             .map(|(width, height)| PageSize {
@@ -131,55 +219,104 @@ mod tests {
                 height: *height,
             })
             .collect();
-        guess_mode(&sizes)
+        guess_from_shapes(&sizes)
     }
 
     #[test]
-    fn the_shape_of_the_pages_gives_the_mode() {
-        assert_eq!(guess(&[(800, 12_000)]), Mode::Strip);
-        assert_eq!(guess(&[(720, 1_600); 6]), Mode::Strip);
+    fn the_shape_of_the_pages_can_give_the_mode() {
+        assert_eq!(guess(&[(800, 12_000)]), Some(Mode::Strip));
+        assert_eq!(guess(&[(720, 1_600); 6]), Some(Mode::Strip));
         assert_eq!(
-            guess(&[(800, 1_200), (800, 640), (800, 1_280), (800, 900)]),
-            Mode::Strip,
+            guess(&[(800, 1_200), (800, 840), (800, 1_280), (800, 900)]),
+            Some(Mode::Strip),
             "one width, uneven heights"
         );
 
-        assert_eq!(guess(&[(1_000, 1_500); 6]), Mode::Page);
-        assert_eq!(
-            guess(&[
-                (1_000, 1_500),
-                (2_000, 1_500),
-                (1_000, 1_500),
-                (1_010, 1_500)
-            ]),
-            Mode::Page,
-            "a double page"
-        );
-        assert_eq!(guess(&[]), Mode::Page);
+        assert_eq!(guess(&[(1_000, 1_500); 6]), None);
+        // Two manga that Kavita took for webtoons.
+        assert_eq!(guess(&[(650, 924), (672, 1_009)]), None);
+        assert_eq!(guess(&[]), None);
+    }
+
+    /// Pieces of 200 by 300 of one long drawing, or separate ones.
+    fn pieces(joined: bool, margin: u32) -> Mode {
+        let folder = tempfile::tempdir().unwrap();
+        let mut book = Cbz::new();
+        for number in 0..8_u32 {
+            let piece = RgbImage::from_fn(200, 300, |x, y| {
+                if x < margin || y < margin || x >= 200 - margin || y >= 300 - margin {
+                    return Rgb([255; 3]);
+                }
+                let y = if joined { number * 300 + y } else { y };
+                let wave = (f64::from(x) / 9.0 + f64::from(y) / 40.0).sin();
+                let shade =
+                    128.0 + 120.0 * wave * if joined || number % 2 == 0 { 1.0 } else { -1.0 };
+                Rgb([shade as u8; 3])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::from(piece)
+                .write_to(&mut bytes, ImageFormat::Jpeg)
+                .unwrap();
+            book = book.file(&format!("{number}.jpg"), bytes.into_inner());
+        }
+        let path = book.save(&folder.path().join("a.cbz"));
+        run(open(path, None)).unwrap().mode
+    }
+
+    #[test]
+    fn a_drawing_cut_between_two_pages_is_a_strip() {
+        assert_eq!(pieces(true, 0), Mode::Strip);
+        assert_eq!(pieces(false, 0), Mode::Page, "drawings up to the edge");
+        assert_eq!(pieces(true, 20), Mode::Page, "white margins prove nothing");
     }
 
     #[test]
     fn a_book_opens_with_its_mode_and_direction() {
         let folder = tempfile::tempdir().unwrap();
         let strip = page(40, 400, ImageFormat::Png);
-        let path = Cbz::new()
-            .file(
-                "ComicInfo.xml",
-                "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>",
-            )
-            .file("1.png", strip.clone())
-            .file("2.png", strip)
-            .save(&folder.path().join("a.cbz"));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
+        let book = |name: &str, info: &str| {
+            Cbz::new()
+                .file("ComicInfo.xml", info)
+                .file("a/1.png", &strip)
+                .file("b/2.png", &strip)
+                .save(&folder.path().join(name))
+        };
+        let plain = book("a.cbz", "");
+        let manga = book(
+            "b.cbz",
+            "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>",
+        );
 
-        let book = runtime.block_on(open(path)).unwrap();
-        assert_eq!(book.mode, Mode::Strip);
-        assert_eq!(book.direction, Some(Direction::RightToLeft));
+        let opened = run(open(plain.clone(), None)).unwrap();
+        assert_eq!((opened.mode, opened.direction), (Mode::Strip, None));
+        assert_eq!(opened.parts, [(0, "a".into()), (1, "b".into())]);
+        let opened = run(open(plain, Some(Mode::Page))).unwrap();
+        assert_eq!(opened.mode, Mode::Page, "the choice comes first");
+        let opened = run(open(manga, None)).unwrap();
+        assert_eq!(opened.direction, Some(Direction::RightToLeft));
+        assert_eq!(opened.mode, Mode::Page);
 
-        let missing = runtime.block_on(open(folder.path().join("none.cbz")));
+        let missing = run(open(folder.path().join("none.cbz"), None));
         assert_eq!(missing.unwrap_err(), BookError::Missing);
+    }
+
+    #[test]
+    fn a_place_follows_its_page_into_a_new_version_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = Cbz::new()
+            .file("0.png", "added")
+            .file("1.png", "one")
+            .file("2.png", "two")
+            .save(&folder.path().join("a.cbz"));
+        let book = run(open(path, Some(Mode::Page))).unwrap();
+        let saved = Position {
+            page: 1,
+            offset: 0.3,
+        };
+        let two = book.archive.page_checksum(2);
+        assert_eq!(book.find(saved, Some(two)).page, 2);
+        assert_eq!(book.find(saved, Some(1)), saved, "a page that is gone");
+        assert_eq!(book.find(saved, None), saved);
     }
 
     #[test]
@@ -197,7 +334,7 @@ mod tests {
         let archive = Archive::open(&book.save(&folder.path().join("a.cbz"))).unwrap();
 
         let groups: Vec<_> = block_on(page_sizes(archive, 30).collect());
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), FIRST_GROUP);
         let sizes: Vec<_> = groups.into_iter().flatten().collect();
         assert_eq!(sizes.len(), 40);
         assert_eq!(sizes[0].0, 30);

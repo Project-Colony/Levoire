@@ -1,10 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the window does not open books yet")
-)]
+#[expect(dead_code, reason = "the window does not open books yet")]
 mod archive;
 mod i18n;
 #[expect(dead_code, unused_imports, reason = "the window has no shelves yet")]

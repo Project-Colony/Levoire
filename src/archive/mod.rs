@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::read::{ZipArchiveMetadata, ZipFile, read_zipfile_from_stream};
 use zip::result::ZipError;
 use zip::{ZipArchive, ZipReadOptions};
@@ -56,6 +57,8 @@ pub enum BookError {
     TooLarge,
     /// An archive without a single page.
     NoPages,
+    /// Another kind of archive that was given the name of a CBZ.
+    Disguised,
     /// Not one of the formats of [`EXTENSIONS`].
     NotSupported,
 }
@@ -69,6 +72,7 @@ impl BookError {
             Self::Damaged => t("book_damaged").to_string(),
             Self::TooLarge => t("book_too_large").to_string(),
             Self::NoPages => t("book_no_pages").to_string(),
+            Self::Disguised => t("book_disguised").to_string(),
             Self::NotSupported => t("book_not_supported").to_string(),
         }
     }
@@ -87,6 +91,7 @@ impl From<io::Error> for BookError {
 /// thread.
 #[derive(Debug, Clone)]
 pub struct Archive {
+    id: u64,
     file: SharedFile,
     contents: Arc<Contents>,
 }
@@ -103,6 +108,9 @@ struct Contents {
 struct Page {
     name: String,
     entry: Entry,
+    /// The checksum and size of its bytes, as the archive gives them.
+    checksum: u32,
+    size: u64,
 }
 
 /// Where a file of the archive is.
@@ -140,6 +148,7 @@ impl Archive {
         let file = SharedFile::new(File::open(path)?)?;
 
         let mut contents = match listed(&file) {
+            Err(BookError::Damaged) if is_disguised(&file) => return Err(BookError::Disguised),
             Err(BookError::Damaged) => recovered(&file)?,
             contents => contents?,
         };
@@ -150,10 +159,18 @@ impl Archive {
             .pages
             .sort_by_cached_key(|page| natural::path_key(&page.name));
 
+        static OPENED: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
+            id: OPENED.fetch_add(1, Ordering::Relaxed),
             file,
             contents: Arc::new(contents),
         })
+    }
+
+    /// Tells this book from the others opened since the program started. Its
+    /// clones have the same.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn page_count(&self) -> usize {
@@ -163,6 +180,69 @@ impl Archive {
     /// The name of a page inside the archive, for a message or the log.
     pub fn page_name(&self, page: usize) -> &str {
         &self.contents.pages[page].name
+    }
+
+    /// The checksum of a page, to find it again in another version of the file.
+    pub fn page_checksum(&self, page: usize) -> u32 {
+        self.contents.pages[page].checksum
+    }
+
+    /// The page with this checksum: the one with this number if it has it, or
+    /// the nearest one that does.
+    pub fn find_page(&self, checksum: u32, near: usize) -> Option<usize> {
+        let pages = self.contents.pages.iter().enumerate();
+        pages
+            .filter(|(_, page)| page.checksum == checksum)
+            .map(|(number, _)| number)
+            .min_by_key(|number| number.abs_diff(near))
+    }
+
+    /// A number made from the pages alone. It stays the same when a tool adds
+    /// a description to the file or compresses it again.
+    pub fn pages_key(&self) -> u64 {
+        let mut pages: Vec<(u32, u64)> = self
+            .contents
+            .pages
+            .iter()
+            .map(|page| (page.checksum, page.size))
+            .collect();
+        pages.sort_unstable();
+        let mut hash = crc32fast::Hasher::new();
+        for (checksum, size) in &pages {
+            hash.update(&checksum.to_le_bytes());
+            hash.update(&size.to_le_bytes());
+        }
+        // The limit on the number of files keeps this in the positive half of
+        // the integers of SQLite.
+        ((pages.len() as u64) << 32) | u64::from(hash.finalize())
+    }
+
+    /// The parts of a volume, with the page each starts at: those named in the
+    /// description, or its folders when there are several.
+    pub fn parts(&self, info: &ComicInfo) -> Vec<(usize, String)> {
+        let named: Vec<_> = info
+            .parts
+            .iter()
+            .filter(|(page, _)| *page < self.page_count())
+            .cloned()
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        let mut folders: Vec<(usize, String)> = Vec::new();
+        for (page, Page { name, .. }) in self.contents.pages.iter().enumerate() {
+            let mut names = name.rsplit(['/', '\\']);
+            let folder = names.nth(1).unwrap_or_default();
+            if folders.last().is_none_or(|(_, last)| last != folder) {
+                folders.push((page, folder.to_string()));
+            }
+        }
+        folders.retain(|(_, folder)| !folder.is_empty());
+        if folders.len() > 1 {
+            folders
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn info(&self) -> ComicInfo {
@@ -226,6 +306,14 @@ impl Archive {
     }
 }
 
+/// Whether the file is a RAR or 7-Zip archive, by its first bytes. Many comics
+/// go around with the wrong extension.
+fn is_disguised(file: &SharedFile) -> bool {
+    let mut start = [0; 6];
+    file.clone().read_exact(&mut start).is_ok()
+        && (start.starts_with(b"Rar!") || start == *b"7z\xbc\xaf\x27\x1c")
+}
+
 /// Reads the index at the end of the archive.
 fn listed(file: &SharedFile) -> Result<Contents, BookError> {
     // The number of files is announced by the archive, so it proves nothing.
@@ -241,7 +329,7 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
         let entry = index.entry(number).map_err(book_error)?;
         if !entry.is_dir() {
             let name = entry_name(&entry.name(), entry.name_raw());
-            contents.add(name, Entry::Listed(number));
+            contents.add(name, Entry::Listed(number), entry.crc32(), entry.size());
         }
     }
     contents.index = Some(index);
@@ -262,7 +350,7 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
         };
         if !entry.is_dir() {
             let name = entry_name(&entry.name(), entry.name_raw());
-            contents.add(name, Entry::Recovered(start));
+            contents.add(name, Entry::Recovered(start), entry.crc32(), entry.size());
         }
         // Dropping the entry moves the reader past its data.
     }
@@ -278,9 +366,14 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
 }
 
 impl Contents {
-    fn add(&mut self, name: String, entry: Entry) {
+    fn add(&mut self, name: String, entry: Entry, checksum: u32, size: u64) {
         if is_page(&name) {
-            self.pages.push(Page { name, entry });
+            self.pages.push(Page {
+                name,
+                entry,
+                checksum,
+                size,
+            });
         } else if self.info.is_none() && file_name(&name).eq_ignore_ascii_case("ComicInfo.xml") {
             self.info = Some(entry);
         }

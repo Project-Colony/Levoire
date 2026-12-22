@@ -40,15 +40,13 @@ pub fn key(name: &str) -> Key {
 /// The key of a path inside an archive: folders are compared one by one, so
 /// that "2/9.jpg" comes before "10/1.jpg".
 pub fn path_key(path: &str) -> Key {
+    let file = path.rfind(['/', '\\']).map_or(0, |separator| separator + 1);
+    // The extension is left out, or "9.5.jpg" would come before "9.jpg".
+    let end = path[file..].rfind('.').map_or(path.len(), |dot| file + dot);
     Key {
-        parts: path.split(['/', '\\']).map(stem_chunks).collect(),
+        parts: path[..end].split(['/', '\\']).map(chunks).collect(),
         name: path.to_string(),
     }
-}
-
-/// The extension is left out, or "9.5.jpg" would come before "9.jpg".
-fn stem_chunks(name: &str) -> Vec<Chunk> {
-    chunks(name.rsplit_once('.').map_or(name, |(stem, _)| stem))
 }
 
 fn chunks(name: &str) -> Vec<Chunk> {
@@ -109,6 +107,8 @@ mod tests {
     #[test]
     fn pages_follow_their_folders() {
         let names = ["2/9.jpg", "2/9.5.jpg", "2/10.png", "10/1.jpg", "10\\2.jpg"];
+        assert_eq!(sorted(path_key, names), names);
+        let names = ["Vol. 2/1.jpg", "Vol. 10/1.jpg", "Vol. 10/no extension"];
         assert_eq!(sorted(path_key, names), names);
     }
 

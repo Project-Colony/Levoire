@@ -71,8 +71,12 @@ pub fn size(bytes: &[u8]) -> Result<PageSize, PageError> {
 
 /// Decodes a page and reduces it to `width` pixels. A page already narrower
 /// keeps its size: enlarging it here would only cost memory.
-pub fn decode(bytes: &[u8], width: u32) -> Result<RgbaImage, PageError> {
-    guarded(|| decode_now(bytes, width))
+///
+/// `height` is the one the page has on the screen, which can be a pixel off
+/// the exact proportion. A picture of that very size needs no resampling to be
+/// drawn, which would blur small letters.
+pub fn decode(bytes: &[u8], width: u32, height: Option<u32>) -> Result<RgbaImage, PageError> {
+    guarded(|| decode_now(bytes, width, height))
 }
 
 /// A decoder that panics on a hostile file only loses that page.
@@ -80,7 +84,7 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, PageError>) -> Result<T, PageErro
     panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(PageError::Damaged))
 }
 
-fn decode_now(bytes: &[u8], width: u32) -> Result<RgbaImage, PageError> {
+fn decode_now(bytes: &[u8], width: u32, height: Option<u32>) -> Result<RgbaImage, PageError> {
     let (decoder, orientation, size) = decoder(bytes)?;
 
     let _alone = (decoder.total_bytes() > LARGE).then(|| {
@@ -90,7 +94,13 @@ fn decode_now(bytes: &[u8], width: u32) -> Result<RgbaImage, PageError> {
     });
     let page = DynamicImage::from_decoder(decoder).map_err(page_error)?;
 
-    let shown = shown_size(size, width);
+    let mut shown = shown_size(size, width);
+    if let Some(height) = height
+        && shown.width < size.width
+        && shown.height.abs_diff(height) == 1
+    {
+        shown.height = height;
+    }
     let target = if is_quarter_turn(orientation) {
         turned(shown)
     } else {
@@ -198,6 +208,48 @@ fn on_white(page: DynamicImage) -> RgbaImage {
     page
 }
 
+/// How different the pixels of an empty row can be: the noise of a JPEG.
+const NOISE: u8 = 14;
+
+/// Whether a row has a single colour. One pixel in four is enough: a line of
+/// a drawing that crosses a row is wider than that once it touches it.
+fn is_empty_row(row: &[u8]) -> bool {
+    let mut least = [u8::MAX; 3];
+    let mut most = [u8::MIN; 3];
+    for pixel in row.as_chunks::<4>().0.iter().step_by(4) {
+        for channel in 0..3 {
+            least[channel] = least[channel].min(pixel[channel]);
+            most[channel] = most[channel].max(pixel[channel]);
+        }
+    }
+    (0..3).all(|channel| most[channel].saturating_sub(least[channel]) <= NOISE)
+}
+
+/// The empty bands that cross a page from side to side, as the rows where each
+/// starts and ends. `thinnest` leaves out the space between two lines of text.
+pub fn empty_bands(page: &RgbaImage, thinnest: u32) -> Vec<(u32, u32)> {
+    let row_bytes = page.width() as usize * 4;
+    if row_bytes == 0 {
+        return Vec::new();
+    }
+    let mut bands = Vec::new();
+    let mut start = None;
+    let rows = page.as_raw().chunks_exact(row_bytes).map(is_empty_row);
+    for (row, empty) in (0..).zip(rows.chain([false])) {
+        match (empty, start) {
+            (true, None) => start = Some(row),
+            (false, Some(first)) => {
+                if row - first >= thinnest {
+                    bands.push((first, row));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    bands
+}
+
 fn page_error(error: ImageError) -> PageError {
     match error {
         ImageError::Limits(_) => PageError::TooLarge,
@@ -260,12 +312,12 @@ pub mod tests {
             };
             assert_eq!(size(&bytes), Ok(full), "{format:?}");
 
-            let reduced = decode(&bytes, 40).unwrap();
+            let reduced = decode(&bytes, 40, None).unwrap();
             assert_eq!(reduced.dimensions(), (40, 60), "{format:?}");
             let Rgba([red, _, blue, alpha]) = *reduced.get_pixel(5, 30);
             assert!(red > 150 && blue < 80 && alpha == 255, "{format:?}");
 
-            assert_eq!(decode(&bytes, 500).unwrap().dimensions(), (80, 120));
+            assert_eq!(decode(&bytes, 500, None).unwrap().dimensions(), (80, 120));
         }
     }
 
@@ -279,7 +331,7 @@ pub mod tests {
         ] {
             let bytes = announced(width, height);
             assert_eq!(size(&bytes), Err(PageError::TooLarge), "{width}x{height}");
-            assert_eq!(decode(&bytes, 800), Err(PageError::TooLarge));
+            assert_eq!(decode(&bytes, 800, None), Err(PageError::TooLarge));
         }
         assert!(size(&announced(800, 100_000)).is_ok(), "a whole chapter");
         assert_eq!(size(&announced(0, 10)), Err(PageError::Damaged));
@@ -290,22 +342,47 @@ pub mod tests {
         for format in [ImageFormat::Png, ImageFormat::WebP, ImageFormat::Gif] {
             let bytes = page(80, 120, format);
             let cut = &bytes[..bytes.len() * 2 / 3];
-            assert_eq!(decode(cut, 80), Err(PageError::Damaged), "{format:?}");
+            assert_eq!(decode(cut, 80, None), Err(PageError::Damaged), "{format:?}");
         }
         for bytes in [&b""[..], b"not an image", b"\xff\xd8\xff\xe0cut"] {
-            assert_eq!(decode(bytes, 80), Err(PageError::Damaged));
+            assert_eq!(decode(bytes, 80, None), Err(PageError::Damaged));
         }
         assert_eq!(
-            decode(b"BM\0\0\0\0\0\0\0\0", 80),
+            decode(b"BM\0\0\0\0\0\0\0\0", 80, None),
             Err(PageError::Unsupported)
         );
+    }
+
+    #[test]
+    fn a_page_gets_the_very_height_it_has_on_the_screen() {
+        let bytes = page(80, 121, ImageFormat::Png);
+        let height = |asked| decode(&bytes, 40, Some(asked)).unwrap().height();
+        assert_eq!(decode(&bytes, 40, None).unwrap().height(), 61);
+        assert_eq!(height(60), 60);
+        assert_eq!(height(61), 61);
+        assert_eq!(height(90), 61, "a guess made before the size was known");
+        assert_eq!(decode(&bytes, 80, Some(120)).unwrap().height(), 121);
+    }
+
+    #[test]
+    fn the_empty_bands_of_a_page_are_found() {
+        let mut page = RgbaImage::from_pixel(40, 100, Rgba([250, 250, 250, 255]));
+        for (x, y) in [(3, 20), (20, 50), (35, 55), (8, 58)] {
+            for near in 0..4 {
+                page.put_pixel(x + near, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        page.put_pixel(4, 80, Rgba([245, 252, 240, 255]));
+        assert_eq!(empty_bands(&page, 10), [(0, 20), (21, 50), (59, 100)]);
+        assert!(empty_bands(&page, 200).is_empty());
+        assert!(empty_bands(&RgbaImage::new(0, 0), 1).is_empty());
     }
 
     #[test]
     fn transparent_line_art_gets_a_paper_background() {
         let mut page = GrayAlphaImage::from_pixel(4, 4, LumaA([0, 0]));
         page.put_pixel(1, 1, LumaA([0, 255]));
-        let shown = decode(&encode(page.into(), ImageFormat::Png), 4).unwrap();
+        let shown = decode(&encode(page.into(), ImageFormat::Png), 4, None).unwrap();
 
         assert_eq!(*shown.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
         assert_eq!(*shown.get_pixel(1, 1), Rgba([0, 0, 0, 255]));
@@ -325,8 +402,8 @@ pub mod tests {
             height: 80,
         };
         assert_eq!(size(&bytes), Ok(upright));
-        assert_eq!(decode(&bytes, 40).unwrap().dimensions(), (40, 80));
-        assert_eq!(decode(&bytes, 20).unwrap().dimensions(), (20, 40));
+        assert_eq!(decode(&bytes, 40, None).unwrap().dimensions(), (40, 80));
+        assert_eq!(decode(&bytes, 20, None).unwrap().dimensions(), (20, 40));
     }
 
     #[test]

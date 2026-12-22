@@ -2,11 +2,12 @@
 //! moved.
 
 use super::BookId;
-use crate::archive;
-use std::collections::{HashMap, HashSet};
+use crate::archive::{self, Archive};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -16,6 +17,10 @@ const FINGERPRINT: u64 = 64 << 10;
 /// Folders deeper than this are not looked into.
 const DEEPEST: usize = 32;
 
+/// What people also keep with their comics. It is counted, to say why these
+/// files are not on the shelves.
+const OTHER_FORMATS: &[&str] = &["cb7", "cbr", "cbt", "epub", "pdf"];
+
 /// A book on the disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -24,6 +29,8 @@ pub struct Found {
     /// The date of the last change, in nanoseconds since 1970.
     pub modified: i64,
     pub fingerprint: u32,
+    /// See [`Archive::pages_key`]. `None` for a file that is not readable.
+    pub pages_key: Option<u64>,
 }
 
 /// A book in the database.
@@ -35,6 +42,7 @@ pub struct Known {
     pub size: u64,
     pub modified: i64,
     pub fingerprint: u32,
+    pub pages_key: Option<u64>,
     pub missing: bool,
 }
 
@@ -44,6 +52,8 @@ pub struct Scan {
     /// The folders and files that could not be read, a disk that is not
     /// plugged in included. Nothing is concluded about the books inside.
     pub unreadable: Vec<PathBuf>,
+    /// How many files there are of each other format.
+    pub others: BTreeMap<&'static str, usize>,
 }
 
 /// What to write in the database after a scan.
@@ -157,8 +167,12 @@ impl Walk<'_> {
                 } else {
                     self.folder(&path, depth + 1)?;
                 }
-            } else if metadata.is_file() && archive::is_book(&path) {
-                self.book(path, &metadata);
+            } else if metadata.is_file() {
+                if archive::is_book(&path) {
+                    self.book(path, &metadata);
+                } else if let Some(format) = other_format(&path) {
+                    *self.scan.others.entry(format).or_default() += 1;
+                }
             }
         }
         Some(())
@@ -167,22 +181,27 @@ impl Walk<'_> {
     fn book(&mut self, path: PathBuf, metadata: &fs::Metadata) {
         let size = metadata.len();
         let modified = modified(metadata);
-        let fingerprint = match self.known.get(path.as_path()) {
-            Some(known) if (known.size, known.modified) == (size, modified) => known.fingerprint,
-            _ => match fingerprint(&path) {
-                Ok(fingerprint) => fingerprint,
+        let known = self
+            .known
+            .get(path.as_path())
+            .filter(|known| (known.size, known.modified) == (size, modified));
+        let found = match known {
+            Some(known) => Found {
+                path,
+                size,
+                modified,
+                fingerprint: known.fingerprint,
+                pages_key: known.pages_key,
+            },
+            None => match describe(&path) {
+                Ok(found) => found,
                 Err(error) => {
                     self.unreadable(&path, &error);
                     return;
                 }
             },
         };
-        self.scan.found.push(Found {
-            path,
-            size,
-            modified,
-            fingerprint,
-        });
+        self.scan.found.push(found);
     }
 
     /// Something deleted during the scan is not unreadable, only gone.
@@ -195,7 +214,15 @@ impl Walk<'_> {
     }
 }
 
-/// Describes one file, for a book opened from outside the library.
+fn other_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    OTHER_FORMATS
+        .iter()
+        .find(|format| format.eq_ignore_ascii_case(extension))
+        .copied()
+}
+
+/// Describes one file by reading the end of it, where its index is.
 pub fn describe(path: &Path) -> io::Result<Found> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() {
@@ -206,6 +233,7 @@ pub fn describe(path: &Path) -> io::Result<Found> {
         size: metadata.len(),
         modified: modified(&metadata),
         fingerprint: fingerprint(path)?,
+        pages_key: Archive::open(path).ok().map(|archive| archive.pages_key()),
     })
 }
 
@@ -227,13 +255,23 @@ fn fingerprint(path: &Path) -> io::Result<u32> {
     Ok(crc32fast::hash(&end))
 }
 
+/// What tells that a file is a known book, the surest first.
+#[derive(Clone, Copy)]
+enum Sign {
+    Contents,
+    Pages,
+    Place,
+}
+
 /// Compares the disk with the database.
 ///
-/// A book is first the file at the same place with the same contents. Then a
-/// known book whose file is gone is recognised by its contents somewhere else.
-/// Last, a file whose contents changed in place is still the same book, as
-/// when a tool edits its description. `exists` tells whether a file outside of
-/// the scanned folders is still there: then the new one is a copy, not a move.
+/// A book is first the file at the same place with the same contents, or at
+/// least the same pages. Then a known book whose file is gone is recognised
+/// somewhere else, by its contents and then by its pages: tools add a
+/// description to a file or compress it again. Last, another file at the same
+/// place is still the same book, as a better scan of it. `exists` tells
+/// whether a file outside of the scanned folders is still there: then the new
+/// one is a copy, not a move.
 pub fn reconcile(
     known: &[Known],
     folders: &[PathBuf],
@@ -245,28 +283,35 @@ pub fn reconcile(
         .enumerate()
         .filter_map(|(index, book)| Some((book.path.as_deref()?, index)))
         .collect();
-    let same = |book: &Known, found: &Found| {
+    let same_contents = |book: &Known, found: &Found| {
         (book.size, book.fingerprint) == (found.size, found.fingerprint)
+    };
+    let same_pages = |book: &Known, found: &Found| {
+        found.pages_key.is_some() && book.pages_key == found.pages_key
     };
     let mut matched = vec![false; known.len()];
     let mut changes = Changes::default();
+    let update = |book: &Known, found: Found| Update {
+        id: book.id,
+        from: book.path.clone(),
+        other_contents: !same_contents(book, &found),
+        found,
+    };
 
-    let mut moved_or_new = Vec::new();
+    let mut left = Vec::new();
     for found in scan.found {
         match by_path.get(found.path.as_path()) {
-            Some(index) if same(&known[*index], &found) => {
-                let book = &known[*index];
-                matched[*index] = true;
-                if book.missing || book.modified != found.modified {
-                    changes.updated.push(Update {
-                        id: book.id,
-                        from: book.path.clone(),
-                        found,
-                        other_contents: false,
-                    });
+            Some(&index)
+                if same_contents(&known[index], &found) || same_pages(&known[index], &found) =>
+            {
+                let book = &known[index];
+                matched[index] = true;
+                let as_before = same_contents(book, &found) && book.modified == found.modified;
+                if book.missing || !as_before {
+                    changes.updated.push(update(book, found));
                 }
             }
-            _ => moved_or_new.push(found),
+            _ => left.push(found),
         }
     }
 
@@ -277,52 +322,44 @@ pub fn reconcile(
                 .iter()
                 .any(|folder| path.starts_with(folder))
     };
-    let mut gone: HashMap<(u64, u32), Vec<usize>> = HashMap::new();
-    for (index, book) in known.iter().enumerate() {
-        let is_gone = book
-            .path
-            .as_deref()
-            .is_none_or(|path| scanned(path) || !exists(path));
-        if !matched[index] && is_gone {
-            gone.entry((book.size, book.fingerprint))
-                .or_default()
-                .push(index);
+    let gone: Vec<usize> = known
+        .iter()
+        .enumerate()
+        .filter(|(index, book)| {
+            let path = book.path.as_deref();
+            !matched[*index] && path.is_none_or(|path| scanned(path) || !exists(path))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let mut by_contents: HashMap<(u64, u32), Vec<usize>> = HashMap::new();
+    let mut by_pages: HashMap<Option<u64>, Vec<usize>> = HashMap::new();
+    for index in gone {
+        let book = &known[index];
+        let contents = (book.size, book.fingerprint);
+        by_contents.entry(contents).or_default().push(index);
+        if book.pages_key.is_some() {
+            by_pages.entry(book.pages_key).or_default().push(index);
         }
     }
-
-    let mut changed_or_new = Vec::new();
-    for found in moved_or_new {
-        match gone
-            .get_mut(&(found.size, found.fingerprint))
-            .and_then(Vec::pop)
-        {
-            Some(index) => {
-                matched[index] = true;
-                changes.updated.push(Update {
-                    id: known[index].id,
-                    from: known[index].path.clone(),
-                    found,
-                    other_contents: false,
-                });
+    for sign in [Sign::Contents, Sign::Pages, Sign::Place] {
+        for found in std::mem::take(&mut left) {
+            let contents = (found.size, found.fingerprint);
+            let candidates = match sign {
+                Sign::Contents => by_contents.get(&contents).map(Vec::as_slice),
+                Sign::Pages => by_pages.get(&found.pages_key).map(Vec::as_slice),
+                Sign::Place => by_path.get(found.path.as_path()).map(slice::from_ref),
+            };
+            let candidates = candidates.unwrap_or_default();
+            match candidates.iter().find(|index| !matched[**index]) {
+                Some(&index) => {
+                    matched[index] = true;
+                    changes.updated.push(update(&known[index], found));
+                }
+                None => left.push(found),
             }
-            None => changed_or_new.push(found),
         }
     }
-
-    for found in changed_or_new {
-        match by_path.get(found.path.as_path()) {
-            Some(index) if !matched[*index] => {
-                matched[*index] = true;
-                changes.updated.push(Update {
-                    id: known[*index].id,
-                    from: known[*index].path.clone(),
-                    found,
-                    other_contents: true,
-                });
-            }
-            _ => changes.new.push(found),
-        }
-    }
+    changes.new = left;
 
     changes.missing = known
         .iter()
@@ -349,6 +386,7 @@ mod tests {
             size: 1,
             modified: 1,
             fingerprint: contents,
+            pages_key: Some(contents.into()),
             missing: false,
         }
     }
@@ -359,6 +397,7 @@ mod tests {
             size: 1,
             modified: 1,
             fingerprint: contents,
+            pages_key: Some(contents.into()),
         }
     }
 
@@ -381,6 +420,7 @@ mod tests {
         let scan = Scan {
             found,
             unreadable: unreadable.iter().map(PathBuf::from).collect(),
+            ..Scan::default()
         };
         reconcile(known, &[LIBRARY.into()], scan, |path| {
             path.starts_with("/elsewhere")
@@ -462,6 +502,28 @@ mod tests {
                 true
             )]
         );
+    }
+
+    /// A tool added a description, and renamed the file while at it.
+    #[test]
+    fn a_book_is_recognised_by_its_pages() {
+        let mut tagged = found("/library/b.cbz", 99);
+        tagged.pages_key = Some(10);
+        let books = [
+            known(1, "/library/a.cbz", 10),
+            known(2, "/library/c.cbz", 20),
+        ];
+        let changes = compare(&books, vec![tagged.clone()], &[]);
+        assert_eq!(changes.updated.len(), 1);
+        assert_eq!(changes.updated[0].id, BookId(1));
+        assert!(changes.updated[0].other_contents);
+        assert_eq!(changes.missing, [BookId(2)]);
+
+        // Two unreadable files have nothing in common.
+        let mut broken = [known(1, "/library/a.cbz", 10)];
+        broken[0].pages_key = None;
+        tagged.pages_key = None;
+        assert_eq!(compare(&broken, vec![tagged], &[]).new.len(), 1);
     }
 
     #[test]
@@ -575,6 +637,7 @@ mod tests {
             ]
         );
         assert!(scan.unreadable.is_empty());
+        assert_eq!(scan.others, BTreeMap::from([("epub", 1), ("pdf", 1)]));
     }
 
     #[cfg(unix)]
@@ -628,6 +691,7 @@ mod tests {
             modified: first.modified,
             // Not the real one: it comes back if the file is not opened.
             fingerprint: 42,
+            pages_key: None,
             missing: false,
         };
         let fingerprint = |book: &Known| {
