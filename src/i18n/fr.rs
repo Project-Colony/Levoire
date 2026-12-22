@@ -26,6 +26,68 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "home_empty_desc",
         "Cette version de {name} est une base vide\u{a0}: seules les préférences fonctionnent.",
     ),
+    // Books and pages that cannot be read
+    (
+        "book_missing",
+        "Ce fichier n’est plus là. Il a été déplacé ou supprimé, ou son disque n’est pas branché.",
+    ),
+    (
+        "book_unreadable",
+        "Le système ne laisse pas Levoire lire ce fichier\u{a0}: {reason}",
+    ),
+    (
+        "book_damaged",
+        "Ce fichier est abîmé, ou n’est pas vraiment un CBZ. Essayez de le copier ou de le télécharger à nouveau.",
+    ),
+    (
+        "book_too_large",
+        "Ce fichier dépasse les limites\u{a0}: 8 Go, et 20 000 fichiers à l’intérieur.",
+    ),
+    (
+        "book_no_pages",
+        "Il n’y a aucune image dans ce fichier, donc rien à lire.",
+    ),
+    (
+        "book_not_supported",
+        "Pour l’instant, Levoire ne lit que les fichiers CBZ.",
+    ),
+    (
+        "page_damaged",
+        "Cette page est abîmée. Les autres restent lisibles.",
+    ),
+    (
+        "page_too_large",
+        "Cette page dépasse les limites\u{a0}: 200 Mo, et 100 millions de pixels.",
+    ),
+    (
+        "page_unsupported",
+        "Levoire ne sait pas lire le format de cette page. Il lit les images PNG, JPEG, WebP et GIF.",
+    ),
+    (
+        "page_locked",
+        "Cette page est protégée par un mot de passe. Levoire ne peut pas l’ouvrir.",
+    ),
+    (
+        "page_unreadable",
+        "Le disque n’a pas pu être lu\u{a0}: {reason}",
+    ),
+    // The library file
+    (
+        "library_newer",
+        "Votre bibliothèque a été enregistrée par un Levoire plus récent. Mettez celui-ci à jour pour la retrouver. D’ici là, votre place dans les livres et vos marque-pages ne sont pas enregistrés.",
+    ),
+    (
+        "library_set_aside",
+        "Le fichier de la bibliothèque était abîmé. Il est gardé sous le nom {path}, et un nouveau a été créé, sans votre place dans les livres ni vos marque-pages.",
+    ),
+    (
+        "library_unavailable",
+        "Le fichier de la bibliothèque ne s’ouvre pas, donc votre place dans les livres et vos marque-pages ne sont pas enregistrés\u{a0}: {reason}",
+    ),
+    (
+        "library_not_saved",
+        "Le dernier changement n’a pas été enregistré. Vérifiez que votre disque n’est pas plein\u{a0}: {reason}",
+    ),
     // Preferences, beyond the shared Colony labels
     ("preferences_section_language", "Langue"),
     (

@@ -8,10 +8,24 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/Project-Colony/Levoire"
 
 [dependencies]
-iced = "0.14.0"
+# The image codecs come from the direct `image` dependency below, which iced
+# shares, so only the formats a page can have are compiled in.
+iced = { version = "0.14.0", features = ["image-without-codecs", "tokio"] }
 # The Colony theme, fonts, shared labels, paths and Preferences kit. It is
 # built on iced 0.14, so the two move together.
 colony-ui = "0.1.6"
+# The fingerprint that recognises a book after it moved. Already in the tree
+# through zip.
+crc32fast = "1.5.6"
+# Shrinks a page to the size it has on the screen. The resize of `image` itself
+# takes longer than the decoding.
+fast_image_resize = { version = "6.2.0", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# Tells when a file comes or goes in the library folders.
+notify = "9.0.0"
+# ComicInfo.xml.
+quick-xml = { version = "0.42.0", features = ["serialize"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # Reads the system language on Linux, Windows and macOS for the Automatic
@@ -19,6 +33,15 @@ serde_json = "1.0.157"
 sys-locale = "0.3.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+# iced already runs on it: this only gives the threads for work that blocks.
+tokio = { version = "1.54.2", features = ["rt"] }
+# Finds "élève" for "eleve".
+unicode-normalization = "0.1.26"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [profile.release]
 lto = "thin"

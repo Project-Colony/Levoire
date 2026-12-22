@@ -1,0 +1,266 @@
+use super::*;
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+/// Builds a CBZ, in the order the files are added.
+pub struct Cbz(ZipWriter<Cursor<Vec<u8>>>);
+
+impl Cbz {
+    pub fn new() -> Self {
+        Self(ZipWriter::new(Cursor::new(Vec::new())))
+    }
+
+    pub fn file(mut self, name: &str, bytes: impl AsRef<[u8]>) -> Self {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        self.0.start_file(name, options).unwrap();
+        self.0.write_all(bytes.as_ref()).unwrap();
+        self
+    }
+
+    pub fn bytes(self) -> Vec<u8> {
+        self.0.finish().unwrap().into_inner()
+    }
+
+    pub fn save(self, path: &Path) -> PathBuf {
+        save(path, &self.bytes())
+    }
+}
+
+fn save(path: &Path, bytes: &[u8]) -> PathBuf {
+    fs::write(path, bytes).unwrap();
+    path.to_path_buf()
+}
+
+fn open_bytes(bytes: &[u8]) -> Result<Archive, BookError> {
+    let folder = tempfile::tempdir().unwrap();
+    Archive::open(&save(&folder.path().join("book.cbz"), bytes))
+}
+
+fn names(archive: &Archive) -> Vec<&str> {
+    (0..archive.page_count())
+        .map(|page| archive.page_name(page))
+        .collect()
+}
+
+/// Replaces a field of the only entry of an archive in its index.
+fn patch_index(bytes: &mut [u8], offset: usize, value: &[u8]) {
+    let index = bytes
+        .windows(4)
+        .rposition(|window| window == b"PK\x01\x02")
+        .unwrap();
+    bytes[index + offset..][..value.len()].copy_from_slice(value);
+}
+
+#[test]
+fn pages_come_in_natural_order_without_what_is_not_a_page() {
+    let archive = open_bytes(
+        &Cbz::new()
+            .file("Ch 10/1.jpg", "g")
+            .file("Ch 2/10.webp", "f")
+            .file("Ch 2/9.PNG", "d")
+            .file("Ch 2/9.5.jpeg", "e")
+            .file("Thumbs.db", "x")
+            .file("credits.txt", "x")
+            .file("__MACOSX/Ch 2/._9.png", "x")
+            .file("Ch 2/._10.webp", "x")
+            .file(".hidden/3.png", "x")
+            .file("Ch 10/2.avif", "h")
+            .bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        names(&archive),
+        [
+            "Ch 2/9.PNG",
+            "Ch 2/9.5.jpeg",
+            "Ch 2/10.webp",
+            "Ch 10/1.jpg",
+            "Ch 10/2.avif"
+        ]
+    );
+    assert_eq!(archive.page(1).unwrap(), b"e");
+    assert_eq!(archive.page(3).unwrap(), b"g");
+}
+
+/// The names are only ever compared and shown, so these are pages like others
+/// and nothing appears next to the archive.
+#[test]
+fn names_that_point_outside_the_archive_are_harmless() {
+    let folder = tempfile::tempdir().unwrap();
+    let inside = folder.path().join("library");
+    fs::create_dir(&inside).unwrap();
+    let path = Cbz::new()
+        .file("../../escaped.png", "a")
+        .file("/tmp/levoire-escaped.png", "b")
+        .file("C:\\Windows\\evil.png", "c")
+        .file("nul\0byte.png", "d")
+        .file("", "e")
+        .file("/", "f")
+        .save(&inside.join("book.cbz"));
+
+    let archive = Archive::open(&path).unwrap();
+    assert_eq!(archive.page_count(), 4);
+    let mut contents: Vec<_> = (0..4).map(|page| archive.page(page).unwrap()).collect();
+    contents.sort();
+    assert_eq!(contents, [b"a", b"b", b"c", b"d"]);
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&inside).unwrap().count(), 1);
+}
+
+#[test]
+fn a_page_that_swells_beyond_the_limit_is_refused() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("bomb.png", SimpleFileOptions::default())
+        .unwrap();
+    let zeros = vec![0; 1 << 20];
+    for _ in 0..=(MAX_PAGE >> 20) {
+        writer.write_all(&zeros).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+
+    let archive = open_bytes(&bytes).unwrap();
+    assert_eq!(archive.page(0), Err(PageError::TooLarge));
+    assert_eq!(archive.page_head(0).unwrap().len() as u64, HEAD);
+
+    // The same page that claims to be small.
+    patch_index(&mut bytes, 24, &100_u32.to_le_bytes());
+    let archive = open_bytes(&bytes).unwrap();
+    assert!(archive.page(0).is_err());
+}
+
+#[test]
+fn a_changed_byte_is_noticed_and_the_other_pages_stay() {
+    let mut bytes = Cbz::new()
+        .file("1.png", [7; 64])
+        .file("2.png", "second")
+        .bytes();
+    patch_index(&mut bytes, 16, &0xdead_beef_u32.to_le_bytes());
+    let archive = open_bytes(&bytes).unwrap();
+    assert_eq!(archive.page(1), Err(PageError::Damaged));
+    assert_eq!(archive.page(0).unwrap(), [7; 64]);
+}
+
+/// A download that stopped has lost its index, which is at the end.
+#[test]
+fn the_pages_of_a_cut_archive_are_found_again() {
+    let whole = Cbz::new()
+        .file("ComicInfo.xml", "<ComicInfo><Title>T</Title></ComicInfo>")
+        .file("2.png", vec![2; 5_000])
+        .file("10.png", vec![10; 5_000])
+        .file("9.png", (0..=255).cycle().take(5_000).collect::<Vec<u8>>())
+        .bytes();
+    let last = whole
+        .windows(4)
+        .rposition(|window| window == b"PK\x03\x04")
+        .unwrap();
+
+    let archive = open_bytes(&whole[..last + 60]).unwrap();
+    assert_eq!(names(&archive), ["2.png", "9.png", "10.png"]);
+    assert_eq!(archive.page(0).unwrap(), vec![2; 5_000]);
+    assert_eq!(archive.page(1), Err(PageError::Damaged), "the cut one");
+    assert_eq!(archive.page(2).unwrap(), vec![10; 5_000]);
+    assert_eq!(archive.info().title.as_deref(), Some("T"));
+}
+
+#[test]
+fn thousands_of_pages_open_and_too_many_files_do_not() {
+    let book = |count: usize| {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for number in 0..count {
+            writer.start_file(format!("{number}.png"), options).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let archive = open_bytes(&book(MAX_ENTRIES)).unwrap();
+    assert_eq!(archive.page_count(), MAX_ENTRIES);
+    assert_eq!(archive.page_name(MAX_ENTRIES - 1), "19999.png");
+    assert_eq!(
+        open_bytes(&book(MAX_ENTRIES + 1)).unwrap_err(),
+        BookError::TooLarge
+    );
+}
+
+#[test]
+fn what_is_not_a_book_says_why() {
+    assert_eq!(open_bytes(b"").unwrap_err(), BookError::Damaged);
+    assert_eq!(open_bytes(&[0x42; 70_000]).unwrap_err(), BookError::Damaged);
+    assert_eq!(
+        open_bytes(&Cbz::new().bytes()).unwrap_err(),
+        BookError::NoPages
+    );
+    assert_eq!(
+        open_bytes(&Cbz::new().file("a.txt", "x").bytes()).unwrap_err(),
+        BookError::NoPages
+    );
+
+    let folder = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Archive::open(&folder.path().join("none.cbz")).unwrap_err(),
+        BookError::Missing
+    );
+    assert_eq!(
+        Archive::open(folder.path()).unwrap_err(),
+        BookError::Damaged,
+        "a folder named like a book"
+    );
+}
+
+/// The file is only as long as it says, and takes no space.
+#[test]
+fn an_archive_above_the_size_limit_is_not_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("huge.cbz");
+    let file = File::create(&path).unwrap();
+    if file.set_len(MAX_FILE + 1).is_ok() {
+        assert_eq!(Archive::open(&path).unwrap_err(), BookError::TooLarge);
+    }
+}
+
+#[test]
+fn a_page_behind_a_password_or_a_strange_compression_is_named_as_such() {
+    let mut bytes = Cbz::new().file("1.png", "secret").bytes();
+    // The flag that says "encrypted", in the index.
+    patch_index(&mut bytes, 8, &1_u16.to_le_bytes());
+    assert_eq!(open_bytes(&bytes).unwrap().page(0), Err(PageError::Locked));
+
+    let mut bytes = Cbz::new().file("1.png", "squeezed").bytes();
+    patch_index(&mut bytes, 10, &14_u16.to_le_bytes());
+    assert_eq!(
+        open_bytes(&bytes).unwrap().page(0),
+        Err(PageError::Unsupported)
+    );
+}
+
+#[test]
+fn clones_read_the_same_file_from_several_threads() {
+    let mut book = Cbz::new();
+    for number in 0..8_u8 {
+        book = book.file(&format!("{number}.png"), vec![number; 100_000]);
+    }
+    let archive = open_bytes(&book.bytes()).unwrap();
+    std::thread::scope(|scope| {
+        for page in 0..8 {
+            let archive = archive.clone();
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    assert_eq!(archive.page(page).unwrap(), vec![page as u8; 100_000]);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn only_the_formats_levoire_reads_are_books() {
+    assert!(is_book(Path::new("a/b.cbz")));
+    assert!(is_book(Path::new("B.CBZ")));
+    for other in ["a.epub", "a.pdf", "a.cbr", "a.zip", "cbz", ".cbz"] {
+        assert!(!is_book(Path::new(other)), "{other}");
+    }
+}
