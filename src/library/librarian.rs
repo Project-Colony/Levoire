@@ -341,6 +341,9 @@ impl Keeper {
             search.store(true, Ordering::Relaxed);
         }
         self.remove_forgotten();
+        if let Err(error) = self.store.copy_of_the_day() {
+            tracing::warn!("the database was not copied: {error:?}");
+        }
     }
 
     /// Nobody can take it back any more.

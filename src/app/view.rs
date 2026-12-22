@@ -226,6 +226,14 @@ fn header<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
             Message::AllShelves,
             1.0,
         ));
+    } else if app.shelves.is_unbound() {
+        line = line.push(buttons::glyph_and_word(
+            typo,
+            "\u{f060}",
+            t("volume_close"),
+            Message::CloseVolume,
+            1.0,
+        ));
     }
     line = line.push(space().width(Fill));
     if !app.library().is_empty() {

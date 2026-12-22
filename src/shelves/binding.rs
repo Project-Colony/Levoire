@@ -102,6 +102,16 @@ pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
         let (left, right) = sides(start, end);
         window + left + right <= place.room + place.gap + 0.5
     };
+    // The first chapters are only bound when they do not fit with the next one.
+    let all_before: f32 = (0..start).map(single).sum();
+    if shown.end == end && end < items.len() {
+        let window = all_before + after + single(end);
+        if fits(0, end + 1, window) {
+            before = all_before;
+            after += single(end);
+            (start, end) = (0, end + 1);
+        }
+    }
     loop {
         let to_the_right = end < items.len() && fits(start, end + 1, before + after + single(end));
         let to_the_left = start > 0 && fits(start - 1, end, before + after + single(start - 1));
@@ -303,6 +313,14 @@ mod tests {
         let window = parts.len() - 2;
         let before = 70 - first.end;
         assert!(before * 2 > window, "{before} of {window}");
+    }
+
+    /// As in the approved drawing: 80 chapters, the first 11 of them read.
+    #[test]
+    fn the_first_chapters_stand_alone_while_there_is_room() {
+        let parts = check(&chapters(80, 11), 11, 336.0);
+        assert!(parts[..13].iter().all(|part| part.len() == 1), "{parts:?}");
+        assert_eq!(parts.len(), 14);
     }
 
     #[test]

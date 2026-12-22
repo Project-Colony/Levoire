@@ -1,5 +1,5 @@
 use super::super::scan::Update;
-use super::codes::{path_bytes, path_from};
+use super::codes::path_bytes;
 use super::copies::{DAILY, daily, folder as copies_folder};
 use super::schema::MIGRATIONS;
 use super::*;
@@ -310,9 +310,6 @@ fn a_damaged_database_is_replaced_by_the_last_good_copy() {
         .unwrap();
     drop(store);
     let backups = copies_folder(&path);
-    for old in fs::read_dir(&backups).unwrap() {
-        fs::remove_file(old.unwrap().path()).unwrap();
-    }
     let good = backups.join("library-2020-01-01.db");
     drop(Store::open(&path));
     let today = daily(&path).unwrap().remove(0);
@@ -328,6 +325,19 @@ fn a_damaged_database_is_replaced_by_the_last_good_copy() {
     };
     assert!(aside.exists());
     assert_eq!(copy.unwrap().days_ago, 0, "the date of the file");
+}
+
+/// Or the only copy of a first day would hold nothing.
+#[test]
+fn a_library_without_a_book_is_not_copied_before_it_has_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("library.db");
+    let store = saved(&path, &["/l/1.cbz"]);
+    assert!(daily(&path).unwrap().is_empty() && store.last_copy().is_none());
+    // At the end of the session.
+    store.copy_of_the_day().unwrap();
+    assert_eq!(store.last_copy().unwrap().days_ago, 0);
+    assert_eq!(look_at(&daily(&path).unwrap()[0]).unwrap().books, 1);
 }
 
 /// A power cut can leave the name without the contents.
@@ -374,6 +384,7 @@ fn a_lost_database_is_replaced_by_the_last_copy() {
 fn copies_made_with_the_clock_ahead_do_not_replace_those_of_today() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("library.db");
+    drop(saved(&path, &["/l/1.cbz"]));
     drop(Store::open(&path));
     let today = daily(&path).unwrap().remove(0);
     for day in 1..=7 {
@@ -440,7 +451,14 @@ fn a_copy_is_made_each_day_and_a_week_is_kept() {
     }
     fs::write(backups.join("mine.db"), "").unwrap();
 
-    drop(Store::at(&path, true));
+    let mut store = Store::at(&path, true).unwrap();
+    store
+        .apply(&Changes {
+            new: vec![found("/l/1.cbz", 0)],
+            ..Changes::default()
+        })
+        .unwrap();
+    drop(store);
     drop(Store::open(&path));
     let kept = daily(&path).unwrap();
     assert_eq!(kept.len(), DAILY);
@@ -504,7 +522,7 @@ fn a_database_that_cannot_be_written_does_not_stop_the_program() {
 #[test]
 fn a_name_that_is_not_text_is_kept() {
     let bytes = b"/l/\xb0\xa1.cbz".to_vec();
-    assert_eq!(path_bytes(&path_from(bytes.clone())), bytes);
+    assert_eq!(path_bytes(&super::codes::path_from(bytes.clone())), bytes);
 }
 
 /// The database of version 0.1.0, with what someone did with it.
@@ -782,7 +800,7 @@ fn a_saved_copy_says_what_it_holds_and_takes_the_place_of_the_library() {
     let mut store = saved(&path, &["/l/a/1.cbz", "/l/a/2.cbz", "/l/b/1.cbz"]);
     let first = store.known().unwrap()[0].id;
     store.save_place(first, at(7, 0.5), 0.5).unwrap();
-    let copy = folder.path().join("été #1?.db");
+    let copy = folder.path().join("été #1 50%.db");
     store.save_copy(&copy).unwrap();
     let facts = look_at(&copy).unwrap();
     assert_eq!((facts.books, facts.series, facts.read), (3, 2, 1));
@@ -1036,6 +1054,7 @@ fn a_full_disk_loses_nothing() {
     let (store, problem) = Store::open(&path);
     assert_eq!(book(&store, id).progress.place, at(5, 0.5), "{problem:?}");
     drop(store);
+    drop(filler);
     fs::remove_file(disk.join("filler")).unwrap();
     let (store, problem) = Store::open(&path);
     assert_eq!(problem, None);
@@ -1051,6 +1070,7 @@ fn nobody_else_can_read_the_library() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("data").join("library.db");
     let store = saved(&path, &["/l/1.cbz"]);
+    store.copy_of_the_day().unwrap();
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(path.parent().unwrap()), 0o700);
     for file in ["library.db", "library.db-wal"] {

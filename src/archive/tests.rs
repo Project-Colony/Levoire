@@ -403,4 +403,4 @@ fn a_garbled_book_never_brings_the_program_down() {
     assert!(shown > 500, "the untouched pages still show: {shown}");
 }
 
-mod containers;
+pub mod containers;

@@ -97,7 +97,7 @@ impl Store {
         if let Err(error) = store.remove_forgotten(None) {
             tracing::warn!("the forgotten books are still there: {error}");
         }
-        if let Err(error) = store.copy_of_the_day(path) {
+        if let Err(error) = store.copy_of_the_day() {
             tracing::warn!("the database was not copied: {error:?}");
         }
         (store, problem)

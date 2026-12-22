@@ -85,15 +85,23 @@ impl From<io::Error> for CopyProblem {
 }
 
 impl Store {
-    /// Copies the database the first time it is opened each day.
-    pub(super) fn copy_of_the_day(&self, database: &Path) -> Result<(), OpenError> {
+    /// Copies the database once a day, when it is opened or closed. A library
+    /// without a book is not worth it: that copy would be the one of a first day.
+    pub fn copy_of_the_day(&self) -> Result<(), CopyProblem> {
+        let Some(database) = self.path.as_deref() else {
+            return Ok(());
+        };
+        let has_books = "SELECT EXISTS (SELECT 1 FROM books)";
+        if !self.db.query_row(has_books, [], |row| row.get(0))? {
+            return Ok(());
+        }
         let today = Moment::now().ok_or_else(|| OpenError::Other("no date".into()))?;
         let copy = folder(database).join(format!("{DAILY_NAME}{}.db", today.day));
         if copy.exists() {
             return Ok(());
         }
         self.copy_to(&copy)?;
-        remove_old(&daily(database)?, DAILY)
+        Ok(remove_old(&daily(database)?, DAILY)?)
     }
 
     pub(super) fn copy_before_update(&self, database: &Path) -> Result<(), OpenError> {

@@ -139,6 +139,7 @@ pub enum Message {
     /// Enter in the field of the search.
     OpenFocused,
     AllShelves,
+    CloseVolume,
 
     Undo,
     DismissNotice,
@@ -406,6 +407,7 @@ impl App {
                 None => Task::none(),
             },
             Message::AllShelves => self.shelves.open_series(None).map(Message::Shelves),
+            Message::CloseVolume => self.shelves.close_volume().map(Message::Shelves),
 
             Message::Undo => self.undo(),
             Message::DismissNotice => {

@@ -238,6 +238,10 @@ impl Shelves {
             shown.insert(0, (focus.shelf.clone(), focus.book));
             self.plan = self.planned(&shown);
         }
+        // A volume is named by its first book.
+        if let Some(volume) = self.focus.as_ref().and_then(|focus| self.volume_at(focus)) {
+            self.focus = Some(volume);
+        }
         // A run stays where the focus took it.
         for run in self.plan.rows.iter().flat_map(|row| &row.runs) {
             if matches!(run.shelf, Shelf::Series(_)) {

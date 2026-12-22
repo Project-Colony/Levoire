@@ -360,6 +360,7 @@ impl Reader {
             self.save(desk);
             self.panel = None;
             self.offer = None;
+            self.word = None;
             self.controls_held = false;
             self.controls.turn(false, desk.now);
         }

@@ -2,35 +2,41 @@
 
 # Levoire
 
-**Reader for comics and manhwa in CBZ files, with a library drawn as shelves.**
+**Reader for comics and manhwa, with a library drawn as shelves.**
 
 </div>
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macOS-lightgrey)](#installation)
 
-Levoire reads the CBZ files of the folders you choose and leaves them where they
-are. What you are reading faces you on the first shelf, with a ribbon at your
-place. Under it, each series is a row of numbered spines, in a full colour once
-read and a pale one before. An open book leaves nothing on the screen but the
+Levoire reads the CBZ, CBR, CB7 and CBT files of the folders you choose, and
+folders of pictures, and leaves them where they are. What you are reading faces
+you on the first shelf, with a ribbon at your place. Under it, each series is a
+row of numbered spines, in a full colour once read and a pale one before. An open book leaves nothing on the screen but the
 page and a thin line for the progress.
 
 ![The shelves: three covers with a red ribbon at your place, rows of spines under them, and the last book open at the right](assets/screenshots/shelves.png)
 
-> **Status:** version 0.1.0 is written, and not released. The automatic tests
-> cover the library, the reading and the window. On Linux, the finished program
-> was also run in a test environment with a simulated screen and keyboard, and
-> OpenGL done by the processor. Nobody has used it on a real desktop or with a
-> real graphics card yet. On Windows, only the automatic tests have been run,
-> and the code for macOS has only been type-checked. This version reads CBZ
-> only: EPUB is planned for 0.2.0 and PDF for 0.3.0.
+> **Status:** no version is released yet. The automatic tests cover the library,
+> the reading and the window, and run on Linux and Windows. Nobody has used
+> Levoire on a real desktop yet, and the code for macOS has only been
+> type-checked. EPUB and PDF are planned, and not read yet.
 
 ## What it does
 
-- A folder with several CBZ files is a series, in natural order (10
-  after 9). `ComicInfo.xml` gives the titles, the numbers and the direction. A
-  new file shows up by itself. Books on a disk that is not plugged in stay on
-  their shelf.
+- A book is a CBZ, CBR, CB7 or CBT file, or a folder with at least 3 pictures in
+  it. What a file is comes from its first bytes, so a RAR with the name of a CBZ
+  opens too. CBR and CB7 need `bsdtar`, which Windows and macOS have; on Linux it
+  is in the package `libarchive` (Arch), `libarchive-tools` (Debian, Ubuntu) or
+  `bsdtar` (Fedora). A folder with several books is a series, in natural order
+  (10 after 9). Right in the folder you choose, only books with the same words
+  before their number go together. `ComicInfo.xml` gives the titles, the numbers
+  and the direction. A new file shows up by itself.
+- A shelf shows the state of your reading. The far chapters of a long series are
+  bound into thick volumes, such as `1-60`, which open with a click. A chapter
+  that came after your last reading has a band of paper, a number that is absent
+  leaves an empty place, and a file that is gone keeps its spine, in grey with a
+  dashed outline, when you had opened it.
 - It shows one page at a time, or one long strip for manhwa. The mode is
   guessed from the pages of each book, and your correction is kept for the
   series, which is a folder. The strip goes on into the next chapter, and the
@@ -38,9 +44,13 @@ page and a thin line for the progress.
   offers the next one, and only a new press of the key opens it. There is also
   right to left, zoom, full width and full screen.
 - Your place is saved 2 seconds after you stop, and when you leave. It follows a
-  file that you rename or move. The library is copied once a day (7 copies kept).
-  When its file is damaged, empty or gone, the last good copy takes its place
-  and Levoire tells you the day of that copy.
+  file that you rename, move, edit or pack in another format: the page is found by
+  its contents. Two copies of one file are one book, with one place.
+- The library is copied once a day, and 7 copies are kept. When its file is
+  damaged, empty or gone, the last good copy takes its place and Levoire tells you
+  when it was made. Preferences, Library saves a copy where you want, and restores
+  one after showing what it holds.
+- "Read without a trace" opens a book and writes nothing about it.
 - A bookmark marks the exact line and can have a short note.
 - Everything can be done without a mouse. `F1` lists the keys.
 - The name in the corner opens Preferences: the Colony themes and accents,
@@ -50,8 +60,13 @@ page and a thin line for the progress.
 ![A page of a strip, with the controls that come when the pointer reaches an edge](assets/screenshots/strip.png)
 
 A damaged page shows a message in its place and the others can still be read.
-Files are read with limits: 8 GB and 20,000 entries for an archive, 200 MB and
-100 million pixels for a page.
+Files are read with limits: 8 GB and 20,000 entries for an archive, 4 GB once a
+CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. An archive
+with a password is not opened.
+
+`levoire resume` opens the last book at your place. On Linux, Preferences,
+General shows the line that gives this command a key in Hyprland, and has a switch
+that adds Levoire to the "Open with" list of the file manager.
 
 `levoire FILE` opens a book, in the window that is already open if there is one
 (on Windows, each launch has its own window). Wayland does not let that window
@@ -78,7 +93,10 @@ Requires Rust 1.100 or newer. The binary is `target/release/levoire`
 (`levoire.exe` on Windows).
 
 On Linux you also need a C compiler (gcc or clang), and no development package:
-Wayland, X11 and the graphics drivers are loaded when the program starts.
+Wayland, X11 and the graphics drivers are loaded when the program starts. Levoire
+draws with Vulkan, Metal or DirectX 12, and with the processor when there is none
+of them: it does not use OpenGL, on which iced 0.14 leaves out the words of the
+spines.
 
 Before you open a pull request, run what CI runs:
 
@@ -142,7 +160,9 @@ network code and connects to no server.
 | Data | Stored or sent | Where, and why |
 |---|---|---|
 | Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
-| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, how far you read each one and when, your bookmarks and their notes. The daily copies are in `backups/` next to it |
+| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
+| A book you forget | deleted when Levoire closes | its line in the library, its bookmarks and its cover. The copies made before still have them |
+| A CBR or CB7 you open | on this computer, while it is open | its pages go to a file without a name in the cache folder, which the system deletes when the book or the program closes |
 | The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book. Preferences, Library clears them |
 | Log | stored on this computer | `levoire.log` in the data folder: the version, how many books each search found, then warnings and errors from the program and its graphics libraries. They can hold the paths of your folders and books, and the names of the pages inside. Each launch starts the file over |
 
@@ -151,6 +171,9 @@ network code and connects to no server.
 | Linux | `~/.config/Colony/Levoire/` | `~/.local/share/Colony/Levoire/` | `~/.cache/Colony/Levoire/` |
 | Windows | `%LOCALAPPDATA%\Colony\Levoire\` | the same | `cache\` inside it |
 | macOS | `~/Library/Application Support/Colony/Levoire/` | the same | `~/Library/Caches/Colony/Levoire/` |
+
+The switch for "Open with" writes `levoire.desktop` in the folder of your
+applications (`~/.local/share/applications/`), and deletes it when it is off.
 
 On Linux and macOS, a lock and a socket in the session's temporary folder let a
 second launch hand its file to the first.

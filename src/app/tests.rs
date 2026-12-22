@@ -1,6 +1,8 @@
 //! The whole window without a screen: real files in a temporary folder, the
 //! real library, and the messages that iced would carry.
 
+mod memory;
+
 use super::*;
 use crate::archive::tests::Cbz;
 use crate::picture::tests::page as picture;

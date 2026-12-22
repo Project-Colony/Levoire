@@ -200,7 +200,7 @@ impl App {
             return self.update(Message::AllShelves);
         }
         if self.shelves.is_unbound() {
-            return self.shelves.close_volume().map(Message::Shelves);
+            return self.update(Message::CloseVolume);
         }
         if self.fullscreen {
             return self.toggle_fullscreen();

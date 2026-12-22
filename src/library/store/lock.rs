@@ -19,7 +19,14 @@ impl Lock {
         let opened = path
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| File::options().create(true).append(true).open(&path));
+            .and_then(|()| {
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+            });
         let file = opened
             .inspect_err(|error| tracing::warn!("no lock for the library: {error}"))
             .ok();

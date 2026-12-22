@@ -454,7 +454,7 @@ impl Painter<'_> {
             renderer.fill_quad(plain(band, 0.0), line(0.4));
         }
         if book.is_new {
-            self.paper(renderer, bounds, standing);
+            self.paper(renderer, run, bounds);
         }
         self.thread(renderer, book, bounds);
         if progress.is_under_way()
@@ -567,12 +567,15 @@ impl Painter<'_> {
 
     /// The band of paper around a book that has just arrived. Its number is on
     /// it.
-    fn paper(&self, renderer: &mut Renderer, bounds: Rectangle, standing: &Standing) {
-        let Words::Spine { free, .. } = &standing.words else {
-            return;
+    fn paper(&self, renderer: &mut Renderer, run: &Run, bounds: Rectangle) {
+        // The same for all the books of the shelf, whatever their number.
+        let above = |standing: &Standing| match &standing.words {
+            Words::Spine { free, .. } if !standing.is_volume() => Some(*free),
+            _ => None,
         };
+        let free = run.books.iter().filter_map(above).fold(f32::MAX, f32::min);
         let unit = self.unit();
-        let top = (free - 5.0 * unit).max(bounds.height * 0.4);
+        let top = (free - 5.0 * unit).clamp(bounds.height * 0.4, bounds.height * 0.7);
         let paper = Rectangle {
             y: (bounds.y + top).round(),
             height: bounds.height - top - 9.0 * unit,
@@ -945,7 +948,8 @@ impl Painter<'_> {
         // Above the book, or under its shelf when there is no room.
         let book_bounds = standing.bounds + self.offset;
         let above = book_bounds.y - RISE_BY - 8.0 - size.height;
-        let y = if above > self.bounds.y + 4.0 && !standing.facing {
+        let header = self.bounds.y + self.shelves.room.1 - HEADER_EDGE;
+        let y = if above > header + 4.0 && !standing.facing {
             above
         } else {
             row.base + self.offset.y + BOARD + BOARD_SHADOW + 6.0
