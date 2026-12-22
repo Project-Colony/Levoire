@@ -47,12 +47,11 @@ fn content<'a>(typo: &Typography, binary: &Path, is_narrow: bool) -> Element<'a,
         let change = Message::OfferOpenWith(!is_offered);
         let switch = if is_narrow {
             // The switch of colony-ui is crushed by the words next to it.
-            let state = t(if is_offered {
-                "switch_on"
+            let state = if is_offered {
+                buttons::primary(typo, t("switch_on"), change)
             } else {
-                "switch_off"
-            });
-            let state = buttons::choice(typo, state, is_offered, change, 1.0);
+                buttons::secondary(typo, t("switch_off"), change)
+            };
             widgets::setting_row(typo, title, types, state)
         } else {
             widgets::functional_toggle(typo, title, types, is_offered, change)
