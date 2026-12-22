@@ -237,6 +237,35 @@ pub fn describe(path: &Path) -> io::Result<Found> {
     })
 }
 
+/// The path under which this file is already known, when it was given another
+/// way: through a link, or with "..". Otherwise its real path.
+pub fn usual_path(known: &[Known], found: &Found) -> PathBuf {
+    let is_known = |path: &Path| known.iter().any(|book| book.path.as_deref() == Some(path));
+    if is_known(&found.path) {
+        return found.path.clone();
+    }
+    let Ok(real) = fs::canonicalize(&found.path) else {
+        return found.path.clone();
+    };
+    // Only the books that could be this one are looked for on the disk.
+    let could_be = |book: &&Known| {
+        (book.size, book.fingerprint) == (found.size, found.fingerprint)
+            || book.path.as_deref().and_then(Path::file_name) == real.file_name()
+    };
+    known
+        .iter()
+        .filter(could_be)
+        .filter_map(|book| book.path.as_ref())
+        .find(|path| fs::canonicalize(path).is_ok_and(|path| path == real))
+        .cloned()
+        // Windows writes a real path in a form that nobody types.
+        .unwrap_or(if cfg!(windows) {
+            found.path.clone()
+        } else {
+            real
+        })
+}
+
 fn modified(metadata: &fs::Metadata) -> i64 {
     metadata
         .modified()

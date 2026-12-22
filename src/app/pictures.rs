@@ -271,6 +271,15 @@ impl Bench {
             PathBuf::from,
         );
         let theme = self.app.theme();
+        // For what the window does of them, which the picture below does not see.
+        let mut ui = self.ui();
+        for key in keys {
+            ui.tap_key(*key);
+        }
+        let messages: Vec<_> = ui.into_messages().collect();
+        for message in messages {
+            self.send(message);
+        }
         let mut ui = self.ui();
         if let Some(pointer) = pointer {
             ui.point_at(pointer);
@@ -303,7 +312,7 @@ impl Bench {
         let id = self.book_id(name);
         let (series, index) = self.app.library().find(id).unwrap();
         let (book, choice) = (series.books[index].clone(), series.choice);
-        let task = self.app.open(book, choice);
+        let task = self.app.open(book, choice, None);
         self.begin(task);
         self.settle();
     }
@@ -321,6 +330,15 @@ fn pictures() {
     shelf_pictures(&mut bench);
     book_pictures(&mut bench);
     preference_pictures(&mut bench);
+    drop(bench);
+
+    let mut bench = Bench::new(DRAWING, true);
+    long_names(&mut bench);
+    long_name_pictures(&mut bench);
+    drop(bench);
+
+    let mut bench = Bench::new(DRAWING, true);
+    white_covers(&mut bench);
 }
 
 fn empty_pictures() {
@@ -522,10 +540,15 @@ fn book_pictures(bench: &mut Bench) {
     bench.key(Named::ArrowRight);
     bench.settle();
     bench.picture("39-damaged-page");
+    bench.type_text("l");
+    bench.settle();
+    bench.picture("39-damaged-page-in-a-strip");
+    bench.type_text("l");
+    bench.settle();
     bench.key(Named::Escape);
     bench.settle();
     bench.open("Abîmé.cbz");
-    bench.picture("39-damaged-book");
+    bench.picture_with("39-damaged-book", None, &[Named::Tab]);
     bench.key(Named::Escape);
     bench.settle();
     bench.theme("stellar_blade", "kaya");
@@ -557,4 +580,186 @@ fn preference_pictures(bench: &mut Bench) {
         bench.picture_with(name, None, &[Named::Tab]);
     }
     bench.send(Message::TogglePreferences);
+}
+
+/// Series as people have them: long names, accents, Korean, many chapters.
+const SERIES: [(&str, usize, usize); 12] = [
+    ("Solo Leveling", 120, 112),
+    ("Omniscient Reader's Viewpoint", 30, 7),
+    ("Tower of God", 9, 0),
+    ("The Beginning After the End", 45, 1),
+    ("Lookism", 3, 2),
+    ("Noblesse", 2, 0),
+    ("Sweet Home", 14, 5),
+    ("Vagabond", 7, 3),
+    ("나 혼자만 레벨업", 20, 4),
+    ("Berserk", 41, 1),
+    (
+        "Le Très Long Voyage de Monsieur Persil au Pays des Merveilles",
+        6,
+        1,
+    ),
+    ("One Piece", 12, 0),
+];
+
+fn long_names(bench: &mut Bench) {
+    let mut maker = Shelfmaker {
+        bench,
+        read: Vec::new(),
+        now: 1_790_000_000_000,
+    };
+    for (index, (name, count, at)) in SERIES.into_iter().enumerate() {
+        let word = if [7, 9, 11].contains(&index) {
+            "T"
+        } else {
+            "Ch."
+        };
+        for chapter in 1..=count {
+            let file = format!("{name}/{name} {word}{chapter}.cbz");
+            maker.book(&file, 2, index);
+            if chapter < at {
+                maker.under_way(&file, 1.0, 100);
+            } else if chapter == at {
+                maker.under_way(&file, 0.2 + index as f64 / 14.0, index as i64 + 1);
+            }
+        }
+    }
+    maker.finish();
+}
+
+fn long_name_pictures(bench: &mut Bench) {
+    bench.picture("50-long-names");
+    for (name, width, height) in [
+        ("51-long-names-1920x1080", 1_920.0, 1_080.0),
+        ("52-long-names-3440x1440", 3_440.0, 1_440.0),
+    ] {
+        bench.resize(Size::new(width, height));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.resize(DRAWING);
+    bench.settle();
+
+    let one_read = bench.app.library().find(bench.book_id("Lookism Ch.1.cbz"));
+    let folder = one_read.unwrap().0.folder.clone();
+    bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
+        folder,
+    ))));
+    bench.settle();
+    bench.picture("53-series-with-one-read");
+    bench.key(Named::Escape);
+
+    bench.open("Tower of God Ch.9.cbz");
+    bench.picture("54-first-of-a-series");
+    bench.key(Named::End);
+    bench.settle();
+    bench.picture("55-jumped-to-the-end");
+    bench.key(Named::Space);
+    bench.settle();
+    bench.picture_with("56-end-of-the-last", None, &[Named::Tab]);
+    let bottom = Point::new(600.0, 540.0);
+    bench.hover(bottom);
+    bench.picture_with("57-end-with-the-controls", Some(bottom), &[]);
+    bench.key(Named::Space);
+    bench.settle();
+
+    let id = bench.book_id("Solo Leveling Ch.112.cbz");
+    bench.app.sheet = Some(Sheet::new(id));
+    bench.send(Message::Sheet(SheetAction::FromStart));
+    bench.settle();
+    bench.picture("58-from-the-start");
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.picture("59-place-left");
+    bench.send(Message::Undo);
+    bench.settle();
+
+    let mut folders = bench.app.prefs.folders.clone();
+    let away = "/run/media/tester/Disque Externe 4 To/Lectures/BD et manhwa";
+    folders.push(away.into());
+    fs::write(bench.books().join("a.pdf"), "x").unwrap();
+    fs::write(bench.books().join("b.epub"), "x").unwrap();
+    bench.app.send(Command::SetFolders(folders));
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    bench.picture("60-folder-away");
+    bench.resize(Size::new(600.0, 560.0));
+    bench.settle();
+    bench.picture("61-folder-away-600");
+    bench.key(Named::ArrowDown);
+    for _ in 0..12 {
+        bench.key(Named::PageDown);
+        bench.settle();
+    }
+    bench.picture("62-foot-600");
+
+    bench.preference(Change::TextSize(TextSize::XLarge));
+    bench.preference(Change::FontSize(FontSize::Large));
+    bench.send(Message::DismissTrouble);
+    bench.resize(Size::new(420.0, 600.0));
+    bench.key(Named::Home);
+    bench.settle();
+    bench.picture("63-small-large-text");
+    bench.type_text("solo");
+    bench.settle();
+    bench.picture("64-search-small-large-text");
+    bench.type_text("zzz");
+    bench.settle();
+    bench.picture("65-search-nothing-small-large-text");
+    bench.key(Named::Escape);
+    bench.send(Message::TogglePreferences);
+    for (name, category) in [("66-preferences-small", 3), ("67-shortcuts-small", 4)] {
+        bench.send(Message::Category(category));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.send(Message::TogglePreferences);
+    bench.preference(Change::TextSize(TextSize::Default));
+    bench.preference(Change::FontSize(FontSize::Default));
+}
+
+/// Covers with a title of their own at the top, one of them wide.
+fn white_covers(bench: &mut Bench) {
+    for (name, width, height) in [("Akira", 600, 860), ("Paysage", 900, 600)] {
+        let page = jpeg(&RgbImage::from_fn(width, height, |x, y| {
+            let is_title = (60..160).contains(&y) && (x / 24) % 3 != 0 && x > 60 && x < width - 60;
+            if is_title {
+                Rgb([20, 20, 20])
+            } else if y > height / 2 && (x + y) % 90 < 8 {
+                Rgb([200, 60, 60])
+            } else {
+                Rgb([250, 250, 250])
+            }
+        }));
+        let path = bench.books().join(format!("{name}/{name}.cbz"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let book = Cbz::new().file("0.jpg", &page).file("1.jpg", &page);
+        book.file("2.jpg", &page).save(&path);
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    bench.open("Akira.cbz");
+    bench.picture("70-first-opening-of-all");
+    bench.hover(Point::new(600.0, 540.0));
+    bench.picture("71-page-controls");
+    for _ in 0..3 {
+        bench.key(Named::ArrowRight);
+    }
+    bench.settle();
+    bench.point(Point::new(600.0, 300.0), []);
+    bench.send(Message::Tick(Instant::now() + Duration::from_secs(12)));
+    bench.settle();
+    bench.picture("72-end-of-a-single-book");
+    bench.key(Named::Enter);
+    bench.settle();
+    for name in ["Paysage.cbz", "Akira.cbz"] {
+        bench.open(name);
+        bench.key(Named::ArrowRight);
+        bench.key(Named::Escape);
+        bench.settle();
+    }
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    bench.picture_with("73-white-covers", None, &[Named::Tab]);
 }

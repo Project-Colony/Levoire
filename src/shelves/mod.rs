@@ -2,9 +2,11 @@
 
 mod covers;
 mod draw;
+mod foot;
 mod plan;
 
-pub use draw::{legend, shelves, wood};
+pub use draw::{HEADER_EDGE, shelves, wood};
+pub use foot::Kind as FootKind;
 pub use plan::{BOARD, BOARD_MARGIN, BOARD_SHADOW};
 
 use crate::library::{BookId, Library};
@@ -54,6 +56,8 @@ pub enum Target {
     Name(PathBuf),
     /// The arrow at one end of a run with more books, forward or not.
     More(Shelf, bool),
+    /// One of the links under the last shelf.
+    Foot(FootKind),
 }
 
 #[derive(Debug, Clone)]
@@ -136,8 +140,26 @@ impl Shelves {
         self.query.as_deref()
     }
 
-    pub fn has_matches(&self) -> bool {
-        !self.matches.is_empty()
+    /// Whether the book in focus is in the window.
+    #[cfg(test)]
+    pub fn shows_focus(&self) -> bool {
+        self.focus.as_ref().is_some_and(|focus| {
+            let found = self.plan.find(&focus.shelf, focus.book);
+            found.is_some_and(|(row, ..)| {
+                let (size, header) = self.room;
+                row.label_top - self.scroll >= header - 1.0 && row.base - self.scroll < size.height
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_at_top(&self) -> bool {
+        self.scroll == 0.0
+    }
+
+    /// Whether something is searched for that no book has.
+    pub fn finds_nothing(&self) -> bool {
+        self.matches.is_empty() && self.query().is_some_and(|query| !query.trim().is_empty())
     }
 
     pub fn opened(&self) -> Option<&Path> {
@@ -240,6 +262,9 @@ impl Shelves {
             .as_deref()
             .is_some_and(|query| !query.trim().is_empty())
         {
+            // It is said on the first shelf.
+            let _ = self.glide.finish();
+            self.glide_by(-self.scroll);
             return self.set_focus(None);
         }
         self.arrange()
@@ -383,6 +408,9 @@ impl Shelves {
         let (size, header) = self.room;
         let top = row.label_top - header;
         let bottom = row.base + plan::BOARD + plan::BOARD_SHADOW + 12.0 - size.height;
+        // What is left of the last movement went somewhere else: letters typed
+        // in a row would add up.
+        let _ = self.glide.finish();
         if self.scroll > top {
             self.glide_by(top - self.scroll);
         } else if self.scroll < bottom {
@@ -571,10 +599,14 @@ impl Shelves {
     /// What is at a point of the window.
     fn target_at(&self, point: Point) -> Option<Target> {
         let (size, header) = self.room;
-        if point.y < header - 12.0 || point.y > size.height {
+        if point.y < header - HEADER_EDGE || point.y > size.height {
             return None;
         }
         let point = Point::new(point.x, point.y + self.scroll);
+        let mut links = self.plan.foot.iter().filter(|item| item.is_link());
+        if let Some(link) = links.find(|link| link.bounds.expand(3.0).contains(point)) {
+            return Some(Target::Foot(link.kind));
+        }
         let row = self
             .plan
             .rows
@@ -596,7 +628,7 @@ impl Shelves {
                     book: standing.id,
                 }));
             }
-            let label = draw::label_bounds(row, run);
+            let label = draw::label_bounds(row, run, self.plan.unit);
             if let Shelf::Series(folder) = &run.shelf
                 && self.opened.is_none()
                 && label.contains(point)

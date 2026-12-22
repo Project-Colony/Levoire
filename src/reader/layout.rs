@@ -383,6 +383,13 @@ impl Reading {
         }
     }
 
+    /// Remembers a place left before the book was opened here.
+    pub fn came_from(&mut self, position: Position) {
+        if position != self.position {
+            self.left_places.push(position);
+        }
+    }
+
     /// Returns to the place left by the last jump. False when there is none.
     pub fn return_back(&mut self) -> bool {
         let place = self.left_places.pop();

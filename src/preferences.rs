@@ -4,13 +4,13 @@ use crate::app::Message;
 use crate::i18n::{self, Locale, t, t_with};
 use crate::library::{Library, Places};
 use crate::tab_order::tab_order;
-use crate::{NAME, buttons, logging};
+use crate::{NAME, buttons, logging, wording};
 use colony_ui::preferences::StandardPreferences;
 use colony_ui::theme::Palette;
 use colony_ui::widgets::{self, ABOUT_CATEGORY, PreferencesView, STANDARD_CATEGORIES};
 use colony_ui::{Typography, paths};
-use iced::widget::{Column, column, row, text};
-use iced::{Center, Element, Fill};
+use iced::widget::{Column, column, container, row, space, text};
+use iced::{Center, Element, Fill, Padding};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
@@ -149,7 +149,8 @@ pub fn save(path: &Path, prefs: &Prefs) -> io::Result<()> {
 }
 
 /// The Preferences page: General (with Language), Appearance and
-/// Accessibility from the Colony kit, then Library, Shortcuts and About.
+/// Accessibility from the Colony kit, then Library, Shortcuts and About. In a
+/// narrow window, the categories are in a list above the content.
 pub fn page<'a>(
     typo: &Typography,
     prefs: &Prefs,
@@ -157,6 +158,7 @@ pub fn page<'a>(
     expanded: &HashSet<String>,
     category: usize,
     file: Option<&Path>,
+    is_narrow: bool,
 ) -> Element<'a, Message> {
     let kit = PreferencesView::new(
         *typo,
@@ -178,7 +180,7 @@ pub fn page<'a>(
         1 => kit.appearance().into(),
         2 => kit.accessibility().into(),
         LIBRARY => library_category(typo, prefs, library).into(),
-        SHORTCUTS => shortcuts(typo).into(),
+        SHORTCUTS => shortcuts(typo, is_narrow).into(),
         _ => about(typo, file).into(),
     };
 
@@ -188,12 +190,19 @@ pub fn page<'a>(
         t(ABOUT_CATEGORY),
     ]);
 
-    widgets::preferences_page(
-        typo,
-        widgets::category_list(typo, labels, category, Message::Category),
-        tab_order(content).on_hidden(Message::ScrollPreferences),
-        Message::TogglePreferences,
-    )
+    let (categories, content): (Element<'a, Message>, Element<'a, Message>) = if is_narrow {
+        let options = labels.map(String::from).enumerate();
+        let list = widgets::dropdown(typo, options, &category, Message::Category);
+        let content = column![list, content].spacing(18);
+        (space().into(), content.into())
+    } else {
+        let list = widgets::category_list(typo, labels, category, Message::Category);
+        (list, content)
+    };
+    // The line around a button in focus is cut at the edge of what scrolls.
+    let content = container(tab_order(content).on_hidden(Message::ScrollPreferences))
+        .padding(Padding::from([5, 0]).left(5));
+    widgets::preferences_page(typo, categories, content, Message::TogglePreferences)
 }
 
 fn language_section<'a>(
@@ -267,6 +276,16 @@ fn library_category<'a>(
         row![name, remove].spacing(12).align_y(Center).into()
     });
     let folders = Column::with_children(folders).spacing(8);
+    // Enough to find where the trouble is.
+    let refused = library
+        .unreadable
+        .iter()
+        .take(12)
+        .map(|path| quiet(&path.display().to_string()).into());
+    let refused = (!library.unreadable.is_empty()).then(|| {
+        let words = wording::counted("unreadable_places", library.unreadable.len());
+        column![quiet(&words)].extend(refused).spacing(2)
+    });
 
     widgets::category_heading(
         typo,
@@ -276,6 +295,7 @@ fn library_category<'a>(
     .push(title(typo, "preferences_folders"))
     .push(quiet(t("preferences_folders_desc")))
     .push(folders)
+    .push(refused)
     .push(
         row![
             buttons::primary(typo, t("preferences_folder_add"), Message::PickFolder),
@@ -285,7 +305,7 @@ fn library_category<'a>(
         .wrap()
         .vertical_spacing(8),
     )
-    .push(iced::widget::space().height(12))
+    .push(space().height(12))
     .push(title(typo, "preferences_covers"))
     .push(quiet(t("preferences_covers_desc")))
     .push(buttons::secondary(
@@ -302,6 +322,8 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
         "keys_shelves",
         &[
             ("key_arrows", "keys_walk"),
+            ("key_ctrl_ends", "keys_shelf_ends"),
+            ("key_pages", "keys_scroll"),
             ("key_enter", "keys_open"),
             ("key_menu", "keys_sheet"),
             ("key_ctrl_enter", "keys_series"),
@@ -314,6 +336,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
         "keys_book",
         &[
             ("key_space", "keys_step"),
+            ("key_pages", "keys_screen"),
             ("key_left_right", "keys_turn"),
             ("key_up_down", "keys_line"),
             ("key_home_end", "keys_ends"),
@@ -322,11 +345,13 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("key_w", "keys_fit"),
             ("key_d", "keys_direction"),
             ("key_zoom", "keys_zoom"),
+            ("key_f", "keys_fullscreen"),
             ("key_g", "keys_go_to"),
             ("key_backspace", "keys_return"),
             ("key_ctrl_d", "keys_bookmark"),
             ("key_b", "keys_bookmarks"),
             ("key_tab", "keys_controls"),
+            ("key_r", "keys_retry"),
         ],
     ),
     (
@@ -342,7 +367,7 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
     ),
 ];
 
-fn shortcuts<'a>(typo: &Typography) -> Column<'a, Message> {
+fn shortcuts<'a>(typo: &Typography, is_narrow: bool) -> Column<'a, Message> {
     let mut page = widgets::category_heading(
         typo,
         t("preferences_cat_shortcuts"),
@@ -354,16 +379,21 @@ fn shortcuts<'a>(typo: &Typography) -> Column<'a, Message> {
             let key = text(t(key))
                 .size(typo.sz(13))
                 .font(typo.bold)
-                .color(Palette::TEXT_PRIMARY())
-                .width(170.0 * typo.scale);
+                .color(Palette::TEXT_PRIMARY());
             let effect = text(t(effect))
                 .size(typo.sz(13))
                 .font(typo.regular)
                 .color(Palette::TEXT_SECONDARY())
                 .width(Fill);
-            page = page.push(row![key, effect].spacing(12));
+            page = page.push(if is_narrow {
+                Element::from(column![key, effect].spacing(2))
+            } else {
+                row![key.width(170.0 * typo.scale), effect]
+                    .spacing(12)
+                    .into()
+            });
         }
-        page = page.push(iced::widget::space().height(8));
+        page = page.push(space().height(8));
     }
     page
 }

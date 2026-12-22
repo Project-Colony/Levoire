@@ -1,12 +1,13 @@
 //! How the books are named and described in the window.
 
 use crate::i18n::{t, t_with};
-use crate::library::{Book, Kind, Presence, Series};
+use crate::library::{Book, Kind, Library, Presence, Series};
 use colony_ui::Typography;
 use colony_ui::fonts::is_dyslexia_font;
 use iced::advanced::graphics::text::Paragraph;
 use iced::advanced::text::{self, Paragraph as _};
 use iced::{Font, Pixels, Size};
+use std::io;
 
 /// For a cover: "Ch. 12", "Vol. 3", or the title of a book without a number.
 pub fn short_name(book: &Book) -> String {
@@ -87,6 +88,17 @@ pub fn counted(key: &str, count: usize) -> String {
     }
 }
 
+/// Why the system refused something, in the active language when it is one of
+/// the usual reasons.
+pub fn reason(error: &io::Error) -> String {
+    use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
+    match error.kind() {
+        StorageFull => t("reason_disk_full").to_string(),
+        PermissionDenied | ReadOnlyFilesystem => t("reason_refused").to_string(),
+        _ => error.to_string(),
+    }
+}
+
 /// How far the reader is, or why the book cannot be read.
 pub fn state(book: &Book) -> String {
     match (book.presence, &book.problem) {
@@ -123,18 +135,25 @@ pub fn typography() -> Typography {
 }
 
 pub fn width(content: &str, size: f32, font: Font) -> f32 {
+    paragraph(content, size, font, Size::INFINITE).min_width()
+}
+
+fn paragraph(content: &str, size: f32, font: Font, bounds: Size) -> Paragraph {
     Paragraph::with_text(text::Text {
         content,
-        bounds: Size::INFINITE,
+        bounds,
         size: Pixels(size),
         line_height: text::LineHeight::default(),
         font,
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
-        wrapping: text::Wrapping::None,
+        wrapping: if bounds == Size::INFINITE {
+            text::Wrapping::None
+        } else {
+            text::Wrapping::WordOrGlyph
+        },
     })
-    .min_width()
 }
 
 /// `content` on one line, cut with "…" when it is wider than `room`.
@@ -161,6 +180,65 @@ pub fn fitted(content: &str, size: f32, font: Font, room: f32) -> String {
     if fits == 0 { String::new() } else { cut(fits) }
 }
 
+/// `content` cut into lines no wider than `room`, between words when it can be.
+/// The last of `most` lines ends with "…" when there was more.
+pub fn lines(content: &str, size: f32, font: Font, room: f32, most: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = content.trim();
+    while !rest.is_empty() {
+        if lines.len() + 1 == most || width(rest, size, font) <= room {
+            lines.push(fitted(rest, size, font, room));
+            break;
+        }
+        let ends: Vec<usize> = rest
+            .char_indices()
+            .map(|(start, letter)| start + letter.len_utf8())
+            .collect();
+        let fitting = ends.partition_point(|end| width(&rest[..*end], size, font) <= room);
+        let end = ends[fitting.saturating_sub(1)];
+        let is_between_words = rest[end..].starts_with(' ');
+        let cut = match rest[..end].rfind(' ') {
+            Some(space) if !is_between_words => space,
+            _ => end,
+        };
+        lines.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    lines
+}
+
+/// The size that `content` takes when it goes to the next line at `room`.
+pub fn size_in(content: &str, size: f32, font: Font, room: f32) -> Size {
+    paragraph(content, size, font, Size::new(room, 10_000.0)).min_bounds()
+}
+
+/// The folders and files that the system does not let Levoire read, a line for
+/// each reason.
+pub fn troubles(library: &Library) -> Vec<String> {
+    let away = library.folders.iter().filter(|folder| !folder.available);
+    let mut lines: Vec<String> = away
+        .map(|folder| {
+            let name = folder.path.file_name().unwrap_or(folder.path.as_os_str());
+            t_with("folder_away", &[("folder", &name.to_string_lossy())])
+        })
+        .collect();
+    if !library.unreadable.is_empty() {
+        lines.push(counted("unreadable_places", library.unreadable.len()));
+    }
+    lines
+}
+
+/// How many files of the library are in a format that Levoire does not read.
+pub fn other_formats(library: &Library) -> Option<String> {
+    let others: usize = library.others.values().sum();
+    let names: Vec<String> = library
+        .others
+        .keys()
+        .map(|name| name.to_uppercase())
+        .collect();
+    (others > 0).then(|| counted("other_formats", others).replace("{formats}", &names.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +257,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_goes_on_the_next_line() {
+        let font = colony_ui::ui_font();
+        let room = width("The very long", 12.0, font);
+        let lines = |content, most| lines(content, 12.0, font, room, most);
+        assert_eq!(
+            lines("The very long story of a name", 9),
+            ["The very long", "story of a", "name"]
+        );
+        let two = lines("The very long story of a name", 2);
+        assert!(two.len() == 2 && two[1].ends_with('…'), "{two:?}");
+        assert_eq!(lines("Donaudampfschiff", 2).concat(), "Donaudampfschiff");
+        assert!(lines("  ", 2).is_empty());
+    }
+
+    #[test]
     fn every_counted_string_has_its_two_forms() {
         for key in [
             "count_chapters",
@@ -190,6 +283,7 @@ mod tests {
             "other_formats",
             "unreadable_places",
             "action_all_before",
+            "found_new",
         ] {
             assert_ne!(counted(key, 1), format!("{key}_one"));
             assert!(counted(key, 80).contains("80"), "{key}");

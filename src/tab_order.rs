@@ -17,6 +17,8 @@ pub struct TabOrder<'a, Message> {
     content: Element<'a, Message>,
     /// Called with how far to scroll to show the button in focus.
     on_hidden: Option<fn(f32) -> Message>,
+    /// Called when a button takes the keyboard, or gives it back.
+    on_focus: Option<fn(bool) -> Message>,
 }
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ pub fn tab_order<'a, Message>(content: impl Into<Element<'a, Message>>) -> TabOr
     TabOrder {
         content: content.into(),
         on_hidden: None,
+        on_focus: None,
     }
 }
 
@@ -37,6 +40,23 @@ impl<Message> TabOrder<'_, Message> {
     pub fn on_hidden(mut self, message: fn(f32) -> Message) -> Self {
         self.on_hidden = Some(message);
         self
+    }
+
+    /// For what shows a focus of its own.
+    pub fn on_focus(mut self, message: fn(bool) -> Message) -> Self {
+        self.on_focus = Some(message);
+        self
+    }
+
+    fn give_focus(&self, tree: &mut Tree, to: Option<Rectangle>, shell: &mut Shell<'_, Message>) {
+        let focused = &mut tree.state.downcast_mut::<State>().focused;
+        if focused.is_some() != to.is_some()
+            && let Some(message) = self.on_focus
+        {
+            shell.publish(message(to.is_some()));
+        }
+        *focused = to;
+        shell.request_redraw();
     }
 
     /// The buttons, in the order they are drawn in.
@@ -188,9 +208,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
         let focused = tree.state.downcast_ref::<State>().focused;
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                let go = |tree: &mut Tree, to| {
-                    tree.state.downcast_mut::<State>().focused = to;
-                };
                 match (key, focused) {
                     (Key::Named(Named::Tab), _) if !modifiers.command() => {
                         let buttons = self.buttons(tree, layout, viewport, renderer);
@@ -198,7 +215,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
                             return;
                         }
                         let next = next(&buttons, focused, modifiers.shift());
-                        go(tree, next);
+                        self.give_focus(tree, next, shell);
                         if let (Some(message), Some(next)) = (self.on_hidden, next) {
                             let distance = distance_to_show(next, *viewport);
                             if distance != 0.0 {
@@ -206,7 +223,6 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
                             }
                         }
                         shell.capture_event();
-                        shell.request_redraw();
                     }
                     (Key::Named(Named::Enter | Named::Space), Some(on)) => {
                         let events = [
@@ -248,8 +264,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
                         ),
                         Some(_),
                     ) => {
-                        go(tree, None);
-                        shell.request_redraw();
+                        self.give_focus(tree, None, shell);
                     }
                     _ => {}
                 }
@@ -259,8 +274,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
             | Event::Mouse(mouse::Event::ButtonPressed(_))
                 if focused.is_some() =>
             {
-                tree.state.downcast_mut::<State>().focused = None;
-                shell.request_redraw();
+                self.give_focus(tree, None, shell);
             }
             _ => {}
         }
@@ -306,7 +320,20 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
         );
         if let Some(focused) = tree.state.downcast_ref::<State>().focused {
             renderer.with_layer(*viewport, |renderer| {
-                renderer.fill_quad(focus_ring(focused), Color::TRANSPARENT);
+                // Two lines: one of them shows on any color, that of a
+                // selected button included.
+                for (color, further, radius) in [
+                    (Palette::BG_PRIMARY(), 0.0, 9.0),
+                    (Palette::TEXT_PRIMARY(), 2.0, 11.0),
+                ] {
+                    let mut ring = focus_ring(focused.expand(further));
+                    ring.border = Border {
+                        color,
+                        width: 2.0,
+                        radius: radius.into(),
+                    };
+                    renderer.fill_quad(ring, Color::TRANSPARENT);
+                }
             });
         }
     }

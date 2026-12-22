@@ -4,9 +4,10 @@
 //! text, whatever the order they are given in. What goes over a cover is in a
 //! layer of its own.
 
+use super::foot;
 use super::plan::{
-    BOARD, BOARD_MARGIN, BOARD_SHADOW, RIBBON_ABOVE, Row, Run, Standing, cover_words_size,
-    words_size,
+    AFTER_NUMBER, BOARD, BOARD_MARGIN, BOARD_SHADOW, FIRST_BOOK, RIBBON_ABOVE, Row, Run,
+    SERIES_ON_COVER, SPINE_FOOT, Standing, UPRIGHT_LINE, Words, cover_words_size, words_size,
 };
 use super::{Message, Shelf, Shelves, Spot, Target};
 use crate::i18n::t;
@@ -39,25 +40,33 @@ const ONE_LINE: Size = Size::new(10_000.0, 1_000.0);
 /// How far a book comes out of its row.
 pub const RISE_BY: f32 = 8.0;
 const LABEL: u16 = 13;
+/// How much of the space above the first shelf the header leaves free.
+pub const HEADER_EDGE: f32 = 12.0;
+/// The height of a line on a cover, next to the size of its letters.
+const LINE: f32 = 1.25;
 /// The wood of the boards, the same whatever the theme, but darker at night.
 const WOOD: Color = Color::from_rgb8(0xa9, 0x84, 0x5d);
 const WOOD_AT_NIGHT: Color = Color::from_rgb8(0x76, 0x5a, 0x3e);
 const ARROW: Size = Size::new(18.0, 44.0);
+/// The line that shows how far down the shelves are.
+const SCROLLBAR: f32 = 4.0;
+/// How far a card is from what is in it.
+const CARD_PADDING: f32 = 10.0;
 
-/// The shelves, over the whole place they are given, with lines of words under
-/// the last one.
+/// The shelves, over the whole place they are given. `has_keyboard` is false
+/// while a button has it.
 pub fn shelves<'a, M: 'a>(
     shelves: &'a Shelves,
     typo: Typography,
     now: Instant,
-    foot: Vec<String>,
+    has_keyboard: bool,
     message: fn(Message) -> M,
 ) -> Element<'a, M> {
     Element::new(ShelfView {
         shelves,
         typo,
         now,
-        foot,
+        has_keyboard,
         message,
     })
 }
@@ -66,17 +75,18 @@ struct ShelfView<'a, M> {
     shelves: &'a Shelves,
     typo: Typography,
     now: Instant,
-    foot: Vec<String>,
+    has_keyboard: bool,
     message: fn(Message) -> M,
 }
 
 /// The name above a run, which is a button for a series.
-pub fn label_bounds(row: &Row, run: &Run) -> Rectangle {
+pub fn label_bounds(row: &Row, run: &Run, unit: f32) -> Rectangle {
     let height = colony_ui::sz(LABEL) * 1.3;
     // The letters of the interface font are 0.6 wide.
     let width = run.label.chars().count() as f32 * colony_ui::sz(LABEL) * 0.62;
     Rectangle::new(
-        Point::new(run.x - 14.0, row.label_top),
+        // The first ones line up with the name of the program.
+        Point::new(run.x - FIRST_BOOK * unit + 2.0, row.label_top),
         Size::new(width, height),
     )
 }
@@ -251,8 +261,24 @@ impl Painter<'_> {
 
     fn row(&self, renderer: &mut Renderer, row: &Row) {
         self.board(renderer, row.base);
+        let is_first = std::ptr::eq(row, &self.shelves.plan.rows[0]);
+        if is_first && self.shelves.finds_nothing() {
+            self.words(
+                renderer,
+                t("search_nothing").to_string(),
+                Point::new(BOARD_MARGIN + 2.0, row.label_top) + self.offset,
+                (
+                    self.typo.sz(LABEL),
+                    self.typo.regular,
+                    Palette::TEXT_PRIMARY(),
+                ),
+                (text::Alignment::Left, ONE_LINE),
+            );
+        }
         for run in &row.runs {
-            self.label(renderer, row, run);
+            if !is_first || !self.shelves.finds_nothing() {
+                self.label(renderer, row, run);
+            }
             for standing in run.books.iter().filter(|standing| !standing.facing) {
                 self.spine(renderer, run, standing);
             }
@@ -274,7 +300,7 @@ impl Painter<'_> {
             (&self.shelves.hover, name),
             (Some(Target::Name(hovered)), Some(name)) if hovered == name
         );
-        let bounds = label_bounds(row, run) + self.offset;
+        let bounds = label_bounds(row, run, self.unit()) + self.offset;
         let color = if is_hovered {
             Palette::TEXT_PRIMARY()
         } else {
@@ -376,12 +402,16 @@ impl Painter<'_> {
             };
             renderer.fill_quad(plain(band, 0.0), line(0.4));
         }
-        if !is_full && progress.is_under_way() {
+        if progress.is_under_way()
+            && let Words::Spine { free, .. } = &standing.words
+        {
+            // It stays above the words, whatever is read.
+            let room = free - 4.0 * unit;
             let ribbon = Rectangle {
                 x: (bounds.x + bounds.width - 7.0 * unit).round(),
                 y: bounds.y - 3.0 * unit,
                 width: (3.0 * unit).round(),
-                height: 3.0 * unit + (bounds.height * progress.share as f32).max(10.0 * unit),
+                height: 3.0 * unit + (room * progress.share as f32).max(6.0 * unit),
             };
             renderer.fill_quad(plain(ribbon, 0.0), Palette::ERROR_LIGHT());
         }
@@ -458,26 +488,34 @@ impl Painter<'_> {
             shaping: text::Shaping::Advanced,
             ..canvas::Text::default()
         };
-        let foot = bounds.y + bounds.height - 25.0 * unit;
-
-        if is_upright(&standing.words) {
-            let room = bounds.height - 46.0 * unit;
-            let fitting = (room / (size * 1.1)) as usize;
-            for (index, letter) in standing.words.chars().take(fitting).enumerate() {
-                let y = bounds.y + 20.0 * unit + (index as f32 + 0.5) * size * 1.1;
-                frame.fill_text(canvas::Text {
-                    position: Point::new(bounds.center_x(), y),
-                    align_x: text::Alignment::Center,
-                    ..words(letter.to_string())
-                });
-            }
+        let Words::Spine { number, title, .. } = &standing.words else {
+            return;
+        };
+        let mut foot = bounds.y + bounds.height - SPINE_FOOT * unit;
+        let on_its_side = |frame: &mut canvas::Frame, foot: f32, content: &str| {
+            frame.with_save(|frame| {
+                frame.translate(Vector::new(bounds.center_x(), foot));
+                frame.rotate(Radians(-FRAC_PI_2));
+                frame.fill_text(words(content.to_string()));
+            });
+        };
+        if !number.is_empty() {
+            on_its_side(frame, foot, number);
+            foot -= wording::width(number, size, self.typo.regular) + AFTER_NUMBER * unit;
+        }
+        if !is_upright(title) {
+            on_its_side(frame, foot, title);
             return;
         }
-        frame.with_save(|frame| {
-            frame.translate(Vector::new(bounds.center_x(), foot));
-            frame.rotate(Radians(-FRAC_PI_2));
-            frame.fill_text(words(standing.words.clone()));
-        });
+        let line = size * UPRIGHT_LINE;
+        let top = foot - title.chars().count() as f32 * line;
+        for (index, letter) in title.chars().enumerate() {
+            frame.fill_text(canvas::Text {
+                position: Point::new(bounds.center_x(), top + (index as f32 + 0.5) * line),
+                align_x: text::Alignment::Center,
+                ..words(letter.to_string())
+            });
+        }
     }
 
     fn cover(&self, renderer: &mut Renderer, run: &Run, standing: &Standing) {
@@ -499,7 +537,27 @@ impl Painter<'_> {
             .cover
             .as_deref()
             .and_then(|path| self.shelves.cover(path));
-        let has_picture = picture.is_some() && !left_out;
+        let Words::Cover {
+            series,
+            book: words,
+        } = &standing.words
+        else {
+            return;
+        };
+        let size = cover_words_size(unit, self.typo.scale);
+        let lines = [
+            (series, size * SERIES_ON_COVER, self.typo.regular),
+            (words, size, self.typo.bold),
+        ];
+        let words_height: f32 = lines
+            .iter()
+            .map(|(lines, size, _)| lines.len() as f32 * size * LINE)
+            .sum();
+        let plate = Rectangle {
+            y: bounds.y + bounds.height - words_height - 11.0 * unit,
+            height: words_height + 11.0 * unit,
+            ..bounds
+        };
         match picture {
             Some(picture) if !left_out => {
                 let opacity = if is_here { 1.0 } else { 0.35 };
@@ -507,7 +565,8 @@ impl Painter<'_> {
             }
             _ => {
                 renderer.fill_quad(plain(bounds, radius), full);
-                self.blank_cover(renderer, bounds);
+                let above = Size::new(bounds.width, bounds.height - plate.height);
+                self.blank_cover(renderer, Rectangle::new(bounds.position(), above));
             }
         }
         if left_out {
@@ -515,19 +574,12 @@ impl Painter<'_> {
         }
 
         renderer.with_layer(self.bounds, |renderer| {
-            // The words stay legible on any picture.
-            if has_picture {
-                let shade = Gradient::Linear(
-                    Linear::new(Radians(PI))
-                        .add_stop(0.0, Color::from_rgba(0.0, 0.0, 0.0, 0.72))
-                        .add_stop(1.0, Color::TRANSPARENT),
-                );
-                let top = Rectangle {
-                    height: bounds.height * 0.42,
-                    ..bounds
-                };
-                renderer.fill_quad(plain(top, Radius::default().top(radius)), shade);
-            }
+            // The words stay legible on any picture, and leave its own title,
+            // which is most often at the top.
+            renderer.fill_quad(
+                plain(plate, Radius::default().bottom(radius)),
+                Color::from_rgba(0.0, 0.0, 0.0, 0.74),
+            );
             let hinge = Rectangle {
                 width: 6.0 * unit,
                 ..bounds
@@ -536,27 +588,29 @@ impl Painter<'_> {
                 plain(hinge, Radius::default().left(radius)),
                 Color::from_rgba(0.0, 0.0, 0.0, 0.2),
             );
-            let size = cover_words_size(unit, self.typo.scale);
-            // In the middle, or as near as the ribbon allows.
-            let half = wording::width(&standing.words, size, self.typo.bold) / 2.0;
-            let furthest = bounds.x + bounds.width - 23.0 * unit - half;
-            self.words(
-                renderer,
-                standing.words.clone(),
-                Point::new(
-                    (bounds.center_x() + 3.0 * unit).min(furthest),
-                    bounds.y + bounds.height * 0.17 - size * 1.02,
-                ),
-                (size, self.typo.bold, Color::WHITE),
-                (text::Alignment::Center, ONE_LINE),
-            );
+            let mut at = Point::new(bounds.center_x() + 2.0 * unit, plate.y + 5.0 * unit);
+            for (lines, size, font) in lines {
+                for line in lines {
+                    self.words(
+                        renderer,
+                        line.clone(),
+                        at,
+                        (size, font, Color::WHITE),
+                        (text::Alignment::Center, ONE_LINE),
+                    );
+                    at.y += size * LINE;
+                }
+            }
             if book.progress.opened.is_some() && book.progress.share < 1.0 {
-                self.ribbon(renderer, bounds, book.progress.share as f32);
+                let free = Size::new(bounds.width, bounds.height - plate.height);
+                let above = Rectangle::new(bounds.position(), free);
+                self.ribbon(renderer, above, book.progress.share as f32);
             }
         });
     }
 
-    /// The ribbon hangs as low as the reader has come.
+    /// The ribbon hangs as low as the reader has come, on the part of the cover
+    /// above the words.
     fn ribbon(&self, renderer: &mut Renderer, cover: Rectangle, share: f32) {
         let unit = self.unit();
         let above = RIBBON_ABOVE * unit;
@@ -565,7 +619,7 @@ impl Painter<'_> {
             x: (cover.x + cover.width - 22.0 * unit).round(),
             y: cover.y - above,
             width: 12.0 * unit,
-            height: above + shortest + share * (cover.height - shortest - 10.0 * unit),
+            height: above + shortest + share * (cover.height - shortest - 4.0 * unit).max(0.0),
         };
         renderer.fill_quad(plain(ribbon, 0.0), Palette::ERROR_LIGHT());
     }
@@ -611,34 +665,52 @@ impl Painter<'_> {
                 .and_then(|path| self.shelves.cover(path))
         };
 
-        let padding = 10.0;
         let cover = if picture.is_some() {
             Size::new(77.0, 110.0)
         } else {
             Size::ZERO
         };
-        let words = (190.0 * self.typo.scale).min(self.bounds.width - cover.width - 60.0);
         let text_x = if picture.is_some() {
-            cover.width + padding
+            cover.width + CARD_PADDING
         } else {
             0.0
         };
+        let room = (230.0 * self.typo.scale).min(self.bounds.width - cover.width - 60.0);
         let (title, line) = (self.typo.sz(13), self.typo.sz(12));
-        let lines = |content: &str, size: f32, font: Font| {
-            (wording::width(content, size, font) / words)
-                .ceil()
-                .max(1.0)
-        };
         let name = wording::full_name(Some(series), book);
         // A name can have a hundred letters.
-        let name = wording::fitted(&name, title, self.typo.bold, words * 2.6);
-        let title_height = lines(&name, title, self.typo.bold).min(3.0) * title * 1.3;
-        let state = wording::state(book);
-        let state_height = (lines(&state, line, self.typo.regular) + 0.3).ceil() * line * 1.3;
-        let text_height = title_height + 6.0 + state_height + line * 1.3;
+        let name = wording::fitted(&name, title, self.typo.bold, room * 2.6);
+        let quiet = Palette::TEXT_MUTED();
+        let state = if book.problem.is_some() {
+            Palette::WARNING()
+        } else {
+            quiet
+        };
+        let pages = book
+            .pages
+            .map(|pages| (wording::counted("count_pages", pages), quiet));
+        let hint = (t("card_hint").to_string(), quiet);
+        let lines: Vec<_> = [(name, title, self.typo.bold, Palette::TEXT_PRIMARY())]
+            .into_iter()
+            .chain(
+                [Some((wording::state(book), state)), pages, Some(hint)]
+                    .into_iter()
+                    .flatten()
+                    .map(|(words, color)| (words, line, self.typo.regular, color)),
+            )
+            .map(|(words, size, font, color)| {
+                let taken = wording::size_in(&words, size, font, room);
+                (words, (size, font, color), taken)
+            })
+            .collect();
+        // As wide as its longest line, with a pixel for the rounding.
+        let widest = lines.iter().map(|(.., taken)| taken.width);
+        let words = widest.fold(0.0, f32::max).ceil() + 1.0;
+        let between = 4.0;
+        let height: f32 = lines.iter().map(|(.., taken)| taken.height + between).sum();
         let size = Size::new(
-            text_x + words + 2.0 * padding,
-            cover.height.max(text_height) + 2.0 * padding,
+            text_x + words + 2.0 * CARD_PADDING,
+            cover.height.max(height - between) + 2.0 * CARD_PADDING,
         );
 
         // Above the book, or under its shelf when there is no room.
@@ -675,42 +747,20 @@ impl Painter<'_> {
                 },
                 faded(Palette::BG_CARD()),
             );
+            let mut at = bounds.position() + Vector::new(CARD_PADDING, CARD_PADDING);
             if let Some(picture) = picture {
-                let place =
-                    Rectangle::new(Point::new(bounds.x + padding, bounds.y + padding), cover);
-                draw_cover(renderer, picture, place, 3.0, shown);
+                draw_cover(renderer, picture, Rectangle::new(at, cover), 3.0, shown);
             }
-            let mut at = Point::new(bounds.x + padding + text_x, bounds.y + padding);
-            let area = |height: f32| (text::Alignment::Left, Size::new(words, height));
-            self.words(
-                renderer,
-                name,
-                at,
-                (title, self.typo.bold, faded(Palette::TEXT_PRIMARY())),
-                area(title_height),
-            );
-            at.y += title_height + 6.0;
-            let color = if book.problem.is_some() {
-                Palette::WARNING()
-            } else {
-                Palette::TEXT_MUTED()
-            };
-            self.words(
-                renderer,
-                state,
-                at,
-                (line, self.typo.regular, faded(color)),
-                area(state_height),
-            );
-            if let Some(pages) = book.pages {
-                at.y += state_height;
+            at.x += text_x;
+            for (content, (size, font, color), taken) in lines {
                 self.words(
                     renderer,
-                    wording::counted("count_pages", pages),
+                    content,
                     at,
-                    (line, self.typo.regular, faded(Palette::TEXT_DIM())),
-                    area(line * 1.3),
+                    (size, font, faded(color)),
+                    (text::Alignment::Left, Size::new(room, taken.height + size)),
                 );
+                at.y += taken.height + between;
             }
         });
     }
@@ -844,9 +894,12 @@ impl<M> Widget<M, iced::Theme, Renderer> for ShelfView<'_, M> {
                     painter.row(renderer, row);
                 }
             }
-            painter.empty_boards(renderer);
-            painter.foot(renderer, &self.foot);
+            if let Some(base) = shelves.plan.empty_board {
+                painter.board(renderer, base);
+            }
+            painter.foot(renderer);
             if let Some(focus) = shelves.focus()
+                && self.has_keyboard
                 && let Some((_, run, standing)) = shelves.plan.find(&focus.shelf, focus.book)
             {
                 let place = painter.place(run, standing, false);
@@ -857,43 +910,96 @@ impl<M> Widget<M, iced::Theme, Renderer> for ShelfView<'_, M> {
                 });
             }
             painter.card(renderer);
+            painter.edges(renderer);
         });
     }
 }
 
 impl Painter<'_> {
-    fn foot(&self, renderer: &mut Renderer, lines: &[String]) {
-        let size = self.typo.sz(12);
-        let room = self.bounds.width - 60.0;
-        for (index, line) in lines.iter().enumerate() {
-            let y = self.shelves.plan.foot + 4.0 + index as f32 * size * 1.45;
+    fn foot(&self, renderer: &mut Renderer) {
+        let size = foot::text_size(&self.typo);
+        let shown = self.shelves.opened();
+        let series = self.shelves.library.series.iter();
+        let tones = Tones::new(
+            series
+                .filter(|series| match shown {
+                    Some(folder) => series.folder == folder,
+                    None => !series.is_alone(),
+                })
+                .find_map(|series| series.books.iter().find_map(|book| book.colour)),
+        );
+        for item in &self.shelves.plan.foot {
+            let mut bounds = item.bounds + self.offset;
+            let is_hovered = item.is_link() && self.shelves.hover == Some(Target::Foot(item.kind));
+            if let foot::Kind::Spine { read } = item.kind {
+                let (spine, after) = foot::sample(&self.typo);
+                let top = bounds.y + (size * 1.3 - spine.height) / 2.0;
+                let mut quad = plain(Rectangle::new(Point::new(bounds.x, top), spine), 1.0);
+                if !read {
+                    quad.border.width = 1.0;
+                    quad.border.color = tones.full;
+                }
+                renderer.fill_quad(quad, if read { tones.full } else { tones.pale });
+                bounds.x += spine.width + after;
+            }
+            let color = if is_hovered {
+                Palette::TEXT_PRIMARY()
+            } else {
+                Palette::TEXT_MUTED()
+            };
+            if item.is_link() {
+                let line = Rectangle {
+                    y: bounds.y + size * 1.3 + 1.0,
+                    height: 1.0,
+                    ..bounds
+                };
+                renderer.fill_quad(plain(line, 0.0), color);
+            }
             self.words(
                 renderer,
-                wording::fitted(line, size, self.typo.regular, room),
-                Point::new(self.bounds.x + 30.0, y + self.offset.y),
-                (size, self.typo.regular, Palette::TEXT_DIM()),
+                item.words.clone(),
+                bounds.position(),
+                (size, self.typo.regular, color),
                 (text::Alignment::Left, ONE_LINE),
             );
         }
     }
 
-    /// The furniture goes on under the last books.
-    fn empty_boards(&self, renderer: &mut Renderer) {
-        let unit = self.unit();
-        let pitch = 208.0 * unit;
-        let plan = &self.shelves.plan;
-        let first = plan
-            .rows
-            .last()
-            .map_or(plan.foot + 192.0 * unit, |row| row.base + pitch);
-        let mut base = first;
-        while base + self.offset.y < self.bounds.y + self.bounds.height {
-            // The words at the foot of the shelves come first.
-            if base + self.offset.y > self.bounds.y {
-                self.board(renderer, base);
-            }
-            base += pitch;
+    /// What says that there is more above and below.
+    fn edges(&self, renderer: &mut Renderer) {
+        let shelves = self.shelves;
+        let furthest = shelves.furthest();
+        if furthest <= 0.0 {
+            return;
         }
+        renderer.with_layer(self.bounds, |renderer| {
+            let header = shelves.room.1 - HEADER_EDGE;
+            if shelves.scroll > 0.0 {
+                let background = Palette::BG_PRIMARY();
+                let fade = Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, background)
+                        .add_stop(1.0, background.scale_alpha(0.0)),
+                );
+                let under = Rectangle {
+                    y: self.bounds.y + header,
+                    height: 16.0,
+                    ..self.bounds
+                };
+                renderer.fill_quad(plain(under, 0.0), fade);
+            }
+            let track = (self.bounds.height - header - 8.0).max(1.0);
+            let length =
+                (track * self.bounds.height / shelves.plan.height).clamp(24.0, track.max(24.0));
+            let bar = Rectangle {
+                x: self.bounds.x + self.bounds.width - SCROLLBAR - 6.0,
+                y: self.bounds.y + header + 4.0 + (track - length) * shelves.scroll / furthest,
+                width: SCROLLBAR,
+                height: length,
+            };
+            let color = Palette::TEXT_MUTED().scale_alpha(0.5);
+            renderer.fill_quad(plain(bar, SCROLLBAR / 2.0), color);
+        });
     }
 }
 
@@ -903,14 +1009,5 @@ pub fn wood() -> (Color, Color) {
         (WOOD, Color::from_rgba8(0, 0, 0, 0.133))
     } else {
         (WOOD_AT_NIGHT, Color::from_rgba8(0, 0, 0, 0.35))
-    }
-}
-
-/// What the dark colour means, for the words under the shelves.
-pub fn legend() -> &'static str {
-    if Palette::BG_PRIMARY().is_light() {
-        t("shelves_legend")
-    } else {
-        t("shelves_legend_night")
     }
 }

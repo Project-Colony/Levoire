@@ -12,7 +12,9 @@ pub use controls::view;
 
 use crate::archive::{Archive, BookError};
 use crate::i18n::{t, t_with};
-use crate::library::{Book, BookId, Bookmark, Command, Library, Place, Series, SeriesChoice};
+use crate::library::{
+    Book, BookId, Bookmark, BookmarkId, Command, Library, Place, Series, SeriesChoice,
+};
 use crate::motion::{Fade, Glide};
 use crate::picture::{PageError, PageSize};
 use crate::reader::{
@@ -37,8 +39,9 @@ const CONTROLS_STAY: Duration = Duration::from_millis(1_500);
 /// movement.
 const SAVE_AT_REST: Duration = Duration::from_secs(2);
 const SAVE_WHILE_MOVING: Duration = Duration::from_secs(5);
-/// How long a word about what was done stays.
+/// How long a word about what was done stays, and one with a button.
 const WORD_STAYS: Duration = Duration::from_secs(4);
+const BUTTON_STAYS: Duration = Duration::from_secs(9);
 /// A press of an arrow, as a share of the window.
 const ARROW: f32 = 0.12;
 /// The field of the panels, to give it the focus.
@@ -79,6 +82,7 @@ pub enum Action {
     ToggleMode,
     SetFit(Fit),
     ToggleFit,
+    SetDirection(Direction),
     ToggleDirection,
     Zoom(Zoom),
     GoTo(Position),
@@ -86,7 +90,9 @@ pub enum Action {
     Return,
     /// Adds a bookmark here, or removes the one that is here.
     ToggleBookmark,
-    RemoveBookmark(crate::library::BookmarkId),
+    RemoveBookmark(BookmarkId),
+    /// Takes back the removal of a bookmark.
+    PutBack(BookId, Bookmark),
     Show(Panel),
     ShowControls,
     Retry,
@@ -106,8 +112,13 @@ pub enum Zoom {
 pub enum Panel {
     /// Going to a page, with what is typed.
     GoTo(String),
-    /// The note of the bookmark just added.
-    Note(String),
+    /// The note of the bookmark just added. The reader can be in another
+    /// chapter by the time it is typed.
+    Note {
+        book: BookId,
+        bookmark: BookmarkId,
+        note: String,
+    },
     Bookmarks,
 }
 
@@ -121,6 +132,10 @@ pub struct Desk<'a> {
 pub struct Reader {
     book: Book,
     choice: SeriesChoice,
+    /// What the pages suggest, when the user chose no mode for the series.
+    guess: Option<Mode>,
+    /// The book was never opened before.
+    is_new: bool,
     stage: Stage,
     /// Whether it fills the window.
     whole: Fade,
@@ -141,7 +156,7 @@ pub struct Reader {
     /// Shown by a key: they wait for another one.
     controls_held: bool,
     panel: Option<Panel>,
-    word: Option<(String, Instant)>,
+    word: Option<Word>,
     /// At one end of the book: a second step opens the next one or the one
     /// before.
     offer: Option<bool>,
@@ -154,8 +169,22 @@ pub struct Reader {
     noting: bool,
 }
 
+/// Something said for a moment, with a button when there is something to do
+/// about it.
+struct Word {
+    text: String,
+    button: Option<(&'static str, Action)>,
+    since: Instant,
+}
+
 enum Stage {
-    Opening(Instant),
+    Opening {
+        since: Instant,
+        /// Where to open it. The library can say something else meanwhile.
+        at: Place,
+        /// The place left for that one, to return to.
+        left: Option<Position>,
+    },
     Open(Box<Open>),
     Failed(BookError),
 }
@@ -199,17 +228,25 @@ enum Drag {
 }
 
 impl Reader {
-    /// Opens a book, small beside the shelves or filling the window.
+    /// Opens a book, small beside the shelves: where the reader left it, or `at`
+    /// another place.
     pub fn open(
         book: Book,
         choice: SeriesChoice,
-        whole: bool,
+        at: Option<Place>,
         now: Instant,
     ) -> (Self, Task<Message>) {
+        let left = at.is_some() && book.progress.is_under_way();
         let reader = Self {
             choice,
-            stage: Stage::Opening(now),
-            whole: Fade::new(whole, OPENING),
+            guess: None,
+            is_new: book.progress.opened.is_none(),
+            stage: Stage::Opening {
+                since: now,
+                at: at.unwrap_or_else(|| book.progress.start()),
+                left: left.then_some(book.progress.place.position),
+            },
+            whole: Fade::new(false, OPENING),
             size: Size::ZERO,
             scale: 1.0,
             inset: 0.0,
@@ -251,6 +288,26 @@ impl Reader {
     /// The chapter offered at one end of the book, forward or not.
     pub fn offered(&self) -> Option<bool> {
         self.offer
+    }
+
+    /// Whether the end is reached and nothing comes after it: one step more goes
+    /// back to the shelves.
+    pub fn is_over(&self, library: &Library) -> bool {
+        self.offer == Some(true) && library.around(self.book.id, true).0.is_none()
+    }
+
+    pub fn has_failed(&self) -> bool {
+        matches!(self.stage, Stage::Failed(_))
+    }
+
+    /// Where the reader is, once the book is open.
+    pub fn position(&self) -> Option<Position> {
+        self.reading().map(Reading::position)
+    }
+
+    /// The mode chosen for the series, or the one guessed for this book.
+    fn mode(&self) -> Option<Mode> {
+        self.choice.mode.or(self.guess)
     }
 
     pub fn is_moving(&self, now: Instant) -> bool {
@@ -308,13 +365,25 @@ impl Reader {
         }
     }
 
-    pub fn set_bookmarks(&mut self, book: BookId, bookmarks: Vec<Bookmark>) -> Task<Message> {
+    /// `added` is the bookmark that was just made, if one was.
+    pub fn set_bookmarks(
+        &mut self,
+        book: BookId,
+        bookmarks: Vec<Bookmark>,
+        added: Option<BookmarkId>,
+    ) -> Task<Message> {
         if book != self.book.id {
             return Task::none();
         }
         self.bookmarks = bookmarks;
-        if std::mem::take(&mut self.noting) {
-            self.panel = Some(Panel::Note(String::new()));
+        if let Some(bookmark) = added
+            && std::mem::take(&mut self.noting)
+        {
+            self.panel = Some(Panel::Note {
+                book,
+                bookmark,
+                note: String::new(),
+            });
             return operation::focus(FIELD);
         }
         Task::none()
@@ -335,7 +404,7 @@ impl Reader {
         if self
             .word
             .as_ref()
-            .is_some_and(|(_, said)| since(*said) > WORD_STAYS)
+            .is_some_and(|word| since(word.since) > word.stays())
         {
             self.word = None;
         }
@@ -453,8 +522,12 @@ impl Reader {
         }
     }
 
-    pub fn say(&mut self, word: &str) {
-        self.word = Some((word.to_string(), Instant::now()));
+    fn say(&mut self, text: String, button: Option<(&'static str, Action)>, now: Instant) {
+        self.word = Some(Word {
+            text,
+            button,
+            since: now,
+        });
     }
 
     // Bookmarks.
@@ -473,14 +546,23 @@ impl Reader {
         })
     }
 
+    fn remove_bookmark(&mut self, id: BookmarkId, desk: &Desk<'_>) {
+        let Some(bookmark) = self.bookmarks.iter().find(|bookmark| bookmark.id == id) else {
+            return;
+        };
+        let back = Action::PutBack(self.book.id, bookmark.clone());
+        (desk.send)(Command::RemoveBookmark {
+            book: self.book.id,
+            bookmark: id,
+        });
+        let text = t("bookmark_removed").to_string();
+        self.say(text, Some(("undo", back)), desk.now);
+    }
+
     fn toggle_bookmark(&mut self, desk: &Desk<'_>) {
         if let Some(bookmark) = self.bookmark_here() {
-            (desk.send)(Command::RemoveBookmark {
-                book: self.book.id,
-                bookmark: bookmark.id,
-            });
+            self.remove_bookmark(bookmark.id, desk);
             self.panel = None;
-            self.say(t("bookmark_removed"));
             return;
         }
         let Stage::Open(open) = &self.stage else {
@@ -498,30 +580,12 @@ impl Reader {
         self.noting = true;
     }
 
-    /// Keeps the note typed for the bookmark added last.
-    fn keep_note(&self, note: &str, desk: &Desk<'_>) {
-        let note = note.trim();
-        let newest = self
-            .bookmarks
-            .iter()
-            .max_by_key(|bookmark| bookmark.created);
-        if let Some(bookmark) = newest
-            && !note.is_empty()
-        {
-            (desk.send)(Command::SetNote {
-                book: self.book.id,
-                bookmark: bookmark.id,
-                note: note.to_string(),
-            });
-        }
-    }
-
     // Everything together.
 
     pub fn update(&mut self, message: Message, desk: &Desk<'_>) -> Task<Message> {
         match message {
             Message::Opened(id, opened) => {
-                if id != self.book.id || !matches!(self.stage, Stage::Opening(_)) {
+                if id != self.book.id || !matches!(self.stage, Stage::Opening { .. }) {
                     return Task::none();
                 }
                 match opened {
@@ -594,17 +658,14 @@ impl Reader {
                 }
             }
             Message::Wheel(delta) => self.wheel(delta, desk),
-            Message::Press(at) => {
-                self.press(at, desk.now);
-                Task::none()
-            }
+            Message::Press(at) => self.press(at, desk),
             Message::Release => self.release(desk),
             Message::Typed(typed) => {
                 match &mut self.panel {
                     Some(Panel::GoTo(value)) => {
                         *value = typed.chars().filter(char::is_ascii_digit).take(6).collect();
                     }
-                    Some(Panel::Note(note)) => *note = typed.chars().take(300).collect(),
+                    Some(Panel::Note { note, .. }) => *note = typed.chars().take(300).collect(),
                     _ => {}
                 }
                 Task::none()
@@ -623,8 +684,19 @@ impl Reader {
                         desk,
                     )
                 }
-                Some(Panel::Note(note)) => {
-                    self.keep_note(&note, desk);
+                Some(Panel::Note {
+                    book,
+                    bookmark,
+                    note,
+                }) => {
+                    let note = note.trim().to_string();
+                    if !note.is_empty() {
+                        (desk.send)(Command::SetNote {
+                            book,
+                            bookmark,
+                            note,
+                        });
+                    }
                     Task::none()
                 }
                 _ => Task::none(),
@@ -674,28 +746,34 @@ impl Reader {
             },
             Action::Chapter(forward) => self.open_chapter(forward, desk),
             Action::SetMode(mode) => self.set_mode(mode, desk),
-            Action::ToggleMode => match self.reading().map(Reading::mode) {
-                Some(Mode::Page) => self.set_mode(Mode::Strip, desk),
-                Some(Mode::Strip) => self.set_mode(Mode::Page, desk),
-                None => Task::none(),
-            },
+            Action::ToggleMode => {
+                // It can come from the button of a word, which is of no use now.
+                self.word = None;
+                match self.reading().map(Reading::mode) {
+                    Some(Mode::Page) => self.set_mode(Mode::Strip, desk),
+                    Some(Mode::Strip) => self.set_mode(Mode::Page, desk),
+                    None => Task::none(),
+                }
+            }
             Action::SetFit(fit) => self.set_fit(fit, desk),
             Action::ToggleFit => match self.reading().map(Reading::fit) {
                 Some(Fit::Page) => self.set_fit(Fit::Width, desk),
                 Some(Fit::Width) => self.set_fit(Fit::Page, desk),
                 None => Task::none(),
             },
-            Action::ToggleDirection => {
-                let direction = match self.reading().map(Reading::direction) {
-                    Some(Direction::LeftToRight) => Direction::RightToLeft,
-                    _ => Direction::LeftToRight,
-                };
+            Action::SetDirection(direction) => {
                 self.choice.direction = Some(direction);
-                self.say(t(match direction {
-                    Direction::LeftToRight => "reading_left_to_right",
-                    Direction::RightToLeft => "reading_right_to_left",
-                }));
                 self.change(desk, move |reading| reading.set_direction(direction))
+            }
+            Action::ToggleDirection => {
+                let (direction, word) = match self.reading().map(Reading::direction) {
+                    Some(Direction::LeftToRight) => {
+                        (Direction::RightToLeft, "reading_right_to_left")
+                    }
+                    _ => (Direction::LeftToRight, "reading_left_to_right"),
+                };
+                self.say(t(word).to_string(), None, desk.now);
+                self.act(Action::SetDirection(direction), desk)
             }
             Action::Zoom(zoom) => {
                 let at = self.pointer.filter(|_| !self.controls.is_there());
@@ -706,6 +784,7 @@ impl Reader {
                 self.jump(position, desk)
             }
             Action::Return => {
+                self.word = None;
                 let _ = self.glide.finish();
                 let went = match &mut self.stage {
                     Stage::Open(open) => open.chapters.current_mut().return_back(),
@@ -722,10 +801,12 @@ impl Reader {
                 Task::none()
             }
             Action::RemoveBookmark(bookmark) => {
-                (desk.send)(Command::RemoveBookmark {
-                    book: self.book.id,
-                    bookmark,
-                });
+                self.remove_bookmark(bookmark, desk);
+                Task::none()
+            }
+            Action::PutBack(book, Bookmark { place, note, .. }) => {
+                self.word = None;
+                (desk.send)(Command::AddBookmark { book, place, note });
                 Task::none()
             }
             Action::Show(panel) => {
@@ -748,7 +829,7 @@ impl Reader {
                     open.pages.retry();
                     return self.load();
                 }
-                self.open_other(self.book.clone(), desk.now)
+                self.open_other(self.book.clone(), None, desk.now)
             }
             // The window does these before they come here.
             Action::Fullscreen | Action::Close => Task::none(),
@@ -769,11 +850,32 @@ impl Reader {
         false
     }
 
+    /// The chapter in the middle of the window, which is the one to name. The one
+    /// before can still be at the top.
+    fn chapter_in_the_middle(&self) -> (&Book, Which) {
+        if let Stage::Open(open) = &self.stage {
+            let which = open.chapters.in_the_middle();
+            if let Some(chapter) = open.chapter(which) {
+                return (&chapter.book, which);
+            }
+        }
+        (&self.book, Which::Current)
+    }
+
     /// The page in the middle of the window, counted from 1, and how many there
     /// are.
     fn page_numbers(&self) -> Option<(usize, usize)> {
-        let reading = self.reading()?;
-        Some((reading.current_page() + 1, reading.page_count()))
+        let Stage::Open(open) = &self.stage else {
+            return None;
+        };
+        let which = open.chapters.in_the_middle();
+        let reading = open.chapters.get(which)?;
+        let page = match which {
+            // It has just come in.
+            Which::After => 0,
+            _ => reading.current_page(),
+        };
+        Some((page + 1, reading.page_count()))
     }
 
     /// What there is after the book at `which`, for the words between chapters:
@@ -802,6 +904,20 @@ impl Reader {
 
     fn series<'l>(&self, library: &'l Library) -> Option<&'l Series> {
         library.find(self.book.id).map(|(series, _)| series)
+    }
+
+    fn is_alone(&self, library: &Library) -> bool {
+        self.series(library).is_none_or(Series::is_alone)
+    }
+}
+
+impl Word {
+    fn stays(&self) -> Duration {
+        if self.button.is_some() {
+            BUTTON_STAYS
+        } else {
+            WORD_STAYS
+        }
     }
 }
 
@@ -887,8 +1003,9 @@ fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
     });
 }
 
-/// "Chapter 14. Chapter 13 cannot be read."
-fn words_about_next(next: Option<&Book>, left_out: Option<&Book>) -> String {
+/// "Chapter 14. Chapter 13 cannot be read." `is_alone` is for a book without a
+/// series.
+fn words_about_next(next: Option<&Book>, left_out: Option<&Book>, is_alone: bool) -> String {
     match (next, left_out) {
         (Some(next), Some(left_out)) => t_with(
             "reading_next_after_gap",
@@ -901,6 +1018,7 @@ fn words_about_next(next: Option<&Book>, left_out: Option<&Book>) -> String {
         (None, Some(left_out)) => {
             t_with("reading_only_gap", &[("missing", &wording::name(left_out))])
         }
+        (None, None) if is_alone => t("reading_the_end").to_string(),
         (None, None) => t("reading_up_to_date").to_string(),
     }
 }

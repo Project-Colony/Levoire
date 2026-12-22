@@ -5,6 +5,7 @@
 
 use super::Shelf;
 use super::draw::is_upright;
+use super::foot;
 use crate::i18n::t;
 use crate::library::natural::fold;
 use crate::library::{Book, BookId, Library, Series};
@@ -20,14 +21,14 @@ use std::path::{Path, PathBuf};
 /// The size the proportions are made for.
 const DRAWING: Size = Size::new(782.0, 560.0);
 const SMALLEST: f32 = 0.8;
-const LARGEST: f32 = 1.5;
+const LARGEST: f32 = 2.2;
 
 /// The board, from the edges of the window.
 pub const BOARD_MARGIN: f32 = 28.0;
 pub const BOARD: f32 = 12.0;
 pub const BOARD_SHADOW: f32 = 7.0;
 /// The books, from the ends of the board.
-const FIRST_BOOK: f32 = 16.0;
+pub const FIRST_BOOK: f32 = 16.0;
 const LAST_BOOK: f32 = 8.0;
 
 const BETWEEN_COVERS: f32 = 20.0;
@@ -40,13 +41,24 @@ const COVER: Size = Size::new(98.0, 140.0);
 pub const RIBBON_ABOVE: f32 = 6.0;
 /// The highest spine, with some air above it.
 const RUN_HEIGHT: f32 = 145.0;
+/// From one board to the next.
+const PITCH: f32 = 208.0;
 const LABEL: f32 = 13.0;
 const LABEL_ABOVE: f32 = 9.0;
 const BETWEEN_SHELVES: f32 = 27.0;
+const BELOW_FOOT: f32 = 12.0;
 /// The place of the book being read in its run: what comes next shows too.
 const PLACE_IN_RUN: f32 = 0.75;
 /// A run with one or two books still has room for its name.
 const NARROWEST_RUN: f32 = 190.0;
+/// Where the words of a spine start, from its foot, and the least that is left
+/// free above them.
+pub const SPINE_FOOT: f32 = 25.0;
+const ABOVE_WORDS: f32 = 25.0;
+/// Between the number of a spine and the name after it.
+pub const AFTER_NUMBER: f32 = 6.0;
+/// The words of a cover, from its edges.
+const COVER_SIDES: f32 = 14.0;
 
 pub struct Room<'a> {
     pub size: Size,
@@ -66,8 +78,9 @@ pub struct Plan {
     /// How much larger than the drawing the books are.
     pub unit: f32,
     pub rows: Vec<Row>,
-    /// Where the words under the last shelf start.
-    pub foot: f32,
+    /// The furniture goes on for one shelf when there is room.
+    pub empty_board: Option<f32>,
+    pub foot: Vec<foot::Item>,
     pub height: f32,
 }
 
@@ -104,8 +117,25 @@ pub struct Standing {
     pub bounds: Rectangle,
     /// Its cover faces the reader. Otherwise, its spine does.
     pub facing: bool,
-    /// What is written on it.
-    pub words: String,
+    pub words: Words,
+}
+
+/// What is written on a book.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Words {
+    /// At the foot of the cover: the series, then the book in it. One that
+    /// stands alone has no series.
+    Cover {
+        series: Vec<String>,
+        book: Vec<String>,
+    },
+    /// From the foot of the spine up. Either can be empty, not both.
+    Spine {
+        number: String,
+        title: String,
+        /// The height left above them.
+        free: f32,
+    },
 }
 
 struct Candidate<'a> {
@@ -228,8 +258,21 @@ impl Builder<'_> {
             top = self.runs(&mut plan.rows, top);
         }
 
-        plan.foot = top;
-        plan.height = top + self.label_height() * 3.0 + BETWEEN_SHELVES;
+        let foot = |top| {
+            let left = BOARD_MARGIN + 2.0;
+            let right = self.room.size.width - left;
+            foot::foot(self.library, &self.room.typo, left, right, top)
+        };
+        (plan.foot, plan.height) = foot(top);
+        if let Some(last) = plan.rows.last() {
+            let base = last.base + PITCH * self.unit;
+            let below = self.below(base);
+            if below + plan.height - top + BELOW_FOOT <= self.room.size.height {
+                plan.empty_board = Some(base);
+                (plan.foot, plan.height) = foot(below);
+            }
+        }
+        plan.height += BELOW_FOOT;
         plan
     }
 
@@ -290,9 +333,8 @@ impl Builder<'_> {
                 break;
             }
             let height = (122.0 + variation(book, 1, 12.0)) * unit;
-            let series = self.library.find(book.id).map(|(series, _)| series);
-            let name = wording::full_name(series, book);
-            books.push(self.spine(book, Some(&name), x, base, Size::new(width, height)));
+            let size = Size::new(width, height);
+            books.push(self.spine(book, self.name_apart(book), x, base, size));
             x += width + BETWEEN_SPINES * unit;
         }
         let all: Vec<BookId> = reading.iter().map(|book| book.id).collect();
@@ -444,8 +486,9 @@ impl Builder<'_> {
                     (94.0 + variation(book, 1, 29.0)) * self.unit
                 };
                 let size = Size::new(candidate.widths[index], height);
-                let name = (!candidate.numbered).then_some(book.title.as_str());
-                let standing = self.spine(book, name, at, base, size);
+                let name = (!candidate.numbered).then_some((None, book.title.as_str()));
+                let standing =
+                    self.spine(book, name.unwrap_or_else(|| number(book)), at, base, size);
                 at += size.width + gap;
                 standing
             })
@@ -468,14 +511,11 @@ impl Builder<'_> {
         let gap = BETWEEN_SPINES * self.unit;
         let books: Vec<&Book> = series.books.iter().collect();
         let read = books.iter().filter(|book| book.progress.finished).count();
-        let label = crate::i18n::t_with(
-            "shelf_series",
-            &[
-                ("series", &series.name),
-                ("count", &wording::count(series)),
-                ("read", &read.to_string()),
-            ],
-        );
+        let read = match read {
+            0 => t("count_none_read").to_string(),
+            read => wording::counted("count_read", read),
+        };
+        let label = format!("{}, {}, {read}", series.name, wording::count(series));
         let candidate = self.candidate(Shelf::Series(series.folder.clone()), label, books, true);
 
         let mut next = 0;
@@ -487,7 +527,8 @@ impl Builder<'_> {
                 .clone()
                 .map(|index| {
                     let size = Size::new(candidate.widths[index], 116.0 * self.unit);
-                    let standing = self.spine(candidate.books[index], None, x, row.base, size);
+                    let book = candidate.books[index];
+                    let standing = self.spine(book, number(book), x, row.base, size);
                     x += size.width + gap;
                     standing
                 })
@@ -515,24 +556,56 @@ impl Builder<'_> {
         top
     }
 
-    /// `name` is for a book whose number alone would say nothing.
-    fn spine(&self, book: &Book, name: Option<&str>, x: f32, base: f32, size: Size) -> Standing {
-        let words = match (&book.number, name) {
-            (Some(number), None) => number.value.clone(),
-            (_, Some(name)) if is_upright(name) => name.to_string(),
-            // Between the two lines of the spine.
-            _ => wording::fitted(
-                name.unwrap_or(&book.title),
-                self.words_size(),
-                self.room.typo.regular,
-                size.height - 50.0 * self.unit,
-            ),
+    /// What to write on a book away from the others of its series: its number
+    /// there, and the name of the series.
+    fn name_apart<'b>(&'b self, book: &'b Book) -> (Option<&'b str>, &'b str) {
+        let series = self.library.find(book.id).map(|(series, _)| series);
+        match (series, &book.number) {
+            (Some(series), Some(number)) if !series.is_alone() => {
+                (Some(&number.value), &series.name)
+            }
+            _ => (None, &book.title),
+        }
+    }
+
+    fn spine(
+        &self,
+        book: &Book,
+        (number, title): (Option<&str>, &str),
+        x: f32,
+        base: f32,
+        size: Size,
+    ) -> Standing {
+        let (letters, font) = (self.words_size(), self.room.typo.regular);
+        let number = number.unwrap_or_default().to_string();
+        let width = |words: &str| wording::width(words, letters, font);
+        let mut used = SPINE_FOOT * self.unit;
+        if !number.is_empty() {
+            used += width(&number);
+            if !title.is_empty() {
+                used += AFTER_NUMBER * self.unit;
+            }
+        }
+        let room = size.height - used - ABOVE_WORDS * self.unit;
+        let title = if is_upright(title) {
+            upright(title, (room / (letters * UPRIGHT_LINE)) as usize)
+        } else {
+            wording::fitted(title, letters, font, room)
+        };
+        used += if is_upright(&title) {
+            title.chars().count() as f32 * letters * UPRIGHT_LINE
+        } else {
+            width(&title)
         };
         Standing {
             id: book.id,
             bounds: Rectangle::new(Point::new(x.round(), (base - size.height).round()), size),
             facing: false,
-            words,
+            words: Words::Spine {
+                number,
+                title,
+                free: (size.height - used).max(0.0),
+            },
         }
     }
 
@@ -540,11 +613,26 @@ impl Builder<'_> {
         words_size(self.unit, self.room.typo.scale)
     }
 
-    fn cover_words(&self, book: &Book, width: f32) -> String {
-        let size = cover_words_size(self.unit, self.room.typo.scale);
-        // Between the edge and the ribbon.
-        let room = width - 32.0 * self.unit;
-        wording::fitted(&wording::short_name(book), size, self.room.typo.bold, room)
+    fn cover_words(&self, book: &Book, width: f32) -> Words {
+        let typo = &self.room.typo;
+        let size = cover_words_size(self.unit, typo.scale);
+        let room = width - COVER_SIDES * self.unit;
+        let lines = |words, size, font| wording::lines(words, size, font, room, 2);
+        match self.library.find(book.id) {
+            Some((series, _)) if !series.is_alone() => Words::Cover {
+                series: lines(&series.name, size * SERIES_ON_COVER, typo.regular),
+                book: vec![wording::fitted(
+                    &wording::short_name(book),
+                    size,
+                    typo.bold,
+                    room,
+                )],
+            },
+            _ => Words::Cover {
+                series: Vec::new(),
+                book: lines(&book.title, size, typo.bold),
+            },
+        }
     }
 
     fn fitted_label(&self, label: &str, room: f32) -> String {
@@ -562,10 +650,34 @@ impl Builder<'_> {
     }
 }
 
+/// What the spine of a book says among the others of its series.
+fn number(book: &Book) -> (Option<&str>, &str) {
+    match &book.number {
+        Some(number) => (Some(&number.value), ""),
+        None => (None, &book.title),
+    }
+}
+
+/// A title written from top to bottom, one letter under the other: a space
+/// would be a hole.
+fn upright(title: &str, most: usize) -> String {
+    let letters: Vec<char> = title.chars().filter(|letter| *letter != ' ').collect();
+    if letters.len() <= most {
+        return letters.into_iter().collect();
+    }
+    let kept = letters.into_iter().take(most.saturating_sub(1).max(1));
+    kept.chain(['…']).collect()
+}
+
 /// The size of what is written on a spine.
 pub fn words_size(unit: f32, text: f32) -> f32 {
     11.0 * unit * text.clamp(0.85, 1.7)
 }
+
+/// The name of the series on a cover, next to the size of the number under it.
+pub const SERIES_ON_COVER: f32 = 0.8;
+/// The height of a line of one letter, next to the size of the letter.
+pub const UPRIGHT_LINE: f32 = 1.1;
 
 pub fn cover_words_size(unit: f32, text: f32) -> f32 {
     12.0 * unit * text.clamp(0.85, 1.4)

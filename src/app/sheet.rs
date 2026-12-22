@@ -125,10 +125,11 @@ impl Sheet {
             let words = t_with("action_whole_series", &[("count", &count)]);
             actions.push((words, SheetAction::WholeSeries));
         }
-        if is_here {
-            actions.push((t("action_show_file").into(), SheetAction::ShowFile));
-        } else {
-            actions.push((t("action_forget").into(), SheetAction::Forget));
+        match book.presence {
+            Presence::Here => actions.push((t("action_show_file").into(), SheetAction::ShowFile)),
+            Presence::Missing => actions.push((t("action_forget").into(), SheetAction::Forget)),
+            // Its file is there, on a disk that comes back.
+            Presence::Away => {}
         }
         let actions = actions
             .into_iter()

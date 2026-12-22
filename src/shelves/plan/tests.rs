@@ -164,6 +164,78 @@ fn a_whole_series_shows_every_book_once() {
     assert!(plan.rows.len() > 1);
 }
 
+/// A ribbon as long as the part above the words touches none of them.
+#[test]
+fn the_number_of_a_spine_is_whole_and_leaves_room_for_the_ribbon() {
+    let mut names = library(
+        ["Lookism", "나 혼자만 레벨업", "The Beginning After the End"]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, name)| {
+                let first = index as i64 * 200;
+                [series(name, first, 112, 0), alone(first + 150)]
+            })
+            .collect(),
+    );
+    for series in &mut names.series {
+        let last = series.books.last_mut().unwrap();
+        last.progress.opened = Some(1);
+        last.progress.share = 0.5;
+    }
+    for (scale, width) in [(1.0, 1_160.0), (1.68, 1_160.0), (1.68, 3_440.0)] {
+        let typo = Typography {
+            scale,
+            ..Typography::current()
+        };
+        let plan = Plan::new(
+            &names,
+            &Room {
+                size: Size::new(width, 900.0),
+                header: 72.0,
+                typo,
+                opened: None,
+                starts: &HashMap::new(),
+                shown: &[],
+            },
+        );
+        let first = &plan.rows[0].runs[0];
+        for standing in first.books.iter().filter(|standing| !standing.facing) {
+            let Words::Spine {
+                number,
+                title,
+                free,
+            } = &standing.words
+            else {
+                panic!("a spine");
+            };
+            assert!(number == "112" || number.is_empty() && !title.is_empty());
+            assert!(!title.contains(' ') || !is_upright(title));
+            assert!(*free >= 14.0 * plan.unit, "{standing:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cover_names_its_series_then_the_book() {
+    let mut library = library(vec![series("Omniscient Reader", 1, 9, 0), alone(200)]);
+    for (index, book) in [(0, 6), (1, 0)] {
+        library.series[index].books[book].progress.opened = Some(index as i64);
+        library.series[index].books[book].progress.share = 0.2;
+    }
+    let plan = plan(&library, (782.0, 560.0));
+    let words: Vec<_> = plan.rows[0].runs[0]
+        .books
+        .iter()
+        .map(|standing| match &standing.words {
+            Words::Cover { series, book } => (series.join(" "), book.join(" ")),
+            Words::Spine { .. } => panic!("a cover"),
+        })
+        .collect();
+    assert_eq!(words[0], (String::new(), "Alone 200".into()));
+    assert_eq!(words[1].0, "Omniscient Reader");
+    assert!(words[1].1.ends_with('7'));
+}
+
 #[test]
 fn up_and_down_go_straight_to_the_nearest_book() {
     let library = library(vec![series("A", 1, 80, 11), alone(200)]);

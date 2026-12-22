@@ -160,9 +160,19 @@ impl App {
         Task::none()
     }
 
+    /// Closes a warning, which stays until then. The other words leave by
+    /// themselves, so they do not take the key.
+    fn close_warning(&mut self) -> bool {
+        let is_bad = self.notice.as_ref().is_some_and(|notice| notice.is_bad);
+        if is_bad {
+            self.notice = None;
+        }
+        is_bad
+    }
+
     /// One step back at a time: the search, the series, then the focus.
     fn leave(&mut self) -> Task<Message> {
-        if self.notice.take().is_some() {
+        if self.close_warning() {
             return Task::none();
         }
         if self.shelves.query().is_some() {
@@ -190,7 +200,7 @@ impl App {
 
     /// The panels, then the full screen, then the book.
     fn leave_page(&mut self) -> Task<Message> {
-        if self.notice.take().is_some() {
+        if self.close_warning() {
             return Task::none();
         }
         let now = self.now;
@@ -252,6 +262,7 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
         Key::Named(Named::End) => Action::End,
         Key::Named(Named::Backspace) => Action::Return,
         Key::Named(Named::Tab) => Action::ShowControls,
+        Key::Named(Named::Enter) if reader?.has_failed() => Action::Retry,
         // The second press on the offer of the next chapter.
         Key::Named(Named::Enter) => Action::Chapter(reader?.offered()?),
         _ if press.has_no_modifier() => match press.letter()? {

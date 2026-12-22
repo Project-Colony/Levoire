@@ -3,11 +3,10 @@
 use super::{App, Message, Notice, SEARCH, SheetAction};
 use crate::NAME;
 use crate::buttons;
-use crate::i18n::{t, t_with};
-use crate::library::Library;
+use crate::i18n::t;
 use crate::preferences;
 use crate::reading;
-use crate::shelves::{BOARD, BOARD_MARGIN, BOARD_SHADOW, legend, shelves, wood};
+use crate::shelves::{BOARD, BOARD_MARGIN, BOARD_SHADOW, HEADER_EDGE, shelves, wood};
 use crate::tab_order::tab_order;
 use crate::wording;
 use colony_ui::Typography;
@@ -25,10 +24,42 @@ use iced::{Border, Center, Color, Element, Fill, Padding, Rectangle, Task, Vecto
 const TOP: f32 = 20.0;
 const NAME_SIZE: u16 = 22;
 
+/// Below this width, for a text of the usual size, the search takes the place of
+/// the name of the program.
+const NARROW: f32 = 620.0;
+/// What the trouble with the folders is written in, and the space around.
+const TROUBLE_SIZE: u16 = 13;
+const TROUBLE_PADDING: f32 = 10.0;
+
 /// Where the first shelf starts.
-pub fn header_height() -> f32 {
+pub fn header_height(app: &App) -> f32 {
+    bar_height() + trouble_height(app).map_or(0.0, |(_, height)| height + 14.0)
+}
+
+/// The height of the name and the search.
+fn bar_height() -> f32 {
     let name = colony_ui::sz(NAME_SIZE) * 1.3 + 8.0;
     (TOP + name + 15.4).round()
+}
+
+/// The folders that cannot be read, unless the user has seen it.
+pub fn trouble(app: &App) -> Option<String> {
+    let words = wording::troubles(app.library()).join("\n");
+    let is_new = app.hidden_trouble.as_ref() != Some(&words);
+    (!words.is_empty() && is_new && !app.library().is_empty()).then_some(words)
+}
+
+/// The words and the height of the card about it. A window too small for it only
+/// has the words under the last shelf.
+fn trouble_height(app: &App) -> Option<(String, f32)> {
+    let words = trouble(app)?;
+    let typo = wording::typography();
+    let room = app.size.width - app.beside() - 2.0 * (BOARD_MARGIN + TROUBLE_PADDING + 2.0);
+    let size = typo.sz(TROUBLE_SIZE);
+    let text = wording::size_in(&words, size, typo.regular, room.max(60.0));
+    let button = typo.sz(12) * 1.3 + 12.0;
+    let height = (text.height + 8.0 + button + 2.0 * TROUBLE_PADDING).ceil();
+    (height * 2.5 < app.size.height).then_some((words, height))
 }
 
 pub fn window(app: &App) -> Element<'_, Message> {
@@ -72,7 +103,9 @@ fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> El
             .align_bottom(Fill)
             .width(Fill)
     });
-    tab_order(stack![screen].push(notice).width(Fill).height(Fill)).into()
+    tab_order(stack![screen].push(notice).width(Fill).height(Fill))
+        .on_focus(Message::OnButton)
+        .into()
 }
 
 fn notice_card<'a>(notice: &'a Notice, typo: &Typography) -> Element<'a, Message> {
@@ -129,12 +162,53 @@ fn shelves_page<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     let content = if library.is_empty() {
         empty_shelves(app, typo)
     } else {
-        shelves(&app.shelves, *typo, app.now, foot(app), Message::Shelves)
+        let has_keyboard = !app.is_on_button;
+        shelves(&app.shelves, *typo, app.now, has_keyboard, Message::Shelves)
     };
-    stack![content, header(app, typo)].into()
+    let mut top = column![header(app, typo)];
+    if let Some((words, height)) = trouble_height(app) {
+        top = top.push(trouble_card(words, height, typo));
+    }
+    // Above the books that scroll under it.
+    let top = container(top)
+        .width(Fill)
+        .height(header_height(app) - HEADER_EDGE)
+        .style(|_| container::background(Palette::BG_PRIMARY()));
+    stack![content, top].into()
+}
+
+fn trouble_card<'a>(words: String, height: f32, typo: &Typography) -> Element<'a, Message> {
+    let words = text(words)
+        .size(typo.sz(TROUBLE_SIZE))
+        .font(typo.regular)
+        .width(Fill);
+    let search = buttons::choice(
+        typo,
+        t("preferences_folder_search"),
+        true,
+        Message::Refresh,
+        1.0,
+    );
+    let close = buttons::choice(typo, t("action_close"), false, Message::DismissTrouble, 1.0);
+    let card = container(column![words, row![search, close].spacing(6)].spacing(8))
+        .width(Fill)
+        .height(height)
+        .padding(TROUBLE_PADDING)
+        .style(|_| {
+            let mut card = buttons::card(1.0);
+            card.border.color = Palette::WARNING();
+            card.border.width = 1.5;
+            card
+        });
+    container(card).padding([0.0, BOARD_MARGIN]).into()
 }
 
 fn header<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
+    let is_searching = app.shelves.query().is_some() && !app.library().is_empty();
+    let is_narrow = app.size.width - app.beside() < NARROW * typo.scale;
+    if is_searching && is_narrow {
+        return bar(search(app, typo));
+    }
     let name = widgets::identity_button(
         typo,
         NAME,
@@ -142,9 +216,9 @@ fn header<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
         app.preferences_open,
         Message::TogglePreferences,
     );
-    let mut bar = row![name].spacing(10).align_y(Center);
+    let mut line = row![name].spacing(10).align_y(Center);
     if app.shelves.opened().is_some() {
-        bar = bar.push(buttons::glyph_and_word(
+        line = line.push(buttons::glyph_and_word(
             typo,
             "\u{f060}",
             t("shelves_all"),
@@ -152,21 +226,23 @@ fn header<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
             1.0,
         ));
     }
-    bar = bar.push(space().width(Fill));
+    line = line.push(space().width(Fill));
     if !app.library().is_empty() {
-        bar = bar.push(search(app, typo));
+        line = line.push(search(app, typo));
     }
-    // Above the books that scroll under it.
-    container(bar)
+    bar(line.into())
+}
+
+fn bar(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(content)
         .width(Fill)
-        .height(header_height() - 12.0)
+        .height(bar_height() - HEADER_EDGE)
         .padding(Padding {
             top: TOP,
             right: 40.0,
             bottom: 0.0,
             left: 22.0,
         })
-        .style(|_| container::background(Palette::BG_PRIMARY()))
         .into()
 }
 
@@ -188,12 +264,6 @@ fn search<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
             })
             .into();
     };
-    let nothing = (!query.trim().is_empty() && !app.shelves.has_matches()).then(|| {
-        text(t("search_nothing"))
-            .size(typo.sz(12))
-            .font(typo.regular)
-            .color(Palette::TEXT_MUTED())
-    });
     let field = text_input(t("search_hint"), query)
         .id(SEARCH)
         .on_input(Message::Search)
@@ -201,8 +271,8 @@ fn search<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
         .size(typo.sz(13))
         .font(typo.regular)
         .padding([7, 10])
-        .width((220.0 * typo.scale).min(app.size.width * 0.5))
         .style(buttons::field_style);
+    let field = container(field).max_width(260.0 * typo.scale);
     let close = buttons::glyph(
         typo,
         "\u{f00d}",
@@ -211,55 +281,7 @@ fn search<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
         Message::CloseSearch,
         1.0,
     );
-    row![]
-        .push(nothing)
-        .push(field)
-        .push(close)
-        .spacing(6)
-        .align_y(Center)
-        .into()
-}
-
-/// The words under the last shelf: what the colours mean, and what is not on
-/// the shelves.
-fn foot(app: &App) -> Vec<String> {
-    let library = app.library();
-    let mut lines = vec![legend().to_string()];
-    if library.to_examine > 0 {
-        lines.push(wording::counted("examining", library.to_examine));
-    }
-    lines.extend(troubles(library));
-    lines
-}
-
-/// The folders and files that are not on the shelves, and why.
-fn troubles(library: &Library) -> Vec<String> {
-    let mut lines: Vec<String> = library
-        .folders
-        .iter()
-        .filter(|folder| !folder.available)
-        .map(|folder| {
-            let path = folder.path.display().to_string();
-            t_with("folder_away", &[("folder", &path)])
-        })
-        .collect();
-    let others: usize = library.others.values().sum();
-    if others > 0 {
-        let names: Vec<String> = library
-            .others
-            .keys()
-            .map(|name| name.to_uppercase())
-            .collect();
-        let words = wording::counted("other_formats", others);
-        lines.push(words.replace("{formats}", &names.join(", ")));
-    }
-    if !library.unreadable.is_empty() {
-        lines.push(wording::counted(
-            "unreadable_places",
-            library.unreadable.len(),
-        ));
-    }
-    lines
+    row![field, close].spacing(6).align_y(Center).into()
 }
 
 /// Before there are books: what to do, standing on the first shelf.
@@ -290,8 +312,14 @@ fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     .spacing(10)
     .max_width(620.0 * typo.scale);
     if !is_searching {
-        for trouble in troubles(library) {
-            content = content.push(line(trouble));
+        let notes = wording::other_formats(library)
+            .into_iter()
+            .chain(wording::troubles(library));
+        for note in notes {
+            content = content.push(line(note));
+        }
+        if has_folders {
+            content = content.push(line(t("empty_no_books_later").to_string()));
         }
         let label = if has_folders {
             "action_other_folder"
@@ -313,7 +341,7 @@ fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
         .padding(Padding::from([0.0, BOARD_MARGIN + 16.0]))
         .align_bottom(iced::Shrink);
     let mut page = column![
-        space().height(header_height()),
+        space().height(bar_height()),
         container(content)
             .height(iced::Shrink)
             .padding(Padding::ZERO.top(24.0)),
@@ -357,6 +385,7 @@ fn preferences_page<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message>
         &app.expanded,
         app.category,
         app.preferences_file(),
+        app.size.width < NARROW * typo.scale,
     );
     column![
         container(name).padding(Padding {
@@ -365,7 +394,8 @@ fn preferences_page<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message>
             bottom: 0.0,
             left: 22.0,
         }),
-        page,
+        // Under the name of the program.
+        container(page).padding(Padding::ZERO.left(6)),
     ]
     .into()
 }

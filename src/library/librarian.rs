@@ -6,7 +6,7 @@
 
 use super::examine::{self, Facts};
 use super::scan::{self, Scan};
-use super::store::{Store, StoreProblem, StoredBook};
+use super::store::{self, Store, StoreProblem, StoredBook};
 use super::watch::Watch;
 use super::{
     Book, BookId, Bookmark, BookmarkId, Folder, Library, Place, Progress, SeriesChoice, arrange,
@@ -124,11 +124,16 @@ pub enum Event {
     Bookmarks {
         book: BookId,
         bookmarks: Vec<Bookmark>,
+        /// The one that [`Command::AddBookmark`] just made.
+        added: Option<BookmarkId>,
     },
+    /// The end of the search asked for with [`Command::Refresh`], with how many
+    /// new books it found.
+    Refreshed(usize),
     /// At the start: the database could not be used as it was.
     Store(StoreProblem),
-    /// Something was not written in the database, with the reason. The disk
-    /// can be full.
+    /// Something was not written in the database, with the reason in the active
+    /// language.
     NotSaved(String),
 }
 
@@ -200,6 +205,8 @@ struct Keeper {
     search: Option<Arc<AtomicBool>>,
     /// A search was asked for while another one was under way.
     search_again: bool,
+    /// The user waits for the result of a search.
+    refreshing: bool,
     /// The first and last change since the last search.
     changes: Option<(Instant, Instant)>,
     /// When to look for the disks that are not there.
@@ -236,6 +243,7 @@ impl Keeper {
             others: BTreeMap::new(),
             search: None,
             search_again: false,
+            refreshing: false,
             changes: None,
             disk_check: Instant::now(),
             to_examine: VecDeque::new(),
@@ -264,7 +272,7 @@ impl Keeper {
             };
             if let Err(error) = result.and_then(|()| self.catch_up()) {
                 tracing::error!("database: {error}");
-                self.tell(Event::NotSaved(error.to_string()));
+                self.tell(Event::NotSaved(store::reason(&error)));
             }
         }
         if let Some(search) = &self.search {
@@ -363,7 +371,10 @@ impl Keeper {
                 self.outdated = true;
                 self.start_search()
             }
-            Command::Refresh => self.start_search(),
+            Command::Refresh => {
+                self.refreshing = true;
+                self.start_search()
+            }
             Command::Open(path) => self.open(path),
             Command::SavePlace { book, place, share } => {
                 self.outdated = true;
@@ -381,10 +392,10 @@ impl Keeper {
                 self.outdated = true;
                 self.store.set_choice(&folder, choice)
             }
-            Command::ListBookmarks(book) => self.list_bookmarks(book),
+            Command::ListBookmarks(book) => self.list_bookmarks(book, None),
             Command::AddBookmark { book, place, note } => {
-                self.store.add_bookmark(book, place, &note)?;
-                self.list_bookmarks(book)
+                let added = self.store.add_bookmark(book, place, &note)?;
+                self.list_bookmarks(book, Some(added))
             }
             Command::SetNote {
                 book,
@@ -392,19 +403,23 @@ impl Keeper {
                 note,
             } => {
                 self.store.set_note(bookmark, &note)?;
-                self.list_bookmarks(book)
+                self.list_bookmarks(book, None)
             }
             Command::RemoveBookmark { book, bookmark } => {
                 self.store.remove_bookmark(bookmark)?;
-                self.list_bookmarks(book)
+                self.list_bookmarks(book, None)
             }
             Command::ClearCovers => self.clear_covers(),
         }
     }
 
-    fn list_bookmarks(&self, book: BookId) -> rusqlite::Result<()> {
+    fn list_bookmarks(&self, book: BookId, added: Option<BookmarkId>) -> rusqlite::Result<()> {
         let bookmarks = self.store.bookmarks(book)?;
-        self.tell(Event::Bookmarks { book, bookmarks });
+        self.tell(Event::Bookmarks {
+            book,
+            bookmarks,
+            added,
+        });
         Ok(())
     }
 
@@ -479,7 +494,17 @@ impl Keeper {
             .map(|folder| folder.path.clone())
             .collect();
         let known = self.store.known()?;
-        let changes = scan::reconcile(&known, &folders, scan, Path::exists);
+        // The same file under another spelling, through a link for example, is
+        // not a copy: the book found takes its place in the library.
+        let real_folders: Vec<PathBuf> = folders
+            .iter()
+            .filter_map(|folder| fs::canonicalize(folder).ok())
+            .collect();
+        let is_elsewhere = |path: &Path| {
+            fs::canonicalize(path)
+                .is_ok_and(|path| !real_folders.iter().any(|folder| path.starts_with(folder)))
+        };
+        let changes = scan::reconcile(&known, &folders, scan, is_elsewhere);
         tracing::info!(
             "search: {} new books, {} changed, {} missing",
             changes.new.len(),
@@ -487,6 +512,9 @@ impl Keeper {
             changes.missing.len()
         );
         self.store.apply(&changes)?;
+        if std::mem::take(&mut self.refreshing) {
+            self.tell(Event::Refreshed(changes.new.len()));
+        }
         self.postponed.clear();
         self.plan_examinations()
     }
@@ -612,7 +640,11 @@ impl Keeper {
         let path = std::path::absolute(&path).unwrap_or(path);
         let error = if archive::is_book(&path) {
             match scan::describe(&path) {
-                Ok(found) => return self.open_found(found),
+                Ok(found) => {
+                    let known = self.store.known()?;
+                    let path = scan::usual_path(&known, &found);
+                    return self.open_found(scan::Found { path, ..found }, &known);
+                }
                 Err(error) => error.into(),
             }
         } else {
@@ -624,15 +656,16 @@ impl Keeper {
 
     /// Finds the book of this file, or adds it. It is compared like the result
     /// of a search, so it keeps its place if it comes from elsewhere.
-    fn open_found(&mut self, found: scan::Found) -> rusqlite::Result<()> {
+    fn open_found(&mut self, found: scan::Found, known: &[scan::Known]) -> rusqlite::Result<()> {
         let path = found.path.clone();
         let scan = Scan {
             found: vec![found],
             ..Scan::default()
         };
-        let known = self.store.known()?;
-        let changes = scan::reconcile(&known, &[], scan, Path::exists);
+        let changes = scan::reconcile(known, &[], scan, Path::exists);
         self.store.apply(&changes)?;
+        // Someone who opens a book has not forgotten it.
+        self.store.remember(&path)?;
         self.outdated = true;
 
         let Some(stored) = self

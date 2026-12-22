@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::archive::tests::Cbz;
-use crate::picture::tests::page;
+use crate::picture::tests::page as picture;
 use ::image::ImageFormat;
 use iced::advanced::image::Renderer as _;
 use iced::keyboard::Key;
@@ -212,8 +212,8 @@ impl Bench {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut book = Cbz::new().file("name.txt", name);
         for number in 0..pages {
-            let picture = page(size.0, size.1 + number, ImageFormat::Png);
-            book = book.file(&format!("{number:03}.png"), picture);
+            let page = picture(size.0, size.1 + number, ImageFormat::Png);
+            book = book.file(&format!("{number:03}.png"), page);
         }
         book.save(&path);
     }
@@ -410,7 +410,7 @@ fn the_correction_of_the_mode_is_kept_for_the_series() {
     bench.key(Named::Enter);
     bench.settle();
     let mode = |bench: &Bench| bench.app.library().series[0].choice.mode;
-    assert_eq!(mode(&bench), Some(crate::reader::Mode::Strip), "guessed");
+    assert_eq!(mode(&bench), None, "a guess is not a choice");
     bench.type_text("l");
     bench.settle();
     assert_eq!(mode(&bench), Some(crate::reader::Mode::Page));
@@ -422,11 +422,6 @@ fn control_and_the_wheel_change_the_width_of_the_strip() {
     bench.key(Named::ArrowRight);
     bench.key(Named::Enter);
     bench.settle();
-    let wheel = |y| {
-        Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y },
-        })
-    };
     let hold = Event::Keyboard(keyboard::Event::ModifiersChanged(
         keyboard::Modifiers::COMMAND,
     ));
@@ -464,7 +459,7 @@ fn a_file_from_outside_opens_without_joining_the_shelves() {
     let mut bench = Bench::new(WINDOW, true);
     let path = bench.folder.path().join("elsewhere.cbz");
     Cbz::new()
-        .file("1.png", page(80, 120, ImageFormat::Png))
+        .file("1.png", picture(80, 120, ImageFormat::Png))
         .save(&path);
     bench.send(Message::FilePicked(Some(path)));
     bench.settle();
@@ -535,6 +530,347 @@ fn a_preference_change_is_saved_at_once() {
     let saved = preferences::load(&path).unwrap();
     assert_eq!(saved, bench.app.prefs);
     assert_eq!(saved.standard.font_size, colony_ui::FontSize::Large);
+}
+
+fn wheel(y: f32) -> Event {
+    Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+    })
+}
+
+/// Two volumes of nine pages, read page by page.
+fn volumes() -> Bench {
+    let mut bench = Bench::new(WINDOW, true);
+    for volume in 1..=2 {
+        bench.add(&format!("B/Tome {volume}.cbz"), 9, (300, 420));
+    }
+    let folder = bench.books().join("B");
+    let choice = SeriesChoice {
+        mode: Some(crate::reader::Mode::Page),
+        ..SeriesChoice::default()
+    };
+    bench.app.send(Command::SetChoice { folder, choice });
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench
+}
+
+fn page(number: usize) -> Place {
+    Place {
+        position: crate::reader::Position {
+            page: number,
+            offset: 0.0,
+        },
+        checksum: None,
+    }
+}
+
+impl Bench {
+    fn open_first(&mut self) {
+        self.key(Named::ArrowRight);
+        self.key(Named::Enter);
+        self.settle();
+    }
+
+    fn act_on(&mut self, name: &str, action: SheetAction) {
+        self.app.sheet = Some(Sheet::new(self.book(name).id));
+        self.send(Message::Sheet(action));
+        self.settle();
+    }
+
+    fn page_shown(&self) -> usize {
+        let reader = self.app.reader.as_ref().unwrap();
+        reader.position().unwrap().page
+    }
+
+    fn place(&self, name: &str) -> usize {
+        self.book(name).progress.place.position.page
+    }
+
+    fn bookmarks(&mut self, name: &str) -> Vec<String> {
+        let id = self.book(name).id;
+        self.app.sheet = Some(Sheet::new(id));
+        self.app.send(Command::ListBookmarks(id));
+        self.settle();
+        let sheet = self.app.sheet.take().unwrap();
+        sheet.bookmarks.into_iter().map(|mark| mark.note).collect()
+    }
+}
+
+#[test]
+fn the_wheel_over_the_book_beside_the_shelves_does_not_read_it() {
+    let mut bench = small_library();
+    bench.open_first();
+    bench.key(Named::Escape);
+    bench.settle();
+    let before = bench.book("Ch 1.cbz").progress;
+    for _ in 0..12 {
+        bench.point(Point::new(1_000.0, 300.0), [wheel(-8.0)]);
+        bench.settle();
+    }
+    bench.send(Message::Tick(Instant::now() + Duration::from_secs(9)));
+    bench.settle();
+    assert_eq!(bench.book("Ch 1.cbz").progress, before);
+    assert_eq!(bench.app.reader.as_ref().unwrap().book().title, "Ch 1");
+}
+
+#[test]
+fn the_end_of_the_last_chapter_is_read_and_leads_back_to_the_shelves() {
+    let mut bench = small_library();
+    let last = bench.book("Ch 3.cbz");
+    let task = bench.app.open(last, SeriesChoice::default(), None);
+    bench.begin(task);
+    bench.settle();
+    bench.key(Named::End);
+    bench.settle();
+    assert!(
+        !bench.book("Ch 3.cbz").progress.finished,
+        "a jump is not reading"
+    );
+    bench.key(Named::Space);
+    bench.settle();
+    assert!(bench.app.is_reading(), "it says so first");
+    assert!(bench.book("Ch 3.cbz").progress.finished);
+    bench.key(Named::Space);
+    bench.settle();
+    assert!(!bench.app.is_reading());
+}
+
+#[test]
+fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
+    let mut bench = small_library();
+    let next = bench.book("Ch 2.cbz").id;
+    bench.app.send(Command::AddBookmark {
+        book: next,
+        place: Place::default(),
+        note: "old note".into(),
+    });
+    bench.open_first();
+    bench.key(Named::End);
+    bench.settle();
+    bench.press(Key::Character("d".into()), keyboard::Modifiers::COMMAND);
+    bench.settle();
+    for _ in 0..20 {
+        bench.point(Point::new(500.0, 200.0), [wheel(-2.0)]);
+        bench.settle();
+        if bench.reading() == "Ch 2" {
+            break;
+        }
+    }
+    assert_eq!(bench.reading(), "Ch 2");
+    bench.send(Message::Reading(reading::Message::Typed("new note".into())));
+    bench.send(Message::Reading(reading::Message::Submit));
+    bench.settle();
+    assert_eq!(bench.bookmarks("Ch 1.cbz"), ["new note"]);
+    assert_eq!(bench.bookmarks("Ch 2.cbz"), ["old note"]);
+}
+
+#[test]
+fn a_bookmark_taken_away_can_come_back() {
+    let mut bench = volumes();
+    let id = bench.book("Tome 1.cbz").id;
+    bench.app.send(Command::AddBookmark {
+        book: id,
+        place: page(0),
+        note: "the bridge".into(),
+    });
+    bench.open_first();
+    bench.press(Key::Character("d".into()), keyboard::Modifiers::COMMAND);
+    bench.settle();
+    let button = bench.ui().find("Annuler").unwrap();
+    bench.click(button.visible_bounds().unwrap().center());
+    bench.settle();
+    assert_eq!(bench.bookmarks("Tome 1.cbz"), ["the bridge"]);
+}
+
+#[test]
+fn a_late_undo_does_not_lose_what_was_read_since() {
+    let mut bench = volumes();
+    bench.act_on("Tome 1.cbz", SheetAction::Read(true));
+    bench.open_first();
+    for _ in 0..3 {
+        bench.key(Named::ArrowRight);
+    }
+    bench.settle();
+    bench.key(Named::Escape);
+    bench.settle();
+    assert_eq!(bench.place("Tome 1.cbz"), 3);
+    bench.send(Message::Undo);
+    bench.settle();
+    assert_eq!(bench.place("Tome 1.cbz"), 3);
+}
+
+#[test]
+fn starting_over_by_mistake_loses_no_place() {
+    let mut bench = volumes();
+    let book = bench.book("Tome 1.cbz").id;
+    bench.app.send(Command::SavePlace {
+        book,
+        place: page(7),
+        share: 0.8,
+    });
+    bench.settle();
+
+    // Back from inside the book.
+    bench.act_on("Tome 1.cbz", SheetAction::FromStart);
+    assert_eq!(bench.page_shown(), 0);
+    bench.key(Named::Backspace);
+    bench.settle();
+    assert_eq!(bench.page_shown(), 7);
+    bench.key(Named::Escape);
+    bench.settle();
+    assert_eq!(bench.place("Tome 1.cbz"), 7);
+
+    // And from the shelves.
+    bench.act_on("Tome 1.cbz", SheetAction::At(page(2)));
+    bench.key(Named::Escape);
+    bench.settle();
+    assert_eq!(bench.place("Tome 1.cbz"), 2);
+    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    bench.send(Message::Undo);
+    bench.settle();
+    assert_eq!(bench.place("Tome 1.cbz"), 7);
+    assert_eq!(bench.page_shown(), 7, "the book beside the shelves follows");
+}
+
+/// The library speaks up at any time, with the place it has.
+#[test]
+fn a_book_opens_at_the_place_that_was_asked_for() {
+    let mut bench = volumes();
+    let id = bench.book("Tome 1.cbz").id;
+    bench.app.sheet = Some(Sheet::new(id));
+    bench.send(Message::Sheet(SheetAction::At(page(6))));
+    let library = std::sync::Arc::new(bench.app.library().clone());
+    bench.send(Message::Library(LibraryEvent::Library(library)));
+    bench.settle();
+    assert_eq!(bench.page_shown(), 6);
+}
+
+#[test]
+fn a_book_is_shown_as_its_own_pages_suggest() {
+    let mut bench = Bench::new(WINDOW, true);
+    let folder = bench.folder.path().join("downloads");
+    fs::create_dir(&folder).unwrap();
+    let add = |name: &str, height: u32| {
+        let mut book = Cbz::new();
+        for number in 0..5 {
+            // The pages of a comic do not go on from one to the next.
+            let width = if height > 200 {
+                80
+            } else {
+                80 + 6 * (number % 2)
+            };
+            let page = picture(width, height, ImageFormat::Png);
+            book = book.file(&format!("{number}.png"), page);
+        }
+        book.save(&folder.join(name))
+    };
+    let mut mode = |path| {
+        bench.send(Message::FilePicked(Some(path)));
+        bench.settle();
+        // A page takes the arrows across, a strip goes down.
+        bench.key(Named::ArrowRight);
+        bench.settle();
+        let reader = bench.app.reader.as_ref().unwrap();
+        reader.position().unwrap().offset == 0.0
+    };
+    assert!(!mode(add("manhwa.cbz", 700)));
+    assert!(mode(add("comic.cbz", 118)), "read page by page");
+}
+
+#[test]
+fn a_folder_taken_away_comes_back_with_undo() {
+    let mut bench = small_library();
+    let books = bench.books();
+    bench.send(Message::RemoveFolder(books.clone()));
+    bench.settle();
+    assert!(bench.app.library().is_empty());
+    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    bench.send(Message::Undo);
+    bench.settle();
+    assert_eq!(bench.app.prefs.folders, [books]);
+    assert_eq!(bench.app.library().series.len(), 2);
+}
+
+#[test]
+fn a_search_of_the_folders_says_what_it_found() {
+    let mut bench = small_library();
+    let said = |bench: &Bench| bench.app.notice.as_ref().unwrap().words.clone();
+    bench.send(Message::Refresh);
+    bench.settle();
+    assert_eq!(said(&bench), t("found_nothing"));
+}
+
+/// Letters typed faster than the shelves move.
+#[test]
+fn a_search_scrolls_to_what_it_found() {
+    let mut bench = Bench::new(Size::new(420.0, 420.0), true);
+    for series in 0..9 {
+        for chapter in 1..=30 {
+            bench.add(&format!("Solo {series}/Ch {chapter}.cbz"), 1, (20, 30));
+        }
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.type_text("solo 4");
+    bench.settle();
+    assert!(bench.app.shelves.shows_focus());
+    bench.type_text("zzz");
+    bench.settle();
+    assert!(
+        bench.app.shelves.is_at_top(),
+        "where it says that it found nothing"
+    );
+}
+
+#[test]
+fn a_book_gives_its_line_to_the_button_that_has_the_keyboard() {
+    let mut bench = small_library();
+    bench.key(Named::ArrowRight);
+    let mut ui = bench.ui();
+    ui.tap_key(Named::Tab);
+    let messages: Vec<_> = ui.into_messages().collect();
+    for message in messages {
+        bench.send(message);
+    }
+    assert!(bench.app.is_on_button);
+}
+
+/// The search keeps its field and its cross in a small window, and what it did
+/// not find is said on the shelves.
+#[test]
+fn a_search_fits_in_a_small_window() {
+    let mut bench = small_library();
+    bench.resize(Size::new(320.0, 500.0));
+    bench.type_text("zzz");
+    bench.settle();
+    let theme = bench.app.theme();
+    let mut ui = bench.ui();
+    let field = ui
+        .find(iced_test::selector::id(SEARCH))
+        .unwrap()
+        .visible_bounds()
+        .unwrap();
+    assert!(field.width > 150.0, "{field:?}");
+    let cross = ui.find("\u{f00d}").unwrap().visible_bounds().unwrap();
+    assert!(cross.x > field.x + field.width && cross.x + cross.width < 320.0);
+    assert!(ui.snapshot(&theme).is_ok());
+}
+
+#[test]
+fn a_damaged_book_offers_a_way_out() {
+    let mut bench = Bench::new(WINDOW, true);
+    let path = bench.books().join("bad.cbz");
+    fs::write(&path, "not an archive").unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.open_first();
+    assert!(bench.app.reader.as_ref().unwrap().has_failed());
+    fs::remove_file(&path).unwrap();
+    bench.add("bad.cbz", 2, (80, 120));
+    bench.key(Named::Enter);
+    bench.settle();
+    assert!(!bench.app.reader.as_ref().unwrap().has_failed());
 }
 
 /// Nothing is drawn outside, nothing panics: from a tiny window to a huge one,

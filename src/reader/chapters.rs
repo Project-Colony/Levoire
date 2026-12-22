@@ -72,6 +72,25 @@ impl Chapters {
         }
     }
 
+    /// The chapter in the middle of the window. The next one takes that place
+    /// when the space above it does.
+    pub fn in_the_middle(&self) -> Which {
+        let half_band = (self.current.view().1 * f64::from(BAND)) / 2.0;
+        let middle = self.current.top() + self.current.view().1 / 2.0;
+        let is_past = middle >= self.current.length_with_band() - half_band;
+        if self.after.is_some() && self.current.mode() == Mode::Strip && is_past {
+            Which::After
+        } else {
+            Which::Current
+        }
+    }
+
+    /// How far to scroll to be in the next chapter, just after its start.
+    pub fn distance_to_next(&self) -> f32 {
+        let distance = self.current.length_with_band() - self.current.top();
+        (distance / self.current.scale()) as f32 + 1.0
+    }
+
     /// Puts an opened chapter next to the current one.
     pub fn set_neighbour(&mut self, which: Which, reading: Reading) {
         match which {
@@ -327,6 +346,20 @@ mod tests {
             tops(&chapters),
             [(Which::Current, 1, -900.0), (Which::After, 0, 400.0)]
         );
+    }
+
+    #[test]
+    fn the_next_chapter_is_the_one_to_name_once_it_is_in_the_middle() {
+        // The band goes from 2 000 to 2 300, and the window is 900 high.
+        let mut chapters = three([1, 2, 2]);
+        chapters.scroll_by(1_690.0);
+        assert_eq!(chapters.in_the_middle(), Which::Current);
+        chapters.scroll_by(20.0);
+        assert_eq!(chapters.in_the_middle(), Which::After);
+        let distance = chapters.distance_to_next();
+        assert_eq!(chapters.scroll_by(distance), (true, Some(Crossed::Next)));
+        assert_eq!(chapters.in_the_middle(), Which::Current);
+        assert_eq!(chapters.current().current_page(), 0);
     }
 
     #[test]

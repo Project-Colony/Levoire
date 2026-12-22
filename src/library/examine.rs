@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A cover is drawn at most this large, with a screen that doubles pixels.
 const COVER_WIDTH: u32 = 400;
-/// Proportions, width over height, between which a cover is kept whole. A
-/// manhwa can start with a very long page and a volume with a double one.
-const NARROWEST: f64 = 0.6;
-const WIDEST: f64 = 0.8;
+/// The width over the height of a cover on its shelf. The rest of the page is
+/// cut: a manhwa can start with a very long one and a volume with a double one.
+const PROPORTION: f64 = 0.7;
+/// From this height over width, a page has several drawings.
+const LONG: f64 = 1.9;
 /// How many pages are tried until one can be decoded.
 const TRIED_PAGES: usize = 3;
 
@@ -92,21 +93,24 @@ fn is_notice(name: &str) -> bool {
 fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
     let size = picture::size(bytes)?;
     let (width, height) = (f64::from(size.width), f64::from(size.height));
-    let kept_width = width.min(height * WIDEST);
+    let kept_width = width.min(height * PROPORTION);
     let page_width = (width * f64::from(COVER_WIDTH) / kept_width).ceil();
     let page = picture::decode(bytes, page_width as u32, None)?;
 
     let (width, height) = page.dimensions();
-    let kept_width = width.min((f64::from(height) * WIDEST) as u32).max(1);
+    let kept_width = width
+        .min((f64::from(height) * PROPORTION).round() as u32)
+        .max(1);
     let kept_height = height
-        .min((f64::from(kept_width) / NARROWEST) as u32)
+        .min((f64::from(kept_width) / PROPORTION).round() as u32)
         .max(1);
     // The middle of a wide page.
     let left = (width - kept_width) / 2;
     // The first drawing of a long one, which can start with an empty space.
     let top = match picture::empty_bands(&page, 1).first() {
         Some((0, end)) if height > kept_height => (*end).min(height - kept_height),
-        _ => 0,
+        _ if f64::from(height) > f64::from(width) * LONG => 0,
+        _ => (height - kept_height) / 2,
     };
     Ok(image::imageops::crop_imm(&page, left, top, kept_width, kept_height).to_image())
 }
@@ -159,7 +163,7 @@ mod tests {
         assert_eq!(facts.number.as_deref(), Some("4"));
         assert!(facts.cover, "the second page is the cover");
         assert!(facts.colour.is_some());
-        assert_eq!(image::image_dimensions(&cover).unwrap(), (400, 600));
+        assert_eq!(image::image_dimensions(&cover).unwrap(), (400, 571));
         assert_eq!(fs::read_dir(cover.parent().unwrap()).unwrap().count(), 1);
     }
 
@@ -223,8 +227,8 @@ mod tests {
                 .unwrap()
                 .dimensions()
         };
-        assert_eq!(cover(800, 9000), (400, 666));
-        assert_eq!(cover(3000, 2000), (400, 500));
+        assert_eq!(cover(800, 9000), (400, 571));
+        assert_eq!(cover(3000, 2000), (400, 571));
         assert_eq!(cover(70, 100), (70, 100), "a small page is not enlarged");
     }
 }

@@ -417,3 +417,79 @@ fn quick_changes_of_folders_end_with_the_right_books() {
     assert_eq!(library.series[0].books.len(), 200);
     assert_eq!(library.series[1].books.len(), 1);
 }
+
+#[test]
+fn a_forgotten_book_comes_back_when_it_is_opened() {
+    let desk = Desk::new();
+    let path = desk.add("a/1.cbz", 2);
+    desk.use_books();
+    let id = desk.settled().series[0].books[0].id;
+    let away = desk.folder.path().join("away");
+    fs::rename(desk.books(), &away).unwrap();
+    desk.librarian.send(Command::Refresh);
+    desk.library(|library| !library.searching && !library.folders[0].available);
+    desk.librarian.send(Command::SetForgotten {
+        books: vec![id],
+        forgotten: true,
+    });
+    desk.library(Library::is_empty);
+    fs::rename(&away, desk.books()).unwrap();
+
+    assert_eq!(desk.open(path).unwrap().id, id);
+    desk.library(|library| library.find(id).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_given_another_way_is_the_same_book() {
+    let desk = Desk::new();
+    let path = desk.add("a/1.cbz", 5);
+    desk.use_books();
+    let id = desk.settled().series[0].books[0].id;
+    desk.librarian.send(Command::SavePlace {
+        book: id,
+        place: at(3),
+        share: 0.6,
+    });
+    let link = desk.folder.path().join("link");
+    std::os::unix::fs::symlink(desk.books(), &link).unwrap();
+    for other in [desk.books().join("a/../a/1.cbz"), link.join("a/1.cbz")] {
+        let book = desk.open(other).unwrap();
+        assert_eq!((book.id, book.progress.place), (id, at(3)));
+        assert_eq!(book.path, path);
+    }
+}
+
+/// The file was opened by its real place, then its folder was added through a
+/// link.
+#[cfg(unix)]
+#[test]
+fn a_folder_reached_through_a_link_finds_the_places_of_its_books() {
+    let desk = Desk::new();
+    let book = desk.open(desk.add("a/1.cbz", 5)).unwrap().id;
+    desk.librarian.send(Command::SavePlace {
+        book,
+        place: at(3),
+        share: 0.6,
+    });
+    let link = desk.folder.path().join("link");
+    std::os::unix::fs::symlink(desk.books(), &link).unwrap();
+    desk.librarian.send(Command::SetFolders(vec![link]));
+    let library = desk.library(|library| !library.is_empty() && !library.searching);
+    let found = &library.series[0].books[0];
+    assert_eq!((found.id, found.progress.place), (book, at(3)));
+}
+
+#[test]
+fn a_search_asked_for_says_how_many_books_are_new() {
+    let desk = Desk::new();
+    desk.use_books();
+    desk.settled();
+    desk.add("a/1.cbz", 1);
+    desk.librarian.send(Command::Refresh);
+    let new = desk.wait(|event| match event {
+        Event::Refreshed(new) => Some(new),
+        _ => None,
+    });
+    assert_eq!(new, 1);
+}

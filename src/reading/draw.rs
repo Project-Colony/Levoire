@@ -8,7 +8,7 @@ use super::{Action, Drag, Message, Open, Reader, Stage, Zoom, words_about_next};
 use crate::i18n::{t, t_with};
 use crate::library::Library;
 use crate::picture::PageError;
-use crate::reader::{Direction, Mode, PageState, Reading};
+use crate::reader::{Direction, Mode, PageState, Reading, Which};
 use crate::wording;
 use colony_ui::Typography;
 use colony_ui::theme::Palette;
@@ -29,8 +29,8 @@ use iced::{
 /// Around the page.
 pub const NIGHT: Color = Color::from_rgb8(0x0b, 0x0d, 0x10);
 /// The words on it.
-const WORDS: Color = Color::from_rgb8(0xd9, 0xdd, 0xe3);
-const QUIET_WORDS: Color = Color::from_rgb8(0x9a, 0xa3, 0xae);
+pub const WORDS: Color = Color::from_rgb8(0xd9, 0xdd, 0xe3);
+pub const QUIET_WORDS: Color = Color::from_rgb8(0x9a, 0xa3, 0xae);
 /// The progress line, and its distance from the edge.
 const THREAD: f32 = 4.0;
 const THREAD_IN_USE: f32 = 10.0;
@@ -102,19 +102,26 @@ fn is_backward(reader: &Reader) -> bool {
             .is_some_and(|reading| reading.direction() == Direction::RightToLeft)
 }
 
-/// Whether the page under the pointer could not be read.
-pub fn failed_page_at(reader: &Reader, at: Point) -> bool {
+/// The part in the window of each page that could not be read, with its number
+/// and the reason.
+pub fn failed_pages(reader: &Reader) -> Vec<(Rectangle, usize, &PageError)> {
     let Stage::Open(open) = &reader.stage else {
-        return false;
+        return Vec::new();
     };
-    let at = Point::new(at.x - reader.inset, at.y);
-    open.chapters.visible().iter().any(|(which, placed)| {
-        let bounds = Rectangle::new(
-            Point::new(placed.x, placed.y),
-            Size::new(placed.width, placed.height),
-        );
-        bounds.contains(at) && matches!(open.page(*which, placed.page), PageState::Failed(_))
-    })
+    let window = Rectangle::with_size(reader.size);
+    let pages = open.chapters.visible().into_iter();
+    pages
+        .filter_map(|(which, placed)| {
+            let PageState::Failed(error) = open.page(which, placed.page) else {
+                return None;
+            };
+            let bounds = Rectangle::new(
+                Point::new(placed.x + reader.inset, placed.y),
+                Size::new(placed.width, placed.height),
+            );
+            Some((bounds.intersection(&window)?, placed.page + 1, error))
+        })
+        .collect()
 }
 
 fn plain(bounds: Rectangle) -> Quad {
@@ -162,10 +169,8 @@ impl PageView<'_> {
                 Size::new(placed.width, placed.height),
             );
             match open.page(which, placed.page) {
-                PageState::Loading => renderer.fill_quad(plain(page), ghost),
-                PageState::Failed(error) => {
+                PageState::Loading | PageState::Failed(_) => {
                     renderer.fill_quad(plain(page), ghost);
-                    self.failed_page(renderer, placed.page, error, page, bounds);
                 }
                 PageState::Ready(picture) => {
                     let (width, height) = (picture.width as f32, picture.height as f32);
@@ -188,52 +193,29 @@ impl PageView<'_> {
         }
     }
 
-    fn failed_page(
-        &self,
-        renderer: &mut Renderer,
-        number: usize,
-        error: &PageError,
-        page: Rectangle,
-        clip: Rectangle,
-    ) {
-        // The words stay in the window when the page is longer than it.
-        let Some(shown) = page.intersection(&clip) else {
-            return;
-        };
-        let size = self.typo.sz(13);
-        let width = (shown.width - 24.0).clamp(40.0, 460.0 * self.typo.scale);
-        let middle = if page.height > clip.height {
-            shown.center()
-        } else {
-            page.center()
-        };
-        let words = format!(
-            "{}\n{}\n{}",
-            t_with("reading_page", &[("page", &(number + 1).to_string())]),
-            error.message(),
-            t("reading_retry"),
-        );
-        self.write(
-            renderer,
-            words,
-            middle,
-            (size, self.typo.regular, WORDS),
-            (width, clip),
-        );
-    }
-
     /// The words between two chapters of a strip.
     fn bands(&self, renderer: &mut Renderer, open: &Open, bounds: Rectangle) {
         for band in open.chapters.bands() {
-            let Some(chapter) = open.chapter(band.under) else {
+            // The offer of what comes next says it already, in this same space.
+            let is_said = band.under == Which::Current && self.reader.offer == Some(true);
+            let Some(chapter) = open.chapter(band.under).filter(|_| !is_said) else {
                 continue;
             };
+            let reading = open.chapters.get(band.under);
+            let known = self.library.find(chapter.book.id);
+            let is_read = reading.is_some_and(Reading::is_finished)
+                || known.is_some_and(|(series, index)| series.books[index].progress.finished);
             let read = t_with(
-                "reading_chapter_read",
+                if is_read {
+                    "reading_chapter_read"
+                } else {
+                    "reading_chapter_end"
+                },
                 &[("chapter", &wording::name(&chapter.book))],
             );
             let (next, left_out) = self.reader.following(band.under, self.library);
-            let next_words = words_about_next(next, left_out);
+            let is_alone = self.reader.is_alone(self.library);
+            let next_words = words_about_next(next, left_out, is_alone);
             let middle = Point::new(bounds.center_x(), bounds.y + band.y + band.height / 2.0);
             let (small, large) = (self.typo.sz(13), self.typo.sz(18));
             let width = (bounds.width - 40.0).max(60.0);
@@ -256,7 +238,9 @@ impl PageView<'_> {
 
     fn thread(&self, renderer: &mut Renderer, open: &Open, bounds: Rectangle) {
         let reader = self.reader;
-        let reading = open.chapters.current();
+        let which = open.chapters.in_the_middle();
+        let is_entering = which == Which::After;
+        let reading = open.chapters.get(which).unwrap_or(open.chapters.current());
         let dragged = match reader.drag {
             Some(Drag::Thread(share)) => Some(share),
             _ => None,
@@ -301,14 +285,19 @@ impl PageView<'_> {
             let middle = (share as f32).clamp(half, 1.0 - half);
             part(middle - half, middle + half, thickness)
         };
-        for (page, _) in &open.current.parts {
+        let parts = open
+            .chapter(which)
+            .map_or(&[][..], |chapter| &chapter.parts);
+        for (page, _) in parts {
             let at = reading.share_of(crate::reader::Position {
                 page: *page,
                 offset: 0.0,
             });
             renderer.fill_quad(plain(tick(at, 2.0, thickness)), NIGHT);
         }
-        for bookmark in &reader.bookmarks {
+        // They are those of the chapter that is still at the top.
+        let bookmarks: &[_] = if is_entering { &[] } else { &reader.bookmarks };
+        for bookmark in bookmarks {
             let at = reading.share_of(bookmark.place.position);
             renderer.fill_quad(
                 plain(tick(at, 5.0, thickness + 6.0)),
@@ -319,26 +308,19 @@ impl PageView<'_> {
             let at = reading.share_of(left);
             renderer.fill_quad(plain(tick(at, 4.0, thickness)), WORDS);
         }
-        // Under the page, the controls already say it.
-        if in_use || (upright && reader.controls.is_there()) {
-            self.thread_words(renderer, reading, share, dragged, bounds);
+        if in_use {
+            let page = match dragged {
+                Some(share) => reading.at_share(share).page,
+                None if is_entering => 0,
+                None => reading.current_page(),
+            };
+            let words = format!("{} / {}", page + 1, reading.page_count());
+            self.thread_words(renderer, words, share, bounds);
         }
     }
 
     /// "14 / 52", next to the line.
-    fn thread_words(
-        &self,
-        renderer: &mut Renderer,
-        reading: &Reading,
-        share: f32,
-        dragged: Option<f64>,
-        bounds: Rectangle,
-    ) {
-        let page = match dragged {
-            Some(share) => reading.at_share(share).page,
-            None => reading.current_page(),
-        };
-        let words = format!("{} / {}", page + 1, reading.page_count());
+    fn thread_words(&self, renderer: &mut Renderer, words: String, share: f32, bounds: Rectangle) {
         let size = self.typo.sz(12);
         let label = Size::new(
             wording::width(&words, size, self.typo.bold) + 16.0,
@@ -525,20 +507,13 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
                         self.thread(renderer, open, bounds);
                     });
                 }
-                Stage::Opening(since) => {
+                Stage::Opening { since, .. } => {
                     if self.now.saturating_duration_since(*since) > SLOW {
                         self.say(renderer, t("reading_opening").to_string(), bounds);
                     }
                 }
-                Stage::Failed(error) => {
-                    let words = format!(
-                        "{}\n\n{}\n\n{}",
-                        self.reader.book.title,
-                        error.message(),
-                        t("reading_retry"),
-                    );
-                    self.say(renderer, words, bounds);
-                }
+                // Said by the controls, with buttons.
+                Stage::Failed(_) => {}
             }
         });
     }

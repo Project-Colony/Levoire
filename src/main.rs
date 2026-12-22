@@ -97,6 +97,11 @@ fn main() -> ExitCode {
         }
     };
 
+    if !has_display() {
+        eprintln!("{}", t_with("no_display", &[("name", NAME)]));
+        return ExitCode::FAILURE;
+    }
+
     // Before the log, which belongs to the one that is already open.
     let requests = match single_instance::claim(&request) {
         Claim::First(requests) => Cell::new(requests),
@@ -142,6 +147,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Without a desktop, iced ends with a panic instead of an error.
+fn has_display() -> bool {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .into_iter()
+            .any(is_set)
 }
 
 /// A windowed build starts with no console, so the text of `--version`,

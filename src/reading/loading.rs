@@ -1,10 +1,10 @@
 //! Opening the book, the chapters around it and their pages.
 
 use super::{
-    Chapter, Desk, Message, Neighbour, Open, Reader, Stage, open_file, save_place, set_view,
+    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, open_file, save_place, set_view,
 };
 use crate::archive::BookError;
-use crate::i18n::t;
+use crate::i18n::{t, t_with};
 use crate::library::{Book, BookId, Command, Library};
 use crate::reader::{
     self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Position, Reading, Which,
@@ -39,23 +39,20 @@ impl Reader {
     }
 
     pub(super) fn opened(&mut self, book: OpenBook, desk: &Desk<'_>) -> Task<Message> {
-        let start = self.book.progress.start();
-        let position = book.find(start.position, start.checksum);
-        let guessed = self.choice.mode.is_none();
-        let task = if guessed {
-            self.choice.mode = Some(book.mode);
-            self.keep_choice(desk);
-            if self.is_whole() {
-                self.say(t(match book.mode {
-                    Mode::Strip => "reading_as_strip",
-                    Mode::Page => "reading_as_pages",
-                }));
-            }
-            Task::none()
-        } else {
-            Task::none()
+        let Stage::Opening { at, left, .. } = self.stage else {
+            return Task::none();
         };
-        let (chapter, reading, sizes) = self.start_chapter(self.book.clone(), &book, position);
+        let position = book.find(at.position, at.checksum);
+        self.guess = Some(book.mode);
+        let (chapter, mut reading, sizes) = self.start_chapter(self.book.clone(), &book, position);
+        if let Some(left) = left.filter(|left| *left != position) {
+            reading.came_from(left);
+            let page = (left.page + 1).to_string();
+            let text = t_with("reading_place_left", &[("page", &page)]);
+            self.say(text, Some(("reading_return", Action::Return)), desk.now);
+        } else if self.is_whole() && self.is_new && self.choice.mode.is_none() {
+            self.present(book.mode, desk);
+        }
         self.stage = Stage::Open(Box::new(Open {
             chapters: Chapters::new(reading),
             current: chapter,
@@ -64,7 +61,29 @@ impl Reader {
             pages: Pages::default(),
         }));
         (desk.send)(Command::ListBookmarks(self.book.id));
-        Task::batch([task, sizes, self.load()])
+        Task::batch([sizes, self.load()])
+    }
+
+    /// Says how a book is shown, the first time one of its series is opened, and
+    /// how to leave it the first time of all.
+    fn present(&mut self, mode: Mode, desk: &Desk<'_>) {
+        let was_opened = |book: &Book| book.id != self.book.id && book.progress.opened.is_some();
+        let series = self.series(desk.library);
+        if series.is_some_and(|series| series.books.iter().any(was_opened)) {
+            return;
+        }
+        let mut books = desk.library.series.iter().flat_map(|series| &series.books);
+        let is_first = !books.any(was_opened);
+        let (text, other) = match mode {
+            Mode::Strip => ("reading_as_strip", "reading_show_pages"),
+            Mode::Page => ("reading_as_pages", "reading_show_strip"),
+        };
+        let mut text = t(text).to_string();
+        if is_first {
+            text.push('\n');
+            text.push_str(t("reading_how_to_leave"));
+        }
+        self.say(text, Some((other, Action::ToggleMode)), desk.now);
     }
 
     pub(super) fn start_chapter(
@@ -74,7 +93,7 @@ impl Reader {
         position: Position,
     ) -> (Chapter, Reading, Task<Message>) {
         let archive = opened.archive.clone();
-        let mode = self.choice.mode.unwrap_or(opened.mode);
+        let mode = self.mode().unwrap_or(opened.mode);
         let direction = self
             .choice
             .direction
@@ -107,7 +126,7 @@ impl Reader {
         if !self.is_whole() {
             return Task::none();
         }
-        let mode = self.choice.mode;
+        let mode = self.mode();
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
@@ -212,6 +231,7 @@ impl Reader {
         }
         self.book = open.current.book.clone();
         self.bookmarks.clear();
+        self.noting = false;
         (desk.send)(Command::ListBookmarks(self.book.id));
     }
 }

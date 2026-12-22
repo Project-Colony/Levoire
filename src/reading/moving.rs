@@ -4,6 +4,7 @@ use super::draw;
 use super::{Action, Desk, Drag, Message, Reader, Stage, open_file};
 use crate::i18n::t;
 use crate::library::Book;
+use crate::library::Place;
 use crate::reader::{Crossed, Mode, Position, Step, Which};
 use iced::mouse::ScrollDelta;
 use iced::time::{Duration, Instant};
@@ -100,48 +101,65 @@ impl Reader {
             return self.open_chapter(forward, desk);
         }
         if forward {
+            // The end can be reached by a jump: going on from there is reading.
+            if let Stage::Open(open) = &mut self.stage {
+                open.chapters.current_mut().rest();
+            }
             self.touch(desk.now);
             self.save(desk);
         }
         // At the start, there is something to say only when a chapter is there.
         let is_there = desk.library.around(self.book.id, forward).0.is_some();
         self.offer = (forward || is_there).then_some(forward);
+        self.word = None;
         Task::none()
     }
 
     pub(super) fn open_chapter(&mut self, forward: bool, desk: &Desk<'_>) -> Task<Message> {
         let Some(book) = desk.library.around(self.book.id, forward).0 else {
             if self.offer.is_none() {
-                self.say(t(if forward {
+                let word = if forward {
                     "reading_last_one"
                 } else {
                     "reading_first_one"
-                }));
+                };
+                self.say(t(word).to_string(), None, desk.now);
             }
             return Task::none();
         };
         self.save(desk);
-        let mut book = book.clone();
         // Turning a page back into a chapter shows its end, where the reading
-        // stopped, and turning one forward its start.
-        if self.offer == Some(false) {
-            book.progress.place.position = Position {
+        // stopped.
+        let at = (self.offer == Some(false)).then(|| Place {
+            position: Position {
                 page: book.pages.unwrap_or(1).saturating_sub(1),
                 offset: 0.0,
-            };
-            book.progress.place.checksum = None;
-            book.progress.share = 0.99;
-        }
-        self.open_other(book, desk.now)
+            },
+            checksum: None,
+        });
+        self.open_other(book.clone(), at, desk.now)
     }
 
-    /// Shows another book in the same place.
-    pub fn open_other(&mut self, book: Book, now: Instant) -> Task<Message> {
+    /// Shows another book in the same place of the window: where the reader left
+    /// it, or `at` another place.
+    pub(super) fn open_other(
+        &mut self,
+        book: Book,
+        at: Option<Place>,
+        now: Instant,
+    ) -> Task<Message> {
         let _ = self.glide.finish();
         self.offer = None;
         self.panel = None;
         self.bookmarks.clear();
-        self.stage = Stage::Opening(now);
+        self.noting = false;
+        self.guess = None;
+        self.is_new = book.progress.opened.is_none();
+        self.stage = Stage::Opening {
+            since: now,
+            at: at.unwrap_or_else(|| book.progress.start()),
+            left: None,
+        };
         self.book = book;
         self.touch(now);
         open_file(&self.book, self.choice.mode, Message::Opened)
@@ -173,9 +191,18 @@ impl Reader {
             && now.saturating_duration_since(self.pointer_moved) > POINTER_STAYS
     }
 
-    pub(super) fn press(&mut self, at: Point, now: Instant) {
-        self.pointer_moved = now;
-        self.drag = Some(match draw::thread_share(self, at) {
+    pub(super) fn press(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {
+        self.pointer_moved = desk.now;
+        let share = draw::thread_share(self, at);
+        let mut task = Task::none();
+        // The line is the one of the chapter in the middle of the window.
+        if share.is_some()
+            && let Stage::Open(open) = &self.stage
+            && open.chapters.in_the_middle() == Which::After
+        {
+            task = self.scroll(open.chapters.distance_to_next(), desk);
+        }
+        self.drag = Some(match share {
             Some(share) => Drag::Thread(share),
             None => Drag::Page {
                 from: at,
@@ -183,6 +210,7 @@ impl Reader {
                 moved: false,
             },
         });
+        task
     }
 
     pub(super) fn drag_to(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {
@@ -228,9 +256,6 @@ impl Reader {
     pub(super) fn click(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {
         if self.panel.take().is_some() {
             return Task::none();
-        }
-        if draw::failed_page_at(self, at) {
-            return self.act(Action::Retry, desk);
         }
         let side = at.x / self.size.width.max(1.0);
         let is_page = self

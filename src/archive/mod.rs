@@ -12,6 +12,7 @@ pub use comic_info::ComicInfo;
 use crate::i18n::{t, t_with};
 use crate::library::natural;
 use crate::picture::PageError;
+use crate::wording;
 use shared_file::SharedFile;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -35,6 +36,9 @@ const MAX_INDEX: u64 = 16 << 20;
 const MAX_PAGE: u64 = 200 << 20;
 /// The largest `ComicInfo.xml`.
 const MAX_INFO: u64 = 1 << 20;
+/// How much is searched for the next page of an archive whose index is lost.
+/// It is more than the largest page.
+const MAX_SEARCH: u64 = 256 << 20;
 /// How much of a page is read to learn its dimensions.
 const HEAD: u64 = 64 << 10;
 
@@ -82,7 +86,7 @@ impl From<io::Error> for BookError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::Missing,
-            _ => Self::Unreadable(error.to_string()),
+            _ => Self::Unreadable(wording::reason(&error)),
         }
     }
 }
@@ -342,6 +346,7 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
 fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
     let mut contents = Contents::default();
     let mut reader = BufReader::new(file.clone());
+    let mut searched = 0;
 
     for _ in 0..MAX_ENTRIES {
         let start = reader.stream_position()?;
@@ -361,9 +366,10 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
         };
         if !is_readable {
             reader.seek(SeekFrom::Start(start + 1))?;
-            if !find_header(&mut reader)? {
+            if !find_header(&mut reader, MAX_SEARCH.saturating_sub(searched))? {
                 break;
             }
+            searched += reader.stream_position()? - start;
         }
     }
 
@@ -377,12 +383,16 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
     Ok(contents)
 }
 
-/// Moves to the next place that looks like the start of a file in the archive.
-fn find_header(reader: &mut BufReader<SharedFile>) -> io::Result<bool> {
+/// Moves to the next place that looks like the start of a file in the archive,
+/// not further than `most`.
+fn find_header(reader: &mut BufReader<SharedFile>, most: u64) -> io::Result<bool> {
     const HEADER: u32 = u32::from_be_bytes(*b"PK\x03\x04");
     let mut last = 0;
     let mut byte = [0];
-    while reader.read(&mut byte)? == 1 {
+    for _ in 0..most {
+        if reader.read(&mut byte)? == 0 {
+            return Ok(false);
+        }
         last = last << 8 | u32::from(byte[0]);
         if last == HEADER {
             reader.seek_relative(-4)?;

@@ -10,7 +10,9 @@ use super::{BookId, Bookmark, BookmarkId, Place, Progress, SeriesChoice};
 use crate::archive::BookError;
 use crate::i18n::{t, t_with};
 use crate::reader::{Direction, Fit, Mode, Position};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
+use crate::wording;
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, params};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,10 +85,14 @@ pub enum StoreProblem {
     /// Damaged. It was set aside under this name, and the copy made that day
     /// took its place.
     Restored { aside: PathBuf, day: String },
+    /// Gone or empty, as after a power cut. The copy made that day took its
+    /// place.
+    Replaced { day: String },
     /// Damaged and without a good copy. It was set aside under this name and a
     /// new one was started.
     SetAside(PathBuf),
-    /// It cannot be opened, with the reason. This session is not saved.
+    /// It cannot be written, with the reason. What it holds is shown when it can
+    /// still be read, but this session is not saved.
     Unavailable(String),
 }
 
@@ -99,6 +105,7 @@ impl StoreProblem {
                 "library_restored",
                 &[("path", &aside.display().to_string()), ("day", day)],
             ),
+            Self::Replaced { day } => t_with("library_replaced", &[("day", day)]),
             Self::SetAside(path) => t_with(
                 "library_set_aside",
                 &[("path", &path.display().to_string())],
@@ -130,14 +137,16 @@ impl Store {
     /// Opens the database, and always gives one that works: when the file
     /// cannot be used, the problem says what became of it.
     pub fn open(path: &Path) -> (Self, Option<StoreProblem>) {
-        let (store, problem) = match Self::at(path) {
+        // Copies without a database: it was lost, this is not a first start.
+        let can_be_new = copies(path).is_ok_and(|copies| copies.is_empty());
+        let (store, problem) = match Self::at(path, can_be_new) {
             Ok(store) => (store, None),
             Err(OpenError::Newer) => return (Self::in_memory(), Some(StoreProblem::Newer)),
             Err(OpenError::Damaged) => match Self::repair(path) {
                 Ok((store, problem)) => (store, Some(problem)),
-                Err(error) => return Self::unavailable(error),
+                Err(error) => return Self::unavailable(path, error),
             },
-            Err(error) => return Self::unavailable(error),
+            Err(error) => return Self::unavailable(path, error),
         };
         if let Err(error) = store.copy_of_the_day(path) {
             tracing::warn!("the database was not copied: {error:?}");
@@ -145,12 +154,42 @@ impl Store {
         (store, problem)
     }
 
-    fn unavailable(error: OpenError) -> (Self, Option<StoreProblem>) {
+    /// A full or read-only disk keeps nothing from being read, so the places
+    /// still show.
+    fn unavailable(path: &Path, error: OpenError) -> (Self, Option<StoreProblem>) {
         let reason = match error {
             OpenError::Other(reason) => reason,
             error => format!("{error:?}"),
         };
-        (Self::in_memory(), Some(StoreProblem::Unavailable(reason)))
+        let store = Self::read_only(path).unwrap_or_else(|error| {
+            tracing::warn!("the database cannot be read either: {error:?}");
+            Self::in_memory()
+        });
+        (store, Some(StoreProblem::Unavailable(reason)))
+    }
+
+    /// What the database holds, copied in memory.
+    fn read_only(path: &Path) -> Result<Self, OpenError> {
+        let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut store = Self {
+            db: Connection::open_in_memory()?,
+        };
+        let copied = Connection::open_with_flags(path, read_only)
+            .and_then(|file| copy_all(&file, &mut store.db));
+        if copied.is_err() {
+            // Reading the log of the last changes takes room on the disk. The
+            // file alone is complete up to the last time Levoire was closed.
+            let file = Connection::open_with_flags(
+                format!("file:{}?immutable=1", uri_path(path)),
+                read_only | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            copy_all(&file, &mut store.db)?;
+        }
+        if store.version()? > MIGRATIONS.len() {
+            return Err(OpenError::Newer);
+        }
+        store.migrate(MIGRATIONS)?;
+        Ok(store)
     }
 
     /// Sets a damaged database aside and puts the most recent good copy in its
@@ -158,27 +197,28 @@ impl Store {
     fn repair(path: &Path) -> Result<(Self, StoreProblem), OpenError> {
         let aside = set_aside(path)?;
         for copy in copies(path)?.into_iter().rev() {
-            fs::copy(&copy, path)?;
-            if let Ok(store) = Self::at(path) {
-                let name = copy.file_stem().unwrap_or_default().to_string_lossy();
-                let day = name.trim_start_matches(COPY_NAME).to_string();
-                return Ok((store, StoreProblem::Restored { aside, day }));
+            put_in_place(&copy, path)?;
+            if let Ok(store) = Self::at(path, false) {
+                let day = day_of(&copy);
+                let problem = match aside {
+                    Some(aside) => StoreProblem::Restored { aside, day },
+                    None => StoreProblem::Replaced { day },
+                };
+                return Ok((store, problem));
             }
         }
         // The last copy tried is not good either.
         if path.exists() {
             fs::remove_file(path)?;
         }
-        Ok((Self::at(path)?, StoreProblem::SetAside(aside)))
+        let aside = aside.unwrap_or_else(|| path.to_path_buf());
+        Ok((Self::at(path, true)?, StoreProblem::SetAside(aside)))
     }
 
     /// Copies the database the first time it is opened each day.
     fn copy_of_the_day(&self, path: &Path) -> Result<(), OpenError> {
-        let day: String = self
-            .db
-            .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))?;
         let folder = copies_folder(path);
-        let copy = folder.join(format!("{COPY_NAME}{day}.db"));
+        let copy = folder.join(format!("{COPY_NAME}{}.db", today()?));
         if copy.exists() {
             return Ok(());
         }
@@ -201,6 +241,7 @@ impl Store {
             .to_str()
             .ok_or_else(|| OpenError::Other("the folder has a name that is not text".into()))?;
         self.db.execute("VACUUM INTO ?1", [name])?;
+        sync(&temporary)?;
         Ok(fs::rename(&temporary, copy)?)
     }
 
@@ -215,7 +256,8 @@ impl Store {
         store
     }
 
-    fn at(path: &Path) -> Result<Self, OpenError> {
+    /// Opens this file. Only a new database can be empty.
+    fn at(path: &Path, can_be_new: bool) -> Result<Self, OpenError> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
@@ -233,6 +275,9 @@ impl Store {
         let version = store.version()?;
         if version > MIGRATIONS.len() {
             return Err(OpenError::Newer);
+        }
+        if version == 0 && !can_be_new {
+            return Err(OpenError::Damaged);
         }
         if version > 0 && version < MIGRATIONS.len() {
             let folder = copies_folder(path);
@@ -400,14 +445,25 @@ impl Store {
         change.commit()
     }
 
+    /// Puts the book of this file back on the shelves.
+    pub fn remember(&self, path: &Path) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE books SET forgotten = 0 WHERE path = ?1",
+            [path_bytes(path)],
+        )?;
+        Ok(())
+    }
+
     // What the reader did.
 
-    /// Saves the place in a book that is being read.
+    /// Saves the place in a book that is being read. It becomes the last one
+    /// read, even after a session with the clock ahead.
     pub fn save_place(&self, id: BookId, place: Place, share: f64) -> rusqlite::Result<()> {
         self.db
             .prepare_cached(
                 "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, progress = ?5,
-                    opened = ?6, finished = finished OR ?5 >= 1, put_back = 0 WHERE id = ?1",
+                    opened = max(?6, (SELECT coalesce(max(opened), 0) + 1 FROM books WHERE id <> ?1)),
+                    finished = finished OR ?5 >= 1, put_back = 0 WHERE id = ?1",
             )?
             .execute(params![
                 id.0,
@@ -462,7 +518,12 @@ impl Store {
             .collect()
     }
 
-    pub fn add_bookmark(&self, book: BookId, place: Place, note: &str) -> rusqlite::Result<()> {
+    pub fn add_bookmark(
+        &self,
+        book: BookId,
+        place: Place,
+        note: &str,
+    ) -> rusqlite::Result<BookmarkId> {
         self.db.execute(
             "INSERT INTO bookmarks (book, page, offset, page_checksum, note, created)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -475,7 +536,7 @@ impl Store {
                 now()
             ],
         )?;
-        Ok(())
+        Ok(BookmarkId(self.db.last_insert_rowid()))
     }
 
     pub fn set_note(&self, bookmark: BookmarkId, note: &str) -> rusqlite::Result<()> {
@@ -722,15 +783,43 @@ impl From<rusqlite::Error> for OpenError {
     fn from(error: rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
             Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Self::Damaged,
-            _ => Self::Other(error.to_string()),
+            _ => {
+                tracing::error!("database: {error}");
+                Self::Other(reason(&error))
+            }
         }
     }
 }
 
 impl From<std::io::Error> for OpenError {
     fn from(error: std::io::Error) -> Self {
-        Self::Other(error.to_string())
+        tracing::error!("database: {error}");
+        Self::Other(wording::reason(&error))
     }
+}
+
+/// Why the database could not be used, in the active language when it is one
+/// of the usual reasons.
+pub fn reason(error: &rusqlite::Error) -> String {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DiskFull) => t("reason_disk_full").to_string(),
+        Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied | ErrorCode::CannotOpen) => {
+            t("reason_refused").to_string()
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn copy_all(from: &Connection, to: &mut Connection) -> rusqlite::Result<()> {
+    Backup::new(from, to)?.run_to_completion(1_000, Duration::ZERO, None)
+}
+
+/// A path as SQLite reads it in a URI.
+fn uri_path(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    path.replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23")
 }
 
 /// The start of the name of a daily copy. The day follows.
@@ -740,7 +829,33 @@ fn copies_folder(path: &Path) -> PathBuf {
     path.with_file_name("backups")
 }
 
-/// The daily copies, the oldest first.
+/// The date of today, in the form it has in the name of a copy.
+fn today() -> rusqlite::Result<String> {
+    Connection::open_in_memory()?.query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
+}
+
+fn day_of(copy: &Path) -> String {
+    let name = copy.file_stem().unwrap_or_default().to_string_lossy();
+    name.trim_start_matches(COPY_NAME).to_string()
+}
+
+/// Copies a daily copy to the place of the database. The disk has it before it
+/// takes the name, or a power cut could leave an empty file.
+fn put_in_place(copy: &Path, path: &Path) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    fs::copy(copy, &temporary)?;
+    sync(&temporary)?;
+    fs::rename(&temporary, path)
+}
+
+/// Waits until the disk has all of a file. Windows wants the right to write it.
+fn sync(path: &Path) -> std::io::Result<()> {
+    fs::File::options().write(true).open(path)?.sync_all()
+}
+
+/// The daily copies, the oldest first. One dated after today was made with the
+/// clock ahead: nobody knows how old it is, so it counts as older than the
+/// others.
 fn copies(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let folder = match fs::read_dir(copies_folder(path)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -753,13 +868,17 @@ fn copies(path: &Path) -> std::io::Result<Vec<PathBuf>> {
             name.starts_with(COPY_NAME) && name.ends_with(".db")
         })
         .collect();
-    copies.sort();
+    let today = today().unwrap_or_else(|_| "9999".to_string());
+    copies.sort_by_cached_key(|copy| (day_of(copy) <= today, copy.clone()));
     Ok(copies)
 }
 
 /// Renames a damaged database instead of deleting it: someone could still save
-/// the positions it holds.
-fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+/// the positions it holds. `None` when there was nothing in it.
+fn set_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if fs::metadata(path).map_or(0, |file| file.len()) == 0 {
+        return Ok(None);
+    }
     let with_suffix = |path: &Path, suffix: &str| {
         let mut name = path.as_os_str().to_os_string();
         name.push(suffix);
@@ -771,7 +890,7 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
     for log in ["-wal", "-shm"] {
         let _ = fs::rename(with_suffix(path, log), with_suffix(&aside, log));
     }
-    Ok(aside)
+    Ok(Some(aside))
 }
 
 #[cfg(test)]
@@ -1076,9 +1195,12 @@ mod tests {
         for old in fs::read_dir(&backups).unwrap() {
             fs::remove_file(old.unwrap().path()).unwrap();
         }
+        let good = backups.join("library-2020-01-01.db");
         drop(Store::open(&path));
+        let today = copies(&path).unwrap().remove(0);
+        fs::rename(&today, &good).unwrap();
         // A more recent copy, but a bad one.
-        fs::write(backups.join("library-9999-01-01.db"), "nothing").unwrap();
+        fs::write(&today, "nothing").unwrap();
         damage(&path);
 
         let (store, problem) = Store::open(&path);
@@ -1087,7 +1209,106 @@ mod tests {
             panic!("{problem:?}");
         };
         assert!(aside.exists());
-        assert_eq!((day.len(), day.starts_with("20")), (10, true), "{day}");
+        assert_eq!(day, "2020-01-01");
+    }
+
+    /// A power cut can leave the name without the contents.
+    #[test]
+    fn a_lost_database_is_replaced_by_the_last_copy() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        drop(Store::open(&path));
+        let new = vec![found("/l/1.cbz", 0)];
+        let (mut store, _) = Store::open(&path);
+        store
+            .apply(&Changes {
+                new,
+                ..Changes::default()
+            })
+            .unwrap();
+        let good = copies_folder(&path).join("library-2020-01-01.db");
+        store.copy_to(&good).unwrap();
+        drop(store);
+        for copy in copies(&path).unwrap() {
+            if copy != good {
+                fs::remove_file(copy).unwrap();
+            }
+        }
+
+        let lose: [&dyn Fn(); 3] = [
+            &|| fs::write(&path, "").unwrap(),
+            &|| fs::write(&path, [0; 40_960]).unwrap(),
+            &|| fs::remove_file(&path).unwrap(),
+        ];
+        for lose in lose {
+            lose();
+            let (store, problem) = Store::open(&path);
+            assert!(problem.is_some(), "it is said");
+            assert_eq!(store.known().unwrap().len(), 1);
+            drop(store);
+            let today = copies(&path).unwrap().pop().unwrap();
+            assert_ne!(today, good);
+            fs::remove_file(today).unwrap();
+        }
+    }
+
+    #[test]
+    fn copies_made_with_the_clock_ahead_do_not_replace_those_of_today() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        drop(Store::open(&path));
+        let today = copies(&path).unwrap().remove(0);
+        for day in 1..=7 {
+            let ahead = today.with_file_name(format!("library-2999-01-0{day}.db"));
+            fs::copy(&today, ahead).unwrap();
+        }
+        fs::remove_file(&today).unwrap();
+
+        drop(Store::open(&path));
+        let kept = copies(&path).unwrap();
+        assert_eq!(kept.len(), COPIES);
+        assert_eq!(kept.last(), Some(&today), "and it is the first to restore");
+    }
+
+    #[test]
+    fn the_last_book_read_is_the_last_one_whatever_the_clock_was() {
+        let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz"]);
+        let ahead = Progress {
+            opened: Some(now() + 1_000_000_000),
+            ..Progress::default()
+        };
+        store.set_progress(&[(ids[0], ahead)]).unwrap();
+        store.save_place(ids[1], at(1, 0.0), 0.5).unwrap();
+        let opened = |id| book(&store, id).progress.opened;
+        assert!(opened(ids[1]) > opened(ids[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_refuses_writing_still_shows_the_library() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join("100% sure?");
+        let path = data.join("library.db");
+        let (mut store, _) = Store::open(&path);
+        store
+            .apply(&Changes {
+                new: vec![found("/l/1.cbz", 0)],
+                ..Changes::default()
+            })
+            .unwrap();
+        drop(store);
+        let allow = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(&path, 0o444);
+        allow(&data, 0o555);
+        let (store, problem) = Store::open(&path);
+        allow(&data, 0o755);
+
+        assert!(matches!(problem, Some(StoreProblem::Unavailable(_))));
+        assert_eq!(store.known().unwrap().len(), 1);
     }
 
     #[test]
@@ -1101,6 +1322,7 @@ mod tests {
         }
         fs::write(backups.join("mine.db"), "").unwrap();
 
+        drop(Store::at(&path, true));
         drop(Store::open(&path));
         let kept = copies(&path).unwrap();
         assert_eq!(kept.len(), COPIES);
