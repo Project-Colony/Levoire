@@ -54,19 +54,30 @@ pub fn terminated() -> impl Stream<Item = ()> {
     iced::futures::stream::once(wait_for_the_end())
 }
 
+/// The session that ends, Ctrl+C in the terminal, or the terminal closed.
 #[cfg(unix)]
 async fn wait_for_the_end() {
     use tokio::signal::unix::{SignalKind, signal};
 
-    match signal(SignalKind::terminate()) {
-        Ok(mut signal) => {
-            signal.recv().await;
-        }
-        Err(error) => {
-            tracing::warn!("cannot wait for the end of the session: {error}");
-            std::future::pending::<()>().await;
-        }
-    }
+    let ends = [
+        SignalKind::terminate(),
+        SignalKind::interrupt(),
+        SignalKind::hangup(),
+    ];
+    let ends = ends.map(|kind| {
+        Box::pin(async move {
+            match signal(kind) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(error) => {
+                    tracing::warn!("cannot wait for the end of the session: {error}");
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    });
+    iced::futures::future::select_all(ends).await;
 }
 
 /// The window is closed first there, which saves everything.

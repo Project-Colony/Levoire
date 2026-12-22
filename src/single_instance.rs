@@ -11,7 +11,7 @@ pub use unix::claim;
 /// What a launch asks from the Levoire already open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Nothing more than coming to the front.
+    /// Nothing more than coming to the front, or asking for it.
     Show,
     Open(PathBuf),
 }
@@ -48,12 +48,14 @@ mod unix {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// The longest path the system accepts, and then some.
     const LONGEST_REQUEST: u64 = 16 * 1024;
     /// How long the other side has to answer.
     const PATIENCE: Duration = Duration::from_secs(2);
+    /// How long between two tries, while the other one starts or ends.
+    const BETWEEN_TRIES: Duration = Duration::from_millis(20);
 
     /// Takes the place of the only Levoire of this session, or hands `request`
     /// to the one that has it.
@@ -81,13 +83,17 @@ mod unix {
     fn claim_in(folder: &Path, request: &Request) -> io::Result<Claim> {
         let lock = File::create(folder.join("levoire.lock"))?;
         let socket = folder.join("levoire.sock");
-        if lock.try_lock().is_err() {
-            return Ok(match send(&socket, request) {
-                Ok(()) => Claim::Sent,
-                // It is there but does not answer. A second window is better
-                // than nothing.
-                Err(_) => Claim::First(None),
-            });
+        let start = Instant::now();
+        while lock.try_lock().is_err() {
+            if send(&socket, request).is_ok() {
+                return Ok(Claim::Sent);
+            }
+            // The other one has the lock a moment before it listens. If it never
+            // answers, a second window is better than nothing.
+            if start.elapsed() > PATIENCE {
+                return Ok(Claim::First(None));
+            }
+            thread::sleep(BETWEEN_TRIES);
         }
 
         // Left by a Levoire that did not end well.
@@ -161,6 +167,26 @@ mod unix {
 
             drop(first);
             assert!(matches!(claim(Request::Show), Claim::First(Some(_))));
+        }
+
+        #[test]
+        fn two_launches_at_once_give_one_window() {
+            for _ in 0..50 {
+                let folder = tempfile::tempdir().unwrap();
+                let start = std::sync::Barrier::new(2);
+                let launch = || {
+                    start.wait();
+                    claim_in(folder.path(), &Request::Show).unwrap()
+                };
+                let (one, two) = thread::scope(|scope| {
+                    let two = scope.spawn(launch);
+                    (launch(), two.join().unwrap())
+                });
+                let windows = [&one, &two]
+                    .into_iter()
+                    .filter(|claim| matches!(claim, Claim::First(_)));
+                assert_eq!(windows.count(), 1);
+            }
         }
     }
 }
