@@ -549,6 +549,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "open_with",
         "Proposer Levoire dans «\u{a0}Ouvrir avec\u{a0}»",
     ),
+    ("open_with_types", "Pour les fichiers CBZ, CBR, CB7 et CBT."),
     (
         "open_with_desc",
         "Écrit un seul fichier, {path}. Un double clic ouvre toujours le même programme qu’avant\u{a0}: pour changer cela, choisissez Levoire dans les propriétés d’un fichier CBZ.",

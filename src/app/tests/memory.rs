@@ -36,7 +36,7 @@ impl Bench {
 
 /// A series of 60 chapters, the first 40 of them read.
 fn long_series() -> Bench {
-    let mut bench = Bench::new(WINDOW, true);
+    let mut bench = Bench::new(Size::new(700.0, 560.0), true);
     for chapter in 1..=60 {
         bench.add(&format!("A/Ch {chapter}.cbz"), 1, (80, 200));
     }

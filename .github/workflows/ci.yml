@@ -24,8 +24,8 @@ env:
   CARGO_TERM_COLOR: always
 
 # rustup is on every GitHub-hosted runner image, so there is no third-party
-# toolchain action to pin. No system packages on Linux: iced loads Wayland,
-# X11 and the graphics drivers at run time.
+# toolchain action to pin. No system packages to build on Linux: iced loads
+# Wayland, X11 and the graphics drivers at run time.
 
 jobs:
   linux:
@@ -42,6 +42,10 @@ jobs:
           rustup default stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # For the tests that unpack a RAR archive. They are skipped without it.
+      - name: Install bsdtar
+        run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
 
       - name: Format
         run: cargo fmt --check

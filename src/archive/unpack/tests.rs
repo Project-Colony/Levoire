@@ -29,7 +29,8 @@ impl Desk {
 
     fn run(&self, limits: &Limits) -> Result<Unpacked, BookError> {
         let packed = File::open(self.folder.path().join("packed")).unwrap();
-        run(&self.tool, packed, &self.folder.path().join("room"), limits)
+        let room = self.folder.path().join("room");
+        unpack_with(&self.tool, &packed, &room, limits)
     }
 
     fn files_left(&self) -> usize {
@@ -92,6 +93,18 @@ fn what_came_before_an_error_is_kept_with_its_reason() {
     let desk = Desk::new("echo 'The archive header is Encrypted' >&2; exit 1");
     let unpacked = desk.run(&SMALL).unwrap();
     assert_eq!(unpacked.problem, Some(BookError::Locked));
+}
+
+/// What the version 3.8.9 of Windows says, before it reads anything.
+#[test]
+fn a_version_that_fails_on_the_password_option_is_run_without_it() {
+    let desk = Desk::new(
+        "[ \"$1\" = -cf ] && exec cat\n\
+         echo \"PROGRAMMER ERROR: Function 'archive_read_add_passphrase' invoked\" >&2; exit 1",
+    );
+    let unpacked = desk.run(&SMALL).unwrap();
+    assert_eq!(unpacked.problem, None);
+    assert_eq!(contents(unpacked), "what is packed");
 }
 
 /// A program that waits for someone to read its complaints would never end.

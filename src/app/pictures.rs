@@ -144,7 +144,15 @@ struct Shelfmaker<'a> {
     now: i64,
 }
 
-impl Shelfmaker<'_> {
+impl<'a> Shelfmaker<'a> {
+    fn new(bench: &'a mut Bench) -> Self {
+        Self {
+            bench,
+            read: Vec::new(),
+            now: now(),
+        }
+    }
+
     fn book(&mut self, name: &str, pages: u32, colour: usize) {
         let path = self.bench.books().join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -256,6 +264,7 @@ fn stock(bench: &mut Bench) {
         }
     }
     maker.finish();
+    bench.send(Message::DismissNotice);
 }
 
 impl Bench {
@@ -791,32 +800,30 @@ fn pictures_of_the_truth() {
 /// files that are gone, bookmarks.
 fn truth_pictures() {
     let mut bench = Bench::new(DRAWING, true);
-    let mut maker = Shelfmaker {
-        bench: &mut bench,
-        read: Vec::new(),
-        // Read after the first books came, and before the last ones do.
-        now: now() + 20_000,
-    };
+    let mut books = Shelfmaker::new(&mut bench);
     for chapter in (1..=80).filter(|chapter| *chapter != 64) {
-        let name = format!("Série A/Ch {chapter}.cbz");
-        maker.book(&name, if chapter > 60 { 4 } else { 1 }, VIOLET);
-        if chapter < 63 {
-            maker.under_way(&name, 1.0, 200);
-        }
+        let pages = if chapter > 60 { 4 } else { 1 };
+        books.book(&format!("Série A/Ch {chapter}.cbz"), pages, VIOLET);
     }
-    maker.under_way("Série A/Ch 63.cbz", 0.45, 0);
-    for chapter in 1..=12 {
-        let name = format!("Le Long Hiver/Tome {chapter}.cbz");
-        maker.book(&name, 2, 0);
-        if chapter < 5 {
-            maker.under_way(&name, 1.0, 4 - i64::from(chapter));
-        }
+    for volume in 1..=12 {
+        books.book(&format!("Le Long Hiver/Tome {volume}.cbz"), 2, 0);
     }
     for (index, name) in NOVELS[..8].iter().enumerate() {
-        maker.book(&format!("{name}.cbz"), 2, index);
+        books.book(&format!("{name}.cbz"), 2, index);
     }
-    let after = maker.now;
-    maker.finish();
+    books.finish();
+
+    // Read after these came, and before the next ones do.
+    let mut reading = Shelfmaker::new(&mut bench);
+    for chapter in 1..63 {
+        reading.under_way(&format!("Série A/Ch {chapter}.cbz"), 1.0, 200);
+    }
+    for volume in 1..=4 {
+        reading.under_way(&format!("Le Long Hiver/Tome {volume}.cbz"), 1.0, 0);
+    }
+    reading.now += 1;
+    reading.under_way("Série A/Ch 63.cbz", 0.45, 0);
+    reading.finish();
 
     // What happened since: files that are gone, bookmarks, new chapters.
     let away = bench.folder.path().join("away");
@@ -832,15 +839,7 @@ fn truth_pictures() {
             note: "Le pont".into(),
         });
     }
-    let mut maker = Shelfmaker {
-        bench: &mut bench,
-        read: Vec::new(),
-        now: 0,
-    };
-    // Later than the last reading.
-    std::thread::sleep(std::time::Duration::from_millis(
-        (after - now()).max(0) as u64
-    ));
+    let mut maker = Shelfmaker::new(&mut bench);
     maker.book("Série A/Ch 81.cbz", 1, VIOLET);
     maker.book("Le Long Hiver/Tome 13.cbz", 1, 0);
     maker.book("Le Long Hiver/Tome 14.cbz", 1, 0);

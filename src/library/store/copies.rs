@@ -142,10 +142,7 @@ impl Store {
     /// Saves a copy where the user wants.
     pub fn save_copy(&self, copy: &Path) -> Result<(), CopyProblem> {
         let database = self.path.as_deref().ok_or(CopyProblem::NoLibrary)?;
-        // The library is not a copy of itself.
-        if fs::canonicalize(copy)
-            .is_ok_and(|copy| fs::canonicalize(database).is_ok_and(|database| database == copy))
-        {
+        if is_same_file(copy, database) {
             return Err(CopyProblem::Failed(t("copy_onto_library").into()));
         }
         Ok(self.copy_to(copy)?)
@@ -180,11 +177,21 @@ impl Store {
     /// Puts a copy in the place of the library, which is itself copied first.
     pub fn restore(&mut self, copy: &Path) -> Result<(), CopyProblem> {
         let database = self.path.clone().ok_or(CopyProblem::NoLibrary)?;
+        // Its last changes are in another file, and would be lost.
+        if is_same_file(copy, &database) {
+            return Err(CopyProblem::Failed(t("copy_onto_library").into()));
+        }
         // Brought to this version apart: the library changes at once, or not at
         // all.
         let mut restored = Self::in_memory();
         copy_all(&open_copy(copy)?, &mut restored.db)?;
         restored.migrate(MIGRATIONS)?;
+        // Everything has to be readable, or the shelves would stay empty.
+        let is_readable =
+            restored.known().is_ok() && restored.books().is_ok() && restored.choices().is_ok();
+        if !is_readable {
+            return Err(CopyProblem::NotACopy);
+        }
 
         let lock = self.lock.take().ok_or(CopyProblem::NoLibrary)?;
         let done = lock.alone(|| self.replace(&restored, &database));
@@ -200,6 +207,11 @@ impl Store {
         self.db.flush_prepared_statement_cache();
         Ok(copy_all(&restored.db, &mut self.db)?)
     }
+}
+
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    real(one).is_some_and(|one| real(other) == Some(one))
 }
 
 /// What a copy holds. Its file is only read.

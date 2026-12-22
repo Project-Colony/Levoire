@@ -197,7 +197,7 @@ impl Archive {
                 Self::new(Some(file), contents)
             }
             Container::Packed => {
-                let unpacked = unpack::unpack(opened)?;
+                let unpacked = unpack::unpack(&opened)?;
                 let file = SharedFile::new(unpacked.file)?;
                 let contents = stored::list(&file)?;
                 // What came out before a cut can still be read.

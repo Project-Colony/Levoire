@@ -33,7 +33,17 @@ pub fn file() -> Option<PathBuf> {
 /// The program that runs now: Colony installs it in a folder that is not in
 /// PATH.
 pub fn binary() -> io::Result<PathBuf> {
-    env::current_exe()
+    env::current_exe().map(without_mark)
+}
+
+/// Linux marks the path of a program whose file was replaced while it runs, as
+/// an update does. The new file has the name without the mark.
+fn without_mark(path: PathBuf) -> PathBuf {
+    let new = path
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+        .map(PathBuf::from);
+    new.filter(|_| !path.exists()).unwrap_or(path)
 }
 
 /// Whether the file is there and leads to this program.
@@ -202,6 +212,16 @@ mod tests {
         assert_eq!(quoted(Path::new("/a\"$b")).unwrap(), r#""/a\\"\\$b""#);
         assert_eq!(quoted(Path::new(r"/a\b")).unwrap(), r#""/a\\\\b""#);
         assert!(quoted(Path::new("/a\nExec=evil")).is_err());
+    }
+
+    #[test]
+    fn an_update_while_it_runs_does_not_change_the_path() {
+        let updated = without_mark("/opt/levoire (deleted)".into());
+        assert_eq!(updated, Path::new("/opt/levoire"));
+        assert_eq!(
+            without_mark("/opt/levoire".into()),
+            Path::new("/opt/levoire")
+        );
     }
 
     #[test]

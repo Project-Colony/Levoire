@@ -55,10 +55,30 @@ pub fn turn() -> MutexGuard<'static, ()> {
 /// Unpacks an archive whose first bytes are those of a RAR or a 7-Zip one. That
 /// very file is given to bsdtar, and not its name: another file could have
 /// taken the name since.
-pub fn unpack(mut packed: File) -> Result<Unpacked, BookError> {
+pub fn unpack(packed: &File) -> Result<Unpacked, BookError> {
     let tool = tool().ok_or(BookError::NoTool)?;
-    packed.rewind()?;
-    run(&tool, packed, &room()?, &LIMITS)
+    unpack_with(&tool, packed, &room()?, &LIMITS)
+}
+
+fn unpack_with(
+    tool: &Path,
+    packed: &File,
+    room: &Path,
+    limits: &Limits,
+) -> Result<Unpacked, BookError> {
+    let input = || {
+        let mut packed = packed.try_clone()?;
+        packed.rewind()?;
+        Ok::<File, io::Error>(packed)
+    };
+    // Without a password, it would ask for one in the terminal and wait. Some
+    // versions, that of Windows among them, fail on the option itself.
+    let (unpacked, refuses_option) =
+        run(tool, &["--passphrase", "levoire"], input()?, room, limits)?;
+    if refuses_option {
+        return Ok(run(tool, &[], input()?, room, limits)?.0);
+    }
+    Ok(unpacked)
 }
 
 /// Where the unpacked archives go.
@@ -137,7 +157,15 @@ impl Drop for Running {
     }
 }
 
-fn run(tool: &Path, packed: File, room: &Path, limits: &Limits) -> Result<Unpacked, BookError> {
+/// Runs bsdtar once. Also tells whether it stopped on the option for the
+/// password, and not on the archive.
+fn run(
+    tool: &Path,
+    options: &[&str],
+    packed: File,
+    room: &Path,
+    limits: &Limits,
+) -> Result<(Unpacked, bool), BookError> {
     fs::create_dir_all(room)?;
     if platform::free_space(room)? < limits.left {
         return Err(BookError::NoRoom);
@@ -145,8 +173,8 @@ fn run(tool: &Path, packed: File, room: &Path, limits: &Limits) -> Result<Unpack
     let mut file = tempfile::tempfile_in(room)?;
 
     let mut child = command(tool)
-        // Without a password, it would ask for one in the terminal and wait.
-        .args(["--passphrase", "levoire", "-cf", "-", "@-"])
+        .args(options)
+        .args(["-cf", "-", "@-"])
         .stdin(packed)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -188,8 +216,12 @@ fn run(tool: &Path, packed: File, room: &Path, limits: &Limits) -> Result<Unpack
 
     let is_whole = running.0.wait()?.success();
     let complaint = complaint.and_then(|complaint| complaint.join().ok());
+    let complaint = complaint.unwrap_or_default();
+    let refuses_option = !is_whole
+        && ["add_passphrase", "option --passphrase"]
+            .iter()
+            .any(|words| complaint.contains(words));
     let problem = (!is_whole).then(|| {
-        let complaint = complaint.unwrap_or_default();
         tracing::warn!("bsdtar: {}", complaint.trim());
         if complaint.contains("encrypt") || complaint.contains("passphrase") {
             BookError::Locked
@@ -197,7 +229,7 @@ fn run(tool: &Path, packed: File, room: &Path, limits: &Limits) -> Result<Unpack
             BookError::Damaged
         }
     });
-    Ok(Unpacked { file, problem })
+    Ok((Unpacked { file, problem }, refuses_option))
 }
 
 /// Reads on another thread, so that the wait for the next part can end.

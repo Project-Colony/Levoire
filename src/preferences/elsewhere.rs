@@ -43,13 +43,16 @@ fn content<'a>(typo: &Typography, binary: &Path, is_narrow: bool) -> Element<'a,
     let offered = file.as_ref().map(|file| {
         let is_offered = open_with::is_offered(file, binary);
         let path = file.display().to_string();
-        widgets::functional_toggle(
+        // The switch of colony-ui is crushed by a long description.
+        let switch = widgets::functional_toggle(
             typo,
             t("open_with"),
-            &t_with("open_with_desc", &[("path", &path)]),
+            t("open_with_types"),
             is_offered,
             Message::OfferOpenWith(!is_offered),
-        )
+        );
+        let words = quiet(typo, &t_with("open_with_desc", &[("path", &path)]));
+        column![switch, container(words).padding([0, 4])].spacing(4)
     });
     let mut lines = column![line(
         typo,

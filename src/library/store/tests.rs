@@ -812,6 +812,7 @@ fn a_saved_copy_says_what_it_holds_and_takes_the_place_of_the_library() {
     );
     // On itself, or on a folder that is not there.
     assert!(store.save_copy(&path).is_err());
+    assert!(store.restore(&path).is_err());
 
     store.save_place(first, at(9, 0.0), 0.9).unwrap();
     gone(&mut store, &[first]);
@@ -895,6 +896,15 @@ fn what_is_not_a_copy_changes_nothing() {
         .unwrap();
     drop(db);
     refuses(&trap, CopyProblem::NotACopy);
+
+    // Healthy for SQLite, with a page that no book has.
+    let odd = folder.path().join("odd.db");
+    first_version(&odd);
+    let db = Connection::open(&odd).unwrap();
+    db.execute_batch("UPDATE books SET page = -3").unwrap();
+    drop(db);
+    assert_eq!(store.restore(&odd), Err(CopyProblem::NotACopy));
+    assert_eq!(store.known().unwrap().len(), 1);
 }
 
 #[test]
