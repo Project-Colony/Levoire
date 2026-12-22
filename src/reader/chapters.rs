@@ -63,11 +63,8 @@ impl Chapters {
         &mut self.current
     }
 
-    pub fn has(&self, which: Which) -> bool {
-        self.get(which).is_some()
-    }
-
-    fn get(&self, which: Which) -> Option<&Reading> {
+    /// The chapter on this side, once opened.
+    pub fn get(&self, which: Which) -> Option<&Reading> {
         match which {
             Which::Before => self.before.as_ref(),
             Which::Current => Some(&self.current),
@@ -309,7 +306,8 @@ mod tests {
 
         assert_eq!(chapters.scroll_by(500.0), (true, Some(Crossed::Next)));
         assert_eq!(tops(&chapters), [(Which::Current, 0, -100.0)]);
-        assert!(chapters.has(Which::Before) && !chapters.has(Which::After));
+        assert!(chapters.get(Which::After).is_none());
+        assert_eq!(chapters.get(Which::Before).unwrap().progress(), 1.0);
 
         assert_eq!(chapters.scroll_by(-500.0), (true, Some(Crossed::Previous)));
         assert_eq!(
