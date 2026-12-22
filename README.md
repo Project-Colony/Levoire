@@ -21,9 +21,9 @@ page and a thin line for the progress.
 > cover the library, the reading and the window. On Linux, the finished program
 > was also run in a test environment with a simulated screen and keyboard, and
 > OpenGL done by the processor. Nobody has used it on a real desktop or with a
-> real graphics card yet. On Windows and macOS, only the automatic tests have
-> been run. This version reads CBZ only: EPUB is planned for 0.2.0 and PDF for
-> 0.3.0.
+> real graphics card yet. On Windows, only the automatic tests have been run,
+> and the code for macOS has only been type-checked. This version reads CBZ
+> only: EPUB is planned for 0.2.0 and PDF for 0.3.0.
 
 ## What it does
 
