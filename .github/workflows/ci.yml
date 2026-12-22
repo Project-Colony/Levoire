@@ -1,0 +1,160 @@
+name: CI
+
+# The job names linux, windows, msrv and advisories are the required checks of
+# the default branch: renaming one blocks every pull request until the ruleset
+# follows.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Every other run has
+# a group of its own, so one on main neither waits for the macOS runner of the
+# run before it nor is cancelled by the next.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# rustup is on every GitHub-hosted runner image, so there is no third-party
+# toolchain action to pin. No system packages on Linux: iced loads Wayland,
+# X11 and the graphics drivers at run time.
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      # The release workflow runs --version on the finished binary. These
+      # flags must answer without a display and before any file is written, so
+      # they run with an empty home folder that has to stay empty.
+      - name: Smoke-test the command line
+        shell: bash
+        run: |
+          cargo build --locked
+          home=$(mktemp -d)
+          run() { env -i HOME="$home" "target/debug/levoire" "$@"; }
+
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$(run --version)" = "levoire $version" ]
+          run --help
+
+          code=0
+          run --no-such-argument || code=$?
+          [ "$code" -eq 2 ] || { echo "::error::an unknown argument exited $code, expected 2"; exit 1; }
+
+          [ -z "$(ls -A "$home")" ] || { echo "::error::a flag wrote to the home folder"; exit 1; }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+  # Not a required check, and not run on pull requests: macOS runners are
+  # scarce and a pull request would wait hours for one. To test a branch by
+  # hand: gh workflow run ci.yml --ref <branch>
+  macos:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+  # rust-version in Cargo.toml is a promise about who can build Levoire.
+  # RUSTUP_TOOLCHAIN pins every cargo call to it, and the rustc check fails if
+  # that pin ever stops working.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the declared Rust version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::could not read rust-version from Cargo.toml"; exit 1; }
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test on the declared version
+        shell: bash
+        run: |
+          rustc --version | grep -q "^rustc ${RUSTUP_TOOLCHAIN}[. ]" \
+            || { echo "::error::expected rustc ${RUSTUP_TOOLCHAIN}, got $(rustc --version)"; exit 1; }
+          cargo test --locked
+
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Advisories, licences and sources
+        run: cargo deny --locked check
