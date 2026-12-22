@@ -4,7 +4,7 @@ use super::Wanted;
 use super::layout::Gutter;
 use crate::archive::Archive;
 use crate::picture::{self, PageError};
-use iced::widget::image::Handle;
+use iced::advanced::image::{Allocation, Handle};
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -128,6 +128,8 @@ pub struct Pages {
 #[derive(Debug)]
 struct Loaded {
     page: Result<Picture, PageError>,
+    /// Keeps its tiles on the graphics card, ready to be drawn.
+    _allocations: Vec<Allocation>,
     /// When it was last wanted.
     used: u64,
 }
@@ -212,12 +214,15 @@ impl Pages {
         jobs
     }
 
-    pub fn finish(&mut self, loaded: LoadedPage) {
+    /// Takes a page whose tiles are on the graphics card. They leave it with the
+    /// page.
+    pub fn finish(&mut self, loaded: LoadedPage, allocations: Vec<Allocation>) {
         self.loading.remove(&loaded.key);
         self.loaded.insert(
             loaded.key,
             Loaded {
                 page: loaded.result,
+                _allocations: allocations,
                 used: self.clock,
             },
         );
@@ -333,7 +338,7 @@ mod tests {
             }
             for job in jobs {
                 count += 1;
-                pages.finish(runtime.block_on(job.run()));
+                pages.finish(runtime.block_on(job.run()), Vec::new());
             }
         }
     }
@@ -435,7 +440,7 @@ mod tests {
 
     /// Stands for a page that takes this much memory.
     fn heavy(pages: &mut Pages, archive: &Archive, page: usize, bytes: u64) {
-        pages.finish(LoadedPage {
+        let page = LoadedPage {
             key: Key {
                 book: archive.id(),
                 page,
@@ -447,7 +452,8 @@ mod tests {
                 gutters: Arc::new([]),
                 asked: 1_024,
             }),
-        });
+        };
+        pages.finish(page, Vec::new());
     }
 
     #[test]

@@ -11,7 +11,6 @@ mod watch;
 
 pub use librarian::{Command, Event, Librarian, Places};
 pub use numbering::{Kind, Number};
-pub use store::StoreProblem;
 
 use crate::archive::BookError;
 use crate::reader::{Direction, Fit, Mode, Position};
@@ -22,6 +21,14 @@ use store::StoredBook;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BookId(i64);
+
+#[cfg(test)]
+impl BookId {
+    /// The others come from the database.
+    pub fn for_tests(id: i64) -> Self {
+        Self(id)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BookmarkId(i64);
@@ -189,20 +196,26 @@ impl Library {
         })
     }
 
-    /// The book after this one, past those whose file is missing.
-    pub fn next(&self, id: BookId) -> Option<&Book> {
-        let (series, index) = self.find(id)?;
-        series.books[index + 1..]
-            .iter()
-            .find(|book| book.presence != Presence::Missing)
-    }
-
-    /// The book before this one, past those whose file is missing.
-    pub fn previous(&self, id: BookId) -> Option<&Book> {
-        let (series, index) = self.find(id)?;
-        series.books[..index]
-            .iter()
-            .rfind(|book| book.presence != Presence::Missing)
+    /// The next book of the series that can be read, or the previous one. The
+    /// second is the first one that had to be stepped over because it cannot.
+    pub fn around(&self, id: BookId, forward: bool) -> (Option<&Book>, Option<&Book>) {
+        let Some((series, index)) = self.find(id) else {
+            return (None, None);
+        };
+        let mut books: Box<dyn Iterator<Item = &Book>> = if forward {
+            Box::new(series.books[index + 1..].iter())
+        } else {
+            Box::new(series.books[..index].iter().rev())
+        };
+        let mut left_out = None;
+        let book = books.find(|book| {
+            let can_be_read = book.presence == Presence::Here && book.problem.is_none();
+            if !can_be_read {
+                left_out.get_or_insert(*book);
+            }
+            can_be_read
+        });
+        (book, left_out)
     }
 
     /// The books before this one in its series that are not read, for "all
@@ -568,11 +581,6 @@ mod tests {
         ]);
         let reading: Vec<_> = library.reading().iter().map(|book| book.id.0).collect();
         assert_eq!(reading, [5, 2], "c is over and d was never opened");
-
-        assert_eq!(library.next(BookId(1)).unwrap().id, BookId(2));
-        assert_eq!(library.next(BookId(3)), None);
-        assert_eq!(library.previous(BookId(2)).unwrap().id, BookId(1));
-        assert_eq!(library.previous(BookId(1)), None);
     }
 
     #[test]
@@ -585,8 +593,13 @@ mod tests {
             stored(3, "/l/a/3.cbz"),
         ]);
         assert_eq!(library.series[0].books[1].presence, Presence::Missing);
-        assert_eq!(library.next(BookId(1)).unwrap().id, BookId(3));
-        assert_eq!(library.previous(BookId(3)).unwrap().id, BookId(1));
+        let around = |id, forward| {
+            let (book, left_out) = library.around(BookId(id), forward);
+            (book.map(|book| book.id.0), left_out.map(|book| book.id.0))
+        };
+        assert_eq!(around(1, true), (Some(3), Some(2)));
+        assert_eq!(around(3, false), (Some(1), Some(2)));
+        assert_eq!(around(3, true), (None, None));
         assert_eq!(library.reading()[0].id, BookId(3));
     }
 

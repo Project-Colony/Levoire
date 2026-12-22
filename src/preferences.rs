@@ -2,13 +2,15 @@
 
 use crate::app::Message;
 use crate::i18n::{self, Locale, t, t_with};
-use crate::{NAME, logging};
+use crate::library::{Library, Places};
+use crate::tab_order::tab_order;
+use crate::{NAME, buttons, logging};
 use colony_ui::preferences::StandardPreferences;
 use colony_ui::theme::Palette;
 use colony_ui::widgets::{self, ABOUT_CATEGORY, PreferencesView, STANDARD_CATEGORIES};
 use colony_ui::{Typography, paths};
-use iced::Element;
-use iced::widget::{Column, column, text};
+use iced::widget::{Column, column, row, text};
+use iced::{Center, Element, Fill};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
@@ -19,9 +21,17 @@ use std::path::{Path, PathBuf};
 /// The key of the Language section, the program's own section in General.
 const LANGUAGE_SECTION: &str = "language";
 
+/// The theme of the approved drawing: white ceramic and ice blue.
+const THEME: (&str, &str) = ("stellar_blade", "enya");
+
+// The categories after the three that every Colony program has.
+const LIBRARY: usize = STANDARD_CATEGORIES.len();
+pub const SHORTCUTS: usize = LIBRARY + 1;
+pub const ABOUT: usize = SHORTCUTS + 1;
+
 /// Everything Preferences can change. The Colony keys sit at the top level of
 /// the file, under the names every Colony program writes.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Prefs {
     #[serde(flatten)]
     pub standard: StandardPreferences,
@@ -30,6 +40,21 @@ pub struct Prefs {
     /// The folders of the library.
     #[serde(default, deserialize_with = "lenient")]
     pub folders: Vec<PathBuf>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        let (family, variant) = THEME;
+        Self {
+            standard: StandardPreferences {
+                selected_theme: family.to_string(),
+                selected_variant: variant.to_string(),
+                ..StandardPreferences::default()
+            },
+            language: Language::default(),
+            folders: Vec::new(),
+        }
+    }
 }
 
 impl Prefs {
@@ -124,10 +149,11 @@ pub fn save(path: &Path, prefs: &Prefs) -> io::Result<()> {
 }
 
 /// The Preferences page: General (with Language), Appearance and
-/// Accessibility from the Colony kit, then About.
+/// Accessibility from the Colony kit, then Library, Shortcuts and About.
 pub fn page<'a>(
     typo: &Typography,
     prefs: &Prefs,
+    library: &Library,
     expanded: &HashSet<String>,
     category: usize,
     file: Option<&Path>,
@@ -151,18 +177,21 @@ pub fn page<'a>(
             .into(),
         1 => kit.appearance().into(),
         2 => kit.accessibility().into(),
+        LIBRARY => library_category(typo, prefs, library).into(),
+        SHORTCUTS => shortcuts(typo).into(),
         _ => about(typo, file).into(),
     };
 
-    let labels = STANDARD_CATEGORIES
-        .iter()
-        .map(|key| t(key))
-        .chain([t(ABOUT_CATEGORY)]);
+    let labels = STANDARD_CATEGORIES.iter().map(|key| t(key)).chain([
+        t("preferences_cat_library"),
+        t("preferences_cat_shortcuts"),
+        t(ABOUT_CATEGORY),
+    ]);
 
     widgets::preferences_page(
         typo,
         widgets::category_list(typo, labels, category, Message::Category),
-        content,
+        tab_order(content).on_hidden(Message::ScrollPreferences),
         Message::TogglePreferences,
     )
 }
@@ -192,13 +221,155 @@ fn language_section<'a>(
     )
 }
 
-fn about<'a>(typo: &Typography, file: Option<&Path>) -> Column<'a, Message> {
-    let line = |value: String| {
-        text(value)
-            .size(typo.sz(13))
+fn words<'a>(typo: &Typography, value: String) -> Element<'a, Message> {
+    text(value)
+        .size(typo.sz(13))
+        .font(typo.regular)
+        .color(Palette::TEXT_SECONDARY())
+        .into()
+}
+
+fn title<'a>(typo: &Typography, key: &str) -> Element<'a, Message> {
+    text(t(key))
+        .size(typo.sz(15))
+        .font(typo.bold)
+        .color(Palette::TEXT_PRIMARY())
+        .into()
+}
+
+fn library_category<'a>(
+    typo: &Typography,
+    prefs: &Prefs,
+    library: &Library,
+) -> Column<'a, Message> {
+    let quiet = |value: &str| {
+        text(value.to_string())
+            .size(typo.sz(12))
             .font(typo.regular)
-            .color(Palette::TEXT_SECONDARY())
+            .color(Palette::TEXT_MUTED())
     };
+    let folders = prefs.folders.iter().map(|path| {
+        let known = library.folders.iter().find(|folder| folder.path == *path);
+        let state = match known {
+            Some(folder) if !folder.available => Some("folder_state_away"),
+            Some(folder) if !folder.watched => Some("folder_state_not_watched"),
+            _ => None,
+        };
+        let name = column![words(typo, path.display().to_string())]
+            .push(state.map(|key| quiet(t(key))))
+            .spacing(2)
+            .width(Fill);
+        let remove = buttons::secondary(
+            typo,
+            t("preferences_folder_remove"),
+            Message::RemoveFolder(path.clone()),
+        );
+        row![name, remove].spacing(12).align_y(Center).into()
+    });
+    let folders = Column::with_children(folders).spacing(8);
+
+    widgets::category_heading(
+        typo,
+        t("preferences_cat_library"),
+        t("preferences_library_desc"),
+    )
+    .push(title(typo, "preferences_folders"))
+    .push(quiet(t("preferences_folders_desc")))
+    .push(folders)
+    .push(
+        row![
+            buttons::primary(typo, t("preferences_folder_add"), Message::PickFolder),
+            buttons::secondary(typo, t("preferences_folder_search"), Message::Refresh),
+        ]
+        .spacing(10)
+        .wrap()
+        .vertical_spacing(8),
+    )
+    .push(iced::widget::space().height(12))
+    .push(title(typo, "preferences_covers"))
+    .push(quiet(t("preferences_covers_desc")))
+    .push(buttons::secondary(
+        typo,
+        t("preferences_covers_clear"),
+        Message::ClearCovers,
+    ))
+    .spacing(10)
+}
+
+/// The keys, on the shelves then in a book.
+const KEYS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "keys_shelves",
+        &[
+            ("key_arrows", "keys_walk"),
+            ("key_enter", "keys_open"),
+            ("key_menu", "keys_sheet"),
+            ("key_ctrl_enter", "keys_series"),
+            ("key_typing", "keys_search"),
+            ("key_ctrl_z", "keys_undo"),
+            ("key_f5", "keys_refresh"),
+        ],
+    ),
+    (
+        "keys_book",
+        &[
+            ("key_space", "keys_step"),
+            ("key_left_right", "keys_turn"),
+            ("key_up_down", "keys_line"),
+            ("key_home_end", "keys_ends"),
+            ("key_ctrl_pages", "keys_chapter"),
+            ("key_l", "keys_mode"),
+            ("key_w", "keys_fit"),
+            ("key_d", "keys_direction"),
+            ("key_zoom", "keys_zoom"),
+            ("key_g", "keys_go_to"),
+            ("key_backspace", "keys_return"),
+            ("key_ctrl_d", "keys_bookmark"),
+            ("key_b", "keys_bookmarks"),
+            ("key_tab", "keys_controls"),
+        ],
+    ),
+    (
+        "keys_everywhere",
+        &[
+            ("key_ctrl_o", "keys_file"),
+            ("key_f11", "keys_fullscreen"),
+            ("key_f1", "keys_help"),
+            ("key_ctrl_comma", "keys_preferences"),
+            ("key_escape", "keys_back"),
+            ("key_ctrl_q", "keys_quit"),
+        ],
+    ),
+];
+
+fn shortcuts<'a>(typo: &Typography) -> Column<'a, Message> {
+    let mut page = widgets::category_heading(
+        typo,
+        t("preferences_cat_shortcuts"),
+        t("preferences_shortcuts_desc"),
+    );
+    for (name, keys) in KEYS {
+        page = page.push(title(typo, name));
+        for (key, effect) in keys {
+            let key = text(t(key))
+                .size(typo.sz(13))
+                .font(typo.bold)
+                .color(Palette::TEXT_PRIMARY())
+                .width(170.0 * typo.scale);
+            let effect = text(t(effect))
+                .size(typo.sz(13))
+                .font(typo.regular)
+                .color(Palette::TEXT_SECONDARY())
+                .width(Fill);
+            page = page.push(row![key, effect].spacing(12));
+        }
+        page = page.push(iced::widget::space().height(8));
+    }
+    page
+}
+
+fn about<'a>(typo: &Typography, file: Option<&Path>) -> Column<'a, Message> {
+    let line = |value: String| words(typo, value);
     let path_line = |key, path: Option<String>| {
         let path = path.unwrap_or_else(|| t("preferences_about_no_folder").to_string());
         line(t_with(key, &[("path", &path)]))
@@ -221,6 +392,12 @@ fn about<'a>(typo: &Typography, file: Option<&Path>) -> Column<'a, Message> {
         .push(path_line(
             "preferences_about_log",
             logging::file_path().map(|path| path.display().to_string()),
+        ))
+        .push(path_line(
+            "preferences_about_library",
+            Places::usual()
+                .ok()
+                .map(|places| places.database.display().to_string()),
         ))
 }
 

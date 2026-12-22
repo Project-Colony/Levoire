@@ -94,8 +94,6 @@ pub struct Reading {
     fit: Fit,
     page_zoom: f64,
     strip_zoom: f64,
-    /// The space between two pages of a strip, in logical pixels.
-    gap: f64,
     /// The size of the window, in real pixels.
     view: (f64, f64),
     /// Real pixels in a logical one.
@@ -135,7 +133,6 @@ impl Reading {
             fit: Fit::Page,
             page_zoom: 1.0,
             strip_zoom: 1.0,
-            gap: 0.0,
             view: (1.0, 1.0),
             scale: 1.0,
             shapes: vec![Shape::Waiting; pages],
@@ -333,11 +330,6 @@ impl Reading {
         self.page_zoom = 1.0;
         self.strip_zoom = 1.0;
         self.middle = 0.5;
-        self.lay_out();
-    }
-
-    pub fn set_gap(&mut self, gap: f32) {
-        self.gap = f64::from(gap).max(0.0);
         self.lay_out();
     }
 
@@ -575,11 +567,13 @@ impl Reading {
     // What to draw and what to load.
 
     /// The pages that show in the window, in order.
+    #[cfg(test)]
     pub fn visible(&self) -> Vec<Placed> {
         self.visible_from(self.top())
     }
 
     /// The pages to load, the most urgent first.
+    #[cfg(test)]
     pub fn wanted(&self) -> Vec<Wanted> {
         self.wanted_from(self.top())
     }
@@ -695,14 +689,11 @@ impl Reading {
         }
         // The exact lengths are added up and each edge is then rounded, so
         // that the rounding never adds up.
-        let gap = (self.gap * self.scale).round();
         let mut exact = 0.0;
         for page in 0..self.page_count() {
-            let gaps = gap * page as f64;
             let start = exact;
             exact += self.strip_page_width(page) * self.ratio(page);
-            self.spans
-                .push((f64::round(start) + gaps, f64::round(exact) + gaps));
+            self.spans.push((f64::round(start), f64::round(exact)));
         }
     }
 
@@ -980,20 +971,6 @@ mod tests {
         book.go_to(at(1, 0.9));
         book.set_mode(Mode::Page);
         assert_eq!(book.position(), at(2, 0.0));
-    }
-
-    /// A space between the pages must not hold the reader back.
-    #[test]
-    fn small_moves_cross_the_space_between_two_pages_both_ways() {
-        let mut strip = reading(Mode::Strip, &[(400, 600); 3]);
-        strip.set_gap(20.0);
-        while strip.position().page == 0 {
-            assert!(strip.scroll_by(3.0));
-        }
-        for _ in 0..20 {
-            assert!(strip.scroll_by(-3.0));
-        }
-        assert_eq!(strip.position().page, 0);
     }
 
     #[test]

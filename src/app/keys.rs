@@ -1,0 +1,269 @@
+//! What the keys do, on each screen.
+
+use super::{App, Message};
+use crate::preferences;
+use crate::reading::{Action, Panel, Reader, Zoom};
+use crate::shelves::{Shelf, Toward};
+use iced::Task;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Event, Key, Modifiers};
+
+/// A key with its modifiers.
+struct Press {
+    key: Key,
+    physical: Physical,
+    modifiers: Modifiers,
+    /// What it types.
+    text: Option<String>,
+}
+
+impl Press {
+    fn is(&self, named: Named) -> bool {
+        self.key == Key::Named(named)
+    }
+
+    /// A letter, whatever the keyboard writes with Shift or another alphabet.
+    fn letter(&self) -> Option<char> {
+        self.key
+            .to_latin(self.physical)
+            .map(|key| key.to_ascii_lowercase())
+    }
+
+    fn has_no_modifier(&self) -> bool {
+        self.modifiers.is_empty()
+    }
+}
+
+impl App {
+    pub(super) fn key(&mut self, event: Event) -> Task<Message> {
+        let Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            text,
+            ..
+        } = event
+        else {
+            return Task::none();
+        };
+        let press = Press {
+            key,
+            physical: physical_key,
+            modifiers,
+            text: text.map(|text| text.to_string()),
+        };
+
+        if let Some(task) = self.everywhere(&press) {
+            return task;
+        }
+        if self.preferences_open {
+            return self.preferences_key(&press);
+        }
+        if self.sheet.is_some() {
+            if press.is(Named::Escape) {
+                self.sheet = None;
+            }
+            return Task::none();
+        }
+        if self.is_reading() {
+            return self.reading_key(&press);
+        }
+        self.shelves_key(&press)
+    }
+
+    fn everywhere(&mut self, press: &Press) -> Option<Task<Message>> {
+        if press.is(Named::F11) {
+            return Some(self.toggle_fullscreen());
+        }
+        if press.is(Named::F1) {
+            self.preferences_open = true;
+            self.category = preferences::SHORTCUTS;
+            return Some(Task::none());
+        }
+        if press.modifiers.command() && !press.modifiers.alt() {
+            return match press.letter()? {
+                'o' => Some(self.update(Message::PickFile)),
+                'q' => Some(self.close()),
+                'z' if !self.is_reading() => Some(self.update(Message::Undo)),
+                ',' => Some(self.update(Message::TogglePreferences)),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn preferences_key(&mut self, press: &Press) -> Task<Message> {
+        match press.key {
+            Key::Named(Named::Escape) => return self.update(Message::TogglePreferences),
+            Key::Named(Named::ArrowDown) => {
+                self.category = (self.category + 1).min(preferences::ABOUT);
+            }
+            Key::Named(Named::ArrowUp) => self.category = self.category.saturating_sub(1),
+            Key::Named(Named::PageDown) => return super::view::scroll_preferences(400.0),
+            Key::Named(Named::PageUp) => return super::view::scroll_preferences(-400.0),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn shelves_key(&mut self, press: &Press) -> Task<Message> {
+        let command = press.modifiers.command();
+        let toward = match press.key {
+            Key::Named(Named::ArrowLeft) => Some(Toward::Left),
+            Key::Named(Named::ArrowRight) => Some(Toward::Right),
+            Key::Named(Named::ArrowUp) => Some(Toward::Up),
+            Key::Named(Named::ArrowDown) => Some(Toward::Down),
+            Key::Named(Named::Home) if command => Some(Toward::Top),
+            Key::Named(Named::End) if command => Some(Toward::Bottom),
+            Key::Named(Named::Home) => Some(Toward::First),
+            Key::Named(Named::End) => Some(Toward::Last),
+            _ => None,
+        };
+        if let Some(toward) = toward {
+            return self.shelves.move_focus(toward).map(Message::Shelves);
+        }
+        match press.key {
+            Key::Named(Named::PageDown) => self.shelves.glide_screen(true),
+            Key::Named(Named::PageUp) => self.shelves.glide_screen(false),
+            Key::Named(Named::Escape) => return self.leave(),
+            Key::Named(Named::F5) => return self.update(Message::Refresh),
+            Key::Named(Named::Enter) if command => {
+                let shelf = self.shelves.focus().map(|spot| spot.shelf.clone());
+                if self.shelves.opened().is_some() {
+                    return self.update(Message::AllShelves);
+                }
+                if let Some(Shelf::Series(folder)) = shelf {
+                    let task = self.shelves.open_series(Some(folder));
+                    return task.map(Message::Shelves);
+                }
+            }
+            Key::Named(Named::Enter | Named::Space) => return self.update(Message::OpenFocused),
+            Key::Named(Named::ContextMenu | Named::F10) => {
+                if let Some(spot) = self.shelves.focus().cloned() {
+                    return self.open_sheet(spot);
+                }
+            }
+            _ if command && press.letter() == Some('f') => {
+                return self.update(Message::OpenSearch);
+            }
+            _ => {
+                // Typing anywhere searches.
+                let typed = press.text.as_deref().unwrap_or_default();
+                let is_text = !typed.is_empty() && !typed.chars().any(char::is_control);
+                if is_text && !command && !press.modifiers.alt() {
+                    let mut query = self.shelves.query().unwrap_or_default().to_string();
+                    query.push_str(typed);
+                    return self.search(query);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// One step back at a time: the search, the series, then the focus.
+    fn leave(&mut self) -> Task<Message> {
+        if self.notice.take().is_some() {
+            return Task::none();
+        }
+        if self.shelves.query().is_some() {
+            return self.update(Message::CloseSearch);
+        }
+        if self.shelves.opened().is_some() {
+            return self.update(Message::AllShelves);
+        }
+        if self.fullscreen {
+            return self.toggle_fullscreen();
+        }
+        self.shelves.set_focus(None).map(Message::Shelves)
+    }
+
+    fn reading_key(&mut self, press: &Press) -> Task<Message> {
+        if press.is(Named::Escape) {
+            return self.leave_page();
+        }
+        let action = reading_action(press, self.reader.as_ref());
+        match action {
+            Some(action) => self.reading_message(crate::reading::Message::Do(action)),
+            None => Task::none(),
+        }
+    }
+
+    /// The panels, then the full screen, then the book.
+    fn leave_page(&mut self) -> Task<Message> {
+        if self.notice.take().is_some() {
+            return Task::none();
+        }
+        let now = self.now;
+        let was_over = self
+            .reader
+            .as_mut()
+            .is_some_and(|reader| reader.step_out(now));
+        if was_over {
+            return Task::none();
+        }
+        if self.fullscreen {
+            return self.toggle_fullscreen();
+        }
+        self.close_book()
+    }
+}
+
+fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
+    let shift = press.modifiers.shift();
+    if press.modifiers.command() {
+        return Some(match &press.key {
+            Key::Named(Named::PageDown) => Action::Chapter(true),
+            Key::Named(Named::PageUp) => Action::Chapter(false),
+            key => {
+                // The row of digits is found by its place: on a French
+                // keyboard, digits need Shift.
+                let typed = press.text.as_deref().unwrap_or_default();
+                let code = match press.physical {
+                    Physical::Code(code) => Some(code),
+                    Physical::Unidentified(_) => None,
+                };
+                match (key.as_ref(), code) {
+                    (Key::Character("+" | "="), _) | (_, Some(Code::NumpadAdd)) => {
+                        Action::Zoom(Zoom::In)
+                    }
+                    (Key::Character("-"), _) | (_, Some(Code::NumpadSubtract)) => {
+                        Action::Zoom(Zoom::Out)
+                    }
+                    (_, Some(Code::Digit0 | Code::Numpad0)) => Action::Zoom(Zoom::Usual),
+                    _ if typed == "+" => Action::Zoom(Zoom::In),
+                    _ => match press.letter()? {
+                        'd' => Action::ToggleBookmark,
+                        'g' => Action::Show(Panel::GoTo(String::new())),
+                        _ => return None,
+                    },
+                }
+            }
+        });
+    }
+    Some(match press.key {
+        Key::Named(Named::Space) => Action::Step(!shift),
+        Key::Named(Named::PageDown) => Action::Step(true),
+        Key::Named(Named::PageUp) => Action::Step(false),
+        Key::Named(Named::ArrowDown) => Action::Line(true),
+        Key::Named(Named::ArrowUp) => Action::Line(false),
+        Key::Named(Named::ArrowLeft) => Action::TurnLeft,
+        Key::Named(Named::ArrowRight) => Action::TurnRight,
+        Key::Named(Named::Home) => Action::Start,
+        Key::Named(Named::End) => Action::End,
+        Key::Named(Named::Backspace) => Action::Return,
+        Key::Named(Named::Tab) => Action::ShowControls,
+        // The second press on the offer of the next chapter.
+        Key::Named(Named::Enter) => Action::Chapter(reader?.offered()?),
+        _ if press.has_no_modifier() => match press.letter()? {
+            'l' => Action::ToggleMode,
+            'w' => Action::ToggleFit,
+            'd' => Action::ToggleDirection,
+            'b' => Action::Show(Panel::Bookmarks),
+            'g' => Action::Show(Panel::GoTo(String::new())),
+            'r' => Action::Retry,
+            'f' => Action::Fullscreen,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}

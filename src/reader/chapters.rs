@@ -169,14 +169,27 @@ impl Chapters {
             };
             return (step, None);
         }
-        let mut distance = self.current.step_length(forward);
-        if forward && self.after.is_some() {
-            distance = distance.min(self.current.length_with_band() - self.current.top());
-        }
+        let distance = self.step_pixels(forward);
         match (self.scroll_pixels(distance), forward) {
             ((true, crossed), _) => (Step::Moved, crossed),
             ((false, _), true) => (Step::End, None),
             ((false, _), false) => (Step::Start, None),
+        }
+    }
+
+    /// How far one screen goes in a strip, in logical pixels, for a window that
+    /// covers the distance little by little.
+    pub fn step_distance(&mut self, forward: bool) -> f32 {
+        (self.step_pixels(forward) / self.current.scale()) as f32
+    }
+
+    fn step_pixels(&mut self, forward: bool) -> f64 {
+        let distance = self.current.step_length(forward);
+        if forward && self.after.is_some() {
+            // The start of the next chapter is a place to stop.
+            distance.min(self.current.length_with_band() - self.current.top())
+        } else {
+            distance
         }
     }
 

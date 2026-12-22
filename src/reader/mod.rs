@@ -6,10 +6,10 @@ mod layout;
 mod open;
 mod pages;
 
-pub use chapters::{Band, Chapters, Crossed, Which};
-pub use layout::{Gutter, Placed, Reading, Step, Wanted};
+pub use chapters::{Chapters, Crossed, Which};
+pub use layout::{Placed, Reading, Step, Wanted};
 pub use open::{OpenBook, open, page_sizes};
-pub use pages::{LoadedPage, PageJob, PageState, Pages, Picture, Tile};
+pub use pages::{LoadedPage, PageState, Pages};
 
 /// How the pages follow each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,14 +3,17 @@ name = "levoire"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Reader for PDF, EPUB and CBZ files, with a library"
+description = "Reader for comics and manhwa in CBZ files, with a library"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Project-Colony/Levoire"
 
 [dependencies]
 # The image codecs come from the direct `image` dependency below, which iced
 # shares, so only the formats a page can have are compiled in.
-iced = { version = "0.14.0", features = ["image-without-codecs", "tokio"] }
+iced = { version = "0.14.0", features = ["advanced", "canvas", "image-without-codecs", "tokio"] }
+# Only for `image::allocate`, which iced hides unless every codec of `image` is
+# compiled in.
+iced_runtime = "0.14.0"
 # The Colony theme, fonts, shared labels, paths and Preferences kit. It is
 # built on iced 0.14, so the two move together.
 colony-ui = "0.1.6"
@@ -25,6 +28,8 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "jpe
 notify = "9.0.0"
 # ComicInfo.xml.
 quick-xml = { version = "0.42.0", features = ["serialize"] }
+# The window that picks a folder or a file, through the desktop portal on Linux.
+rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -34,13 +39,19 @@ sys-locale = "0.3.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
-# iced already runs on it: this only gives the threads for work that blocks.
-tokio = { version = "1.54.2", features = ["rt"] }
+# iced already runs on it: the threads for work that blocks, and the timers.
+tokio = { version = "1.54.2", features = ["rt", "time"] }
 # Finds "élève" for "eleve".
 unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(unix)'.dependencies]
+# Saves the place in the book when the session ends.
+tokio = { version = "1.54.2", features = ["signal"] }
+
 [dev-dependencies]
+# Draws the window into pictures, without a screen.
+iced_test = "0.14.0"
 tempfile = "3.27.0"
 
 [profile.release]
