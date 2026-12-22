@@ -15,10 +15,15 @@ place. Under it, each series is a row of numbered spines, in a full colour once
 read and a pale one before. An open book leaves nothing on the screen but the
 page and a thin line for the progress.
 
-> **Status:** written, not released. The tests cover the library, the reading and
-> the window, which they draw without a screen. The program has not been used on
-> a real desktop yet, and the code was only type-checked for Windows and macOS.
-> This version reads CBZ only: EPUB is planned for 0.2.0 and PDF for 0.3.0.
+![The shelves: three covers with a red ribbon at your place, rows of spines under them, and the last book open at the right](assets/screenshots/shelves.png)
+
+> **Status:** version 0.1.0 is written, and not released. The automatic tests
+> cover the library, the reading and the window. On Linux, the finished program
+> was also run in a test environment with a simulated screen and keyboard, and
+> OpenGL done by the processor. Nobody has used it on a real desktop or with a
+> real graphics card yet. On Windows and macOS, only the automatic tests have
+> been run. This version reads CBZ only: EPUB is planned for 0.2.0 and PDF for
+> 0.3.0.
 
 ## What it does
 
@@ -28,9 +33,10 @@ page and a thin line for the progress.
   their shelf.
 - It shows one page at a time, or one long strip for manhwa. The mode is
   guessed from the pages of each book, and your correction is kept for the
-  series, which is a folder. The strip
-  goes on into the next chapter, and the space bar stops between two drawings.
-  Right to left, zoom, full width and full screen.
+  series, which is a folder. The strip goes on into the next chapter, and the
+  space bar stops between two drawings. Page by page, the end of a chapter
+  offers the next one, and only a new press of the key opens it. There is also
+  right to left, zoom, full width and full screen.
 - Your place is saved 2 seconds after you stop, and when you leave. It follows a
   file that you rename or move. The library is copied once a day (7 copies kept).
   When its file is damaged, empty or gone, the last good copy takes its place
@@ -40,6 +46,8 @@ page and a thin line for the progress.
 - The name in the corner opens Preferences: the Colony themes and accents,
   text size, high contrast, a dyslexia-friendly font, reduced motion, English or
   French.
+
+![A page of a strip, with the controls that come when the pointer reaches an edge](assets/screenshots/strip.png)
 
 A damaged page shows a message in its place and the others can still be read.
 Files are read with limits: 8 GB and 20,000 entries for an archive, 200 MB and

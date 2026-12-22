@@ -482,6 +482,9 @@ fn book_pictures(bench: &mut Bench) {
     bench.picture("30-strip");
     bench.hover(Point::new(600.0, 540.0));
     bench.picture_with("31-strip-controls", Some(Point::new(600.0, 540.0)), &[]);
+    bench.send(Message::Language(Language::En));
+    bench.picture("31-strip-controls-english");
+    bench.send(Message::Language(Language::Fr));
     bench.hover(Point::new(1_152.0, 300.0));
     bench.picture_with("32-thread", Some(Point::new(1_152.0, 300.0)), &[]);
     bench.press(
