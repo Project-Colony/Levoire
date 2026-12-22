@@ -11,9 +11,9 @@
 
 Levoire reads the CBZ files of the folders you choose and leaves them where they
 are. What you are reading faces you on the first shelf, with a ribbon at your
-place. Under it, each series is a row of numbered spines, dark once read. An
-open book leaves nothing on the screen but the page and a thin line for the
-progress.
+place. Under it, each series is a row of numbered spines, in a full colour once
+read and a pale one before. An open book leaves nothing on the screen but the
+page and a thin line for the progress.
 
 > **Status:** written, not released. The tests cover the library, the reading and
 > the window, which they draw without a screen. The program has not been used on
@@ -27,12 +27,14 @@ progress.
   new file shows up by itself. Books on a disk that is not plugged in stay on
   their shelf.
 - It shows one page at a time, or one long strip for manhwa. The mode is
-  guessed from the pages, and your correction is kept for the series. The strip
+  guessed from the pages of each book, and your correction is kept for the
+  series, which is a folder. The strip
   goes on into the next chapter, and the space bar stops between two drawings.
   Right to left, zoom, full width and full screen.
 - Your place is saved 2 seconds after you stop, and when you leave. It follows a
-  file that you rename or move. The library is copied once a day (7 copies kept)
-  and repaired from the last good copy.
+  file that you rename or move. The library is copied once a day (7 copies kept).
+  When its file is damaged, empty or gone, the last good copy takes its place
+  and Levoire tells you the day of that copy.
 - A bookmark marks the exact line and can have a short note.
 - Everything can be done without a mouse. `F1` lists the keys.
 - The name in the corner opens Preferences: the Colony themes and accents,
@@ -44,7 +46,10 @@ Files are read with limits: 8 GB and 20,000 entries for an archive, 200 MB and
 100 million pixels for a page.
 
 `levoire FILE` opens a book, in the window that is already open if there is one
-(on Windows, each launch has its own window). Files cannot be dropped on the
+(on Windows, each launch has its own window). Wayland does not let that window
+come to the front by itself: it asks for attention, and your compositor decides
+what to do. Hyprland marks it as urgent, and goes to it when its option
+`misc:focus_on_activate` is on. Files cannot be dropped on the
 window under Wayland, because iced 0.14 does not support it. Screen readers do
 not work with iced 0.14 either.
 
@@ -131,7 +136,7 @@ network code and connects to no server.
 | Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
 | Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, how far you read each one and when, your bookmarks and their notes. The daily copies are in `backups/` next to it |
 | The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book. Preferences, Library clears them |
-| Log | stored on this computer | `levoire.log` in the data folder: the version, then warnings and errors from the program and its graphics libraries. Each launch starts the file over |
+| Log | stored on this computer | `levoire.log` in the data folder: the version, how many books each search found, then warnings and errors from the program and its graphics libraries. They can hold the paths of your folders and books, and the names of the pages inside. Each launch starts the file over |
 
 | Platform | Config folder | Data folder | Cache folder |
 |---|---|---|---|
