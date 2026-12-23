@@ -11,6 +11,9 @@ use crate::reading::Reader;
 /// kept. One is not enough: it can be the end of what was looked for.
 const READ_HERE: f32 = 1.5;
 
+/// The share of a book whose end was seen, but not reached by reading.
+pub const UNREAD: f64 = 0.99;
+
 /// The place that is kept meanwhile.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
@@ -45,7 +48,10 @@ impl OpenNovel {
     /// The reader leaves for another place. Going from there to a third one keeps
     /// the first.
     pub(super) fn look_away(&mut self, page: f32) {
-        let share = self.share(page);
+        let share = match self.share(page) {
+            share if self.is_read => share,
+            share => share.min(UNREAD),
+        };
         let look = self.look.get_or_insert(Look::away_from(self.spot, share));
         look.on = 0.0;
     }
@@ -85,7 +91,8 @@ impl Reader {
         if let Some(look) = open.look.take() {
             open.looked_at = Some(LookedAt {
                 place: open.place(open.spot),
-                share: open.share(page),
+                // The last screen was seen, and not reached by reading.
+                share: open.share(page).min(UNREAD),
                 kept: open.place(look.spot),
                 kept_share: look.share,
             });

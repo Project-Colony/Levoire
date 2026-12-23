@@ -281,14 +281,6 @@ fn pictures_of_novels() {
     bench.settle();
     bench.late();
     bench.picture("233-mixed-third");
-    bench.key(Named::Space);
-    bench.settle();
-    bench.key(Named::Home);
-    bench.key(Named::Escape);
-    bench.settle();
-    bench.picture("234-shelves-after-a-look");
-    bench.send(Message::DismissNotice);
-    bench.open("Le Registre.epub");
     pictures_of_every_look(&mut bench);
 }
 
@@ -388,4 +380,30 @@ fn pictures_of_every_look(bench: &mut Bench) {
     bench.send(Message::ScrollPreferences(560.0));
     bench.settle();
     bench.picture("263-shortcuts");
+}
+
+/// What the shelves say when a novel is closed on another place than its own.
+#[test]
+#[ignore = "draws pictures to look at, and compares nothing"]
+fn pictures_after_a_look() {
+    let mut bench = Bench::new(DRAWING, true);
+    bench.write_novel("Le Registre.epub", novel("Le Registre", "Ada", 5));
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.open("Le Registre.epub");
+    for _ in 0..4 {
+        bench.key(Named::Space);
+        bench.settle();
+    }
+    bench.key(Named::End);
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.picture("234-shelves-after-a-look");
+    bench.resize(Size::new(420.0, 760.0));
+    bench.settle();
+    bench.picture("235-shelves-after-a-look-420x760");
+    bench.resize(DRAWING);
+    bench.send(Message::Undo);
+    bench.settle();
+    bench.picture("236-shelves-with-the-other-place");
 }

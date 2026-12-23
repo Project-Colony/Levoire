@@ -238,6 +238,7 @@ impl Reader {
             furthest(&layout, page).max(before)
         };
         open.scroll = (before + distance).clamp(0.0, most);
+        open.has_moved = true;
         open.read_on((open.scroll - before) / page);
         if open.scroll == before {
             let _ = self.glide.finish();
@@ -262,7 +263,9 @@ impl Reader {
         let page = self.page_height();
         let is_whole = self.is_whole();
         if let Some(open) = self.novel_mut() {
-            let is_over = open.is_last() && open.is_at_end(page);
+            // A place at the last screen, once opened again, is not the end read.
+            let is_reached = open.has_moved || open.spot == open.novel.start();
+            let is_over = is_reached && open.is_last() && open.is_at_end(page);
             open.is_read |= is_whole && is_over && open.look.is_none();
         }
     }
@@ -360,6 +363,7 @@ impl Reader {
         if forward {
             open.read_on(1.0);
         }
+        open.has_moved = true;
         open.go_to(spot, goal, page);
         let task = self.after_novel_move(desk);
         Task::batch([task, self.arrange_novel()])
@@ -425,6 +429,7 @@ impl Reader {
             open.cursor = None;
             open.go_to(spot, goal, page);
             open.end_look_at_home();
+            open.has_moved = false;
         }
         let task = self.after_novel_move(desk);
         Task::batch([task, self.arrange_novel()])

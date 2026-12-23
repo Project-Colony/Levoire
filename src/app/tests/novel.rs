@@ -342,6 +342,22 @@ fn the_place_goes_where_the_reader_goes_on() {
     bench.send(Message::Undo);
     bench.settle();
     assert_eq!(bench.position(), there, "the reader wants the other place");
+    // The end of the book too: it is a place, and the book is not read.
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    bench.key(Named::End);
+    bench.settle();
+    let end = bench.position();
+    bench.close_the_book();
+    bench.send(Message::Undo);
+    bench.settle();
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    assert_eq!(bench.position(), end);
+    assert!(!bench.book("Le Retour.epub").progress.finished);
+    bench.act(Action::Chapter(false));
+    bench.close_the_book();
+    bench.send(Message::Undo);
+    bench.settle();
+    let there = bench.position();
     bench.act_on("Le Retour.epub", SheetAction::Open);
     bench.key(Named::Home);
     bench.settle();

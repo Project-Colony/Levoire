@@ -98,7 +98,7 @@ pub fn window(app: &App) -> Element<'_, Message> {
 fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> Element<'a, Message> {
     let notice = app.notice.as_ref().map(|notice| {
         // At the right: the links under the shelves are at the left.
-        container(notice_card(notice, typo))
+        container(notice_card(notice, app.size.width, typo))
             .padding(16)
             .align_x(iced::Right)
             .align_bottom(Fill)
@@ -109,19 +109,26 @@ fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> El
         .into()
 }
 
-fn notice_card<'a>(notice: &'a Notice, typo: &Typography) -> Element<'a, Message> {
+fn notice_card<'a>(notice: &'a Notice, window: f32, typo: &Typography) -> Element<'a, Message> {
     let is_bad = notice.is_bad;
     let words = text(&notice.words).size(typo.sz(13)).font(typo.regular);
     // Long words leave their place to the buttons.
     let button = notice.undo.map_or(0.0, |key| {
         wording::width(t(key), typo.sz(12), typo.regular) + 34.0
     });
-    let words = container(words).max_width((620.0 - 70.0) * typo.scale - button);
-    let mut content = row![words].spacing(14).align_y(Center);
-    if let Some(key) = notice.undo {
-        content = content.push(buttons::choice(typo, t(key), true, Message::Undo, 1.0));
-    }
-    content = content.push(buttons::glyph(
+    let room = (620.0 * typo.scale).min(window - 32.0) - 70.0 * typo.scale;
+    // In a narrow window, the button goes under them.
+    let is_beside = room - button > 200.0 * typo.scale;
+    let words = container(words).max_width(if is_beside { room - button } else { room });
+    let undo = notice
+        .undo
+        .map(|key| buttons::choice(typo, t(key), true, Message::Undo, 1.0));
+    let said: Element<'a, Message> = if is_beside {
+        row![words].push(undo).spacing(14).align_y(Center).into()
+    } else {
+        column![words].push(undo).spacing(8).into()
+    };
+    let content = row![said].spacing(14).align_y(Center).push(buttons::glyph(
         typo,
         "\u{f00d}",
         t("action_close"),

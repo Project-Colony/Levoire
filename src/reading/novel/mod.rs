@@ -193,6 +193,8 @@ pub struct OpenNovel {
     /// The place reached is only looked at, and another one is kept.
     look: Option<Look>,
     looked_at: Option<LookedAt>,
+    /// The reader moved on from the place that was opened, or reached by a jump.
+    has_moved: bool,
     is_read: bool,
 }
 
@@ -218,6 +220,7 @@ impl OpenNovel {
             cursor: None,
             look: None,
             looked_at: None,
+            has_moved: false,
             is_read: false,
             novel,
         }
@@ -539,7 +542,11 @@ impl Reader {
         let is_over = share >= 1.0;
         // The end that is only seen after a jump is not read.
         let is_read = open.is_read && !open.novel.is_partial;
-        let share = if is_over && !is_read { 0.99 } else { share };
+        let share = if is_over && !is_read {
+            looking::UNREAD
+        } else {
+            share
+        };
         (desk.send)(Command::SavePlace {
             book: self.book.id,
             place: open.place(spot),
