@@ -269,18 +269,12 @@ fn a_file_that_changed_opens_at_the_same_page_and_says_its_new_number() {
     assert!(!bench.says(&words));
 }
 
-/// A folder is extracted again, or copied slowly over itself: it lacks pages for
-/// a moment, and nothing tells that they will come back.
-#[test]
-fn a_place_waits_for_the_pages_of_a_folder_to_be_back() {
+/// A folder of nine pages, read up to the seventh, where there is a bookmark. It
+/// is extracted again, or copied slowly over itself: it lacks pages for a
+/// moment, and nothing tells that they will come back.
+fn half_a_folder() -> Bench {
     let mut bench = volumes();
-    let folder = bench.books().join("B/Tome 3");
-    fs::create_dir_all(&folder).unwrap();
-    let write = |number: u32| {
-        let page = picture(300, 400 + number, ImageFormat::Png);
-        fs::write(folder.join(format!("{number:03}.png")), page).unwrap();
-    };
-    (1..=9).for_each(write);
+    bench.write_pages(1..=9);
     bench.send(Message::Refresh);
     bench.settle();
     bench.act_on("Tome 3", SheetAction::Open);
@@ -294,27 +288,103 @@ fn a_place_waits_for_the_pages_of_a_folder_to_be_back() {
         bench.key(Named::Escape);
         bench.settle();
     }
-    let mark = |bench: &mut Bench| bench.bookmarks("Tome 3")[0].place.position.page;
-    assert_eq!((bench.place("Tome 3"), mark(&mut bench)), (6, 6));
+    assert_eq!(bench.place_and_mark(), (6, 6));
 
     for number in 5..=9 {
-        fs::remove_file(folder.join(format!("{number:03}.png"))).unwrap();
+        fs::remove_file(bench.page_file(number)).unwrap();
     }
     let mut bench = bench.restart();
     bench.settle();
     assert_eq!(bench.book("Tome 3").pages, Some(4));
+    bench
+}
+
+impl Bench {
+    fn page_file(&self, number: u32) -> PathBuf {
+        self.books().join(format!("B/Tome 3/{number:03}.png"))
+    }
+
+    fn write_pages(&self, numbers: impl IntoIterator<Item = u32>) {
+        fs::create_dir_all(self.books().join("B/Tome 3")).unwrap();
+        for number in numbers {
+            let page = picture(300, 400 + number, ImageFormat::Png);
+            fs::write(self.page_file(number), page).unwrap();
+        }
+    }
+
+    fn place_and_mark(&mut self) -> (usize, usize) {
+        let mark = self.bookmarks("Tome 3")[0].place.position.page;
+        (self.place("Tome 3"), mark)
+    }
+
+    /// Long enough for the place to be saved, and for a chapter that fits in the
+    /// window to count as read.
+    fn wait_a_while(&mut self) {
+        self.send(Message::Tick(Instant::now() + Duration::from_secs(9)));
+        self.settle();
+    }
+}
+
+#[test]
+fn a_place_waits_for_the_pages_of_a_folder_to_be_back() {
+    let bench = half_a_folder();
     // The book beside the shelves shows what there is.
     let beside = bench.app.reader.as_ref().unwrap();
     assert_eq!(beside.position().unwrap().page, 3);
 
-    (5..=9).for_each(write);
+    bench.write_pages(5..=9);
     let mut bench = bench.restart();
     bench.settle();
-    assert_eq!((bench.place("Tome 3"), mark(&mut bench)), (6, 6));
+    assert_eq!(bench.place_and_mark(), (6, 6));
     bench.act_on("Tome 3", SheetAction::Open);
     assert_eq!(bench.page_shown(), 6);
     let words = t_with("reading_moved", &[("was", "7"), ("is", "7")]);
     assert!(!bench.says(&words));
+}
+
+/// It opens at the last page there is. That is no reason to call it read, nor to
+/// forget the page where the reader was.
+#[test]
+fn looking_at_half_a_folder_loses_nothing() {
+    let mut bench = half_a_folder();
+    let before = bench.book("Tome 3").progress;
+    bench.act_on("Tome 3", SheetAction::Open);
+    assert_eq!(bench.page_shown(), 3);
+    bench.wait_a_while();
+    bench.key(Named::Escape);
+    bench.settle();
+    let after = bench.book("Tome 3").progress;
+    assert!(!after.finished && after.opened > before.opened);
+    assert_eq!((after.place, after.share), (before.place, before.share));
+
+    // The page keeps its name too: the others are not in the same place.
+    fs::remove_file(bench.page_file(1)).unwrap();
+    bench.write_pages(5..=9);
+    let mut bench = bench.restart();
+    bench.settle();
+    assert_eq!(bench.place_and_mark(), (5, 5));
+
+    // Someone who goes on reading has a new place.
+    for number in 5..=9 {
+        fs::remove_file(bench.page_file(number)).unwrap();
+    }
+    let mut bench = bench.restart();
+    bench.settle();
+    bench.act_on("Tome 3", SheetAction::Open);
+    bench.key(Named::ArrowLeft);
+    bench.settle();
+    bench.wait_a_while();
+    assert_eq!(bench.place("Tome 3"), 1);
+}
+
+#[test]
+fn a_place_beyond_the_last_page_can_be_returned_to() {
+    let mut bench = half_a_folder();
+    bench.act_on("Tome 3", SheetAction::At(super::page(1)));
+    assert_eq!(bench.page_shown(), 1);
+    bench.key(Named::Backspace);
+    bench.settle();
+    assert_eq!(bench.page_shown(), 3);
 }
 
 #[test]

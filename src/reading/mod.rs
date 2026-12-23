@@ -180,6 +180,9 @@ pub struct Reader {
 
     /// The first and last moves since the place was saved.
     unsaved: Option<(Instant, Instant)>,
+    /// The saved place and its share, when the file ends before it. The rest can
+    /// be on its way, so both are kept as they are until the reader moves.
+    beyond: Option<(Place, f64)>,
     rested: bool,
     bookmarks: Vec<Bookmark>,
     /// The next list of bookmarks has a new one, to write a note for.
@@ -292,6 +295,7 @@ impl Reader {
             word: None,
             offer: None,
             unsaved: None,
+            beyond: None,
             rested: false,
             bookmarks: Vec::new(),
             noting: false,
@@ -494,6 +498,7 @@ impl Reader {
             if since(last) > SAVE_AT_REST {
                 if self.is_whole()
                     && !self.rested
+                    && self.beyond.is_none()
                     && let Stage::Open(open) = &mut self.stage
                 {
                     // A chapter that fits in the window was read by now.
@@ -530,7 +535,13 @@ impl Reader {
         if self.unsaved.take().is_none() {
             return;
         }
-        if let Stage::Open(open) = &self.stage {
+        if let Some((place, share)) = self.beyond {
+            (desk.send)(Command::SavePlace {
+                book: self.book.id,
+                place,
+                share,
+            });
+        } else if let Stage::Open(open) = &self.stage {
             save_place(&open.current, open.chapters.current(), desk);
         }
     }

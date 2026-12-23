@@ -54,6 +54,7 @@ impl Reader {
         if progress.is_under_way() && at == progress.start() {
             let was = progress.moved_from.unwrap_or(at.position.page);
             self.moved = (was != position.page).then_some((was, position.page));
+            self.beyond = book.ends_before(at).then_some((at, progress.share));
         }
         if let Some(left) = left.filter(|left| *left != position) {
             reading.came_from(left);

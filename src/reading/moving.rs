@@ -42,6 +42,7 @@ impl Reader {
         }
         if moved {
             self.offer = None;
+            self.beyond = None;
         }
         self.touch(desk.now);
         Task::batch([self.open_neighbours(desk.library), self.load()])
@@ -105,6 +106,7 @@ impl Reader {
             if let Stage::Open(open) = &mut self.stage {
                 open.chapters.current_mut().rest();
             }
+            self.beyond = None;
             self.touch(desk.now);
             self.save(desk);
         }
@@ -154,6 +156,7 @@ impl Reader {
         self.bookmarks.clear();
         self.noting = false;
         self.moved = None;
+        self.beyond = None;
         self.guess = None;
         self.is_new = book.progress.opened.is_none();
         let (task, file) = open_file(&book, self.choice.mode, Message::Opened);

@@ -359,15 +359,20 @@ impl Reading {
 
     /// Goes to a saved place. The one left is forgotten.
     pub fn go_to(&mut self, position: Position) {
+        self.position = self.within(position);
+    }
+
+    /// A place saved in another version of the book can be beyond its end.
+    fn within(&self, position: Position) -> Position {
         let offset = if position.offset.is_finite() {
             position.offset.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        self.position = Position {
+        Position {
             page: position.page.min(self.page_count() - 1),
             offset,
-        };
+        }
     }
 
     /// Goes to a bookmark, a page number, the start or the end, and remembers
@@ -385,6 +390,7 @@ impl Reading {
 
     /// Remembers a place left before the book was opened here.
     pub fn came_from(&mut self, position: Position) {
+        let position = self.within(position);
         if position != self.position {
             self.left_places.push(position);
         }

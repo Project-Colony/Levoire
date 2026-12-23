@@ -233,7 +233,8 @@ impl Store {
     // What the reader did.
 
     /// Saves the place in a book that is being read. It becomes the last one
-    /// read, even after a session with the clock ahead.
+    /// read, even after a session with the clock ahead. A place whose page is
+    /// not in the file now can be saved again as it was, and keeps its name.
     pub fn save_place(&self, id: BookId, place: Place, share: f64) -> rusqlite::Result<()> {
         let now = now();
         let last: i64 = self
@@ -245,7 +246,9 @@ impl Store {
         self.db
             .prepare_cached(&format!(
                 "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, page_size = ?5,
-                    page_name = NULL, progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
+                    page_name = CASE WHEN page = ?2 AND page_checksum IS ?4 AND page_size IS ?5
+                        THEN page_name END,
+                    progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
                     finished_at = coalesce(finished_at, CASE WHEN ?6 >= 1 THEN ?8 END),
                     finished = finished OR ?6 >= 1 WHERE {TWINS}"
             ))?
