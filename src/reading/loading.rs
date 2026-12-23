@@ -2,12 +2,13 @@
 
 use super::history::Spot;
 use super::{
-    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Visit, Word, open_file,
-    save_place, set_view,
+    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Visit, Word, document,
+    open_file, save_place, set_view,
 };
 use crate::archive::BookError;
 use crate::i18n::{t, t_with};
 use crate::library::{Book, BookId, Command, Library};
+use crate::pdf;
 use crate::reader::{
     self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Pairs, Position, Reading, Which,
 };
@@ -69,6 +70,7 @@ impl Reader {
             self.moved = (was != position.page).then_some((was, position.page));
             self.beyond = book.ends_before(&at).then_some((at, progress.share));
         }
+        let was = left.clone();
         let left = left.map(|left| left.position);
         if let Some(left) = left.filter(|left| *left != position) {
             // The file can end before that place.
@@ -96,6 +98,13 @@ impl Reader {
         }));
         if is_by_the_end {
             self.visit(Crossed::Previous, desk);
+        }
+        if let Some(was) = was.filter(|_| self.is_document()) {
+            // From a bookmark on the shelves: the reading was elsewhere.
+            let progress = &self.book.progress;
+            let (share, is_read) = (progress.share, progress.finished);
+            self.look_elsewhere_from(was, share, is_read);
+            self.look_from_here();
         }
         if self.is_whole() {
             self.say_what_is_missing(desk.now);
@@ -180,6 +189,9 @@ impl Reader {
             .or(opened.direction)
             .unwrap_or(Direction::LeftToRight);
         let mut reading = Reading::new(archive.page_count(), mode, direction, position);
+        if archive.pdf().is_some() {
+            reading.show_sheets();
+        }
         if let Some(fit) = self.choice.fit {
             reading.set_fit(fit);
         }
@@ -192,7 +204,11 @@ impl Reader {
         let id = archive.id();
         let (to, known) = mpsc::channel();
         (desk.send)(Command::TellSizes { book: book.id, to });
-        self.look_for_repeats(book.id, desk);
+        if archive.pdf().is_none() {
+            // Two pages of a document can be the same for good.
+            self.look_for_repeats(book.id, desk);
+        }
+        let (changes, watching) = document::watch(&archive, book.path.clone());
         let (sizes, handle) = Task::run(
             reader::page_sizes(archive.clone(), position.page, known),
             move |sizes| Message::Sizes(id, sizes),
@@ -204,14 +220,17 @@ impl Reader {
             visit: None,
             archive,
             parts: opened.parts.clone(),
+            look: None,
+            words: None,
             repeats: Default::default(),
             revealed: Vec::new(),
             has_proposed: false,
             small_pages: HashMap::new(),
             making: None,
             _sizes: handle.abort_on_drop(),
+            _changes: watching,
         };
-        (chapter, reading, sizes)
+        (chapter, reading, Task::batch([sizes, changes]))
     }
 
     /// Opens the chapters around when the reader comes near them.
@@ -222,6 +241,7 @@ impl Reader {
         let next = self.next_to(self.book.id, library, true).book;
         let previous = self.next_to(self.book.id, library, false).book;
         let mode = self.mode();
+        let password = &self.password;
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
@@ -236,7 +256,7 @@ impl Reader {
                 *neighbour = Neighbour::None;
                 return Task::none();
             };
-            let (task, file) = open_file(book, mode, move |id, opened| {
+            let (task, file) = open_file(book, mode, password, move |id, opened| {
                 Message::NeighbourOpened(which, id, opened)
             });
             *neighbour = Neighbour::Opening {
@@ -337,6 +357,9 @@ impl Reader {
         self.bookmarks.clear();
         self.noting = false;
         self.offer = None;
+        self.find = None;
+        self.link = None;
+        self.peek = None;
         self.visit(crossed, desk);
         if crossed == Crossed::Next {
             self.say_what_is_missing(desk.now);
@@ -393,8 +416,9 @@ impl Reader {
             return Task::none();
         };
         let id = chapter.archive.id();
-        // Read without a trace, nothing of it goes to the disk.
-        let cache = (!is_secret).then(|| chapter.book.small_pages.clone());
+        let is_locked = chapter.archive.pdf().is_some_and(pdf::Pdf::is_locked);
+        // Read without a trace, or with a password, nothing of it goes to the disk.
+        let cache = (!is_secret && !is_locked).then(|| chapter.book.small_pages.clone());
         let (pages, handle) = Task::run(
             reader::small_pages(chapter.archive.clone(), cache, open.pages.at_work()),
             move |pages| Message::Small(id, pages),

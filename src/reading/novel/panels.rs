@@ -145,8 +145,13 @@ pub fn bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'
 
 /// The field of the search with how many places it found.
 pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> {
-    let find = reader.novel().and_then(OpenNovel::find);
-    let query = find.map_or("", |find| find.query.as_str());
+    let in_novel = reader.novel().and_then(OpenNovel::find);
+    let in_novel = in_novel.map(|find| (find.query.as_str(), find.state(), find.matches.len()));
+    let in_document = || {
+        let find = reader.find()?;
+        Some((find.query.as_str(), find.state(), find.found.len()))
+    };
+    let (query, state, count) = in_novel.or_else(in_document).unwrap_or_default();
     // Beside the count and the three buttons, or above them in a window without the
     // room for all.
     let beside = reader.size.width - 56.0 - 224.0 * typo.scale;
@@ -164,12 +169,11 @@ pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Messa
         .padding([7, 10])
         .width(width)
         .style(buttons::field_style);
-    let state = find.map(|find| find.state()).unwrap_or_default();
     let state = text(state)
         .size(typo.sz(12))
         .font(typo.regular)
         .color(Palette::TEXT_MUTED());
-    let has_found = find.is_some_and(|find| !find.matches.is_empty());
+    let has_found = count > 0;
     let step = |glyph, name, key: &str, forward| {
         let go = Message::Do(Action::NextMatch(forward));
         buttons::glyph(typo, glyph, with_key(name, key), false, go, 1.0)

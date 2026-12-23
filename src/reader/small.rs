@@ -2,11 +2,10 @@
 //! progress. They are made after everything else and kept in the cache, in one
 //! picture for each book.
 
-use super::open::page_size;
 use super::pages::Picture;
 use crate::archive::Archive;
 use crate::library::{SMALL_PAGES, write_to_cache};
-use crate::picture::{self, Margins, Shown};
+use crate::picture::{Margins, Shown};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{self, UnboundedSender};
 use image::codecs::jpeg::JpegEncoder;
@@ -72,7 +71,7 @@ struct Plan {
 impl Plan {
     fn new(archive: &Archive) -> Self {
         let height = |page| {
-            page_size(archive, page).map_or(USUAL_HEIGHT, |size| {
+            archive.page_size(page).map_or(USUAL_HEIGHT, |size| {
                 let height = f64::from(size.height) * f64::from(WIDTH) / f64::from(size.width);
                 (height.round() as u32).clamp(1, MOST_ROWS)
             })
@@ -134,8 +133,7 @@ impl Plan {
                 }
                 thread::sleep(TURN);
             }
-            let small = archive.page(*page);
-            let Ok(small) = small.and_then(|bytes| picture::decode(&bytes, WIDTH)) else {
+            let Ok(small) = archive.page_picture(*page, WIDTH) else {
                 continue;
             };
             // The page can have fewer pixels than this.
@@ -164,7 +162,7 @@ fn picture_of(page: RgbaImage) -> Picture {
         bands: Vec::new(),
         margins: Margins::default(),
     };
-    Picture::new(&page, width)
+    Picture::new(&page, Some(width))
 }
 
 fn keep(sheet: RgbaImage, cache: &Path) -> std::io::Result<()> {

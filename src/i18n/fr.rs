@@ -8,8 +8,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "usage",
         "Utilisation\u{a0}: {bin} [OPTION | FICHIER | resume]\n\n\
          Sans option, {name} ouvre sa fenêtre. Avec un livre, il l’ouvre, dans la fenêtre\n\
-         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7, CBT ou EPUB,\n\
-         ou un dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre\n\
+         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7, CBT, EPUB ou\n\
+         PDF, ou un dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre\n\
          place.\n\n\
          Options\u{a0}:\n\
          \x20 -h, --help     Affiche cette aide et quitte\n\
@@ -124,12 +124,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Vos étagères sont vides"),
     (
         "empty_first_desc",
-        "Choisissez le dossier où vous rangez vos BD, vos manhwa et vos romans. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7, CBT et EPUB, et dossiers d’images) et les laisse à leur place.",
+        "Choisissez le dossier où vous rangez vos BD, vos manhwa, vos romans et vos PDF. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7, CBT, EPUB et PDF, et dossiers d’images) et les laisse à leur place.",
     ),
     ("empty_no_books", "Aucun livre dans vos dossiers"),
     (
         "empty_no_books_desc",
-        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, et les dossiers d’au moins 3 images.",
+        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, les PDF sous Linux, et les dossiers d’au moins 3 images.",
     ),
     (
         "empty_no_books_later",
@@ -434,7 +434,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_too_large",
-        "Ce fichier dépasse les limites\u{a0}: 8 Go, 20 000 fichiers à l’intérieur, et 4 Go une fois décompressé pour un CBR ou un CB7.",
+        "Ce fichier dépasse les limites\u{a0}: 8 Go, 20 000 fichiers à l’intérieur, et 4 Go une fois décompressé pour un CBR ou un CB7. Pour un PDF, 2 Go et 20 000 pages.",
     ),
     (
         "book_no_pages",
@@ -442,7 +442,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, et les dossiers d’au moins 3 images.",
+        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, les PDF sous Linux, et les dossiers d’au moins 3 images.",
     ),
     (
         "book_locked",
@@ -720,7 +720,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("switch_off", "Désactivé"),
     (
         "open_with_types",
-        "Pour les fichiers CBZ, CBR, CB7, CBT et EPUB.",
+        "Pour les fichiers CBZ, CBR, CB7, CBT, EPUB et PDF.",
     ),
     (
         "open_with_desc",
@@ -885,4 +885,70 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("key_f3", "F3, Maj+F3"),
     ("key_shift_f3", "Maj+F3"),
     ("key_right_click", "Clic droit"),
+    // Documents in pages (PDF)
+    (
+        "book_wrong_password",
+        "Ce n’est pas le mot de passe de ce fichier.",
+    ),
+    (
+        "book_dangerous",
+        "Lire ce fichier prend trop de temps ou de mémoire, et Levoire s’est arrêté après 3 essais. Vous pouvez réessayer.",
+    ),
+    (
+        "book_linux_only",
+        "C’est un PDF. Les PDF marchent sous Linux pour l’instant.",
+    ),
+    (
+        "page_dangerous",
+        "Cette page ne peut pas être affichée\u{a0}: la dessiner prend trop de temps ou de mémoire. Les autres restent lisibles.",
+    ),
+    ("state_locked", "S’ouvre avec un mot de passe"),
+    (
+        "password_needed",
+        "Ce document s’ouvre avec un mot de passe.",
+    ),
+    (
+        "password_wrong",
+        "Ce n’est pas le bon mot de passe. Réessayez.",
+    ),
+    ("password_hint", "Mot de passe"),
+    ("password_open", "Ouvrir"),
+    (
+        "password_not_kept",
+        "Levoire ne le garde pas et le redemande à chaque fois. Aucune image des pages n’est gardée sur le disque.",
+    ),
+    (
+        "password_beside",
+        "Ce document s’ouvre avec un mot de passe. Cliquez ici pour le taper.",
+    ),
+    ("count_documents", "{count} fichiers PDF"),
+    ("count_documents_one", "{count} fichier PDF"),
+    ("shelf_documents", "PDF"),
+    ("shelf_other_documents", "Autres PDF"),
+    (
+        "document_no_words",
+        "Les pages de ce document sont des images\u{a0}: il n’y a pas de mots à chercher",
+    ),
+    (
+        "document_some_words",
+        "Pas trouvé. {count} pages sont des images, sans mots",
+    ),
+    (
+        "document_some_words_one",
+        "Pas trouvé. {count} page est une image, sans mots",
+    ),
+    ("document_goes_to", "Page {page}, {part}"),
+    (
+        "document_reloaded",
+        "Le fichier a changé\u{a0}: voici la nouvelle version.",
+    ),
+    (
+        "document_not_reloaded",
+        "Le fichier a changé, mais il ne peut pas être lu tel qu’il est maintenant. Ces pages sont celles d’avant.",
+    ),
+    ("contents_none", "Ce livre n’a pas de table des matières."),
+    ("panel_contents", "Table des matières"),
+    ("keys_document", "Dans un PDF, en plus"),
+    ("keys_parts", "Table des matières, ou parties d’un volume"),
+    ("keys_page_link", "Lien suivant de la page. Entrée le suit"),
 ];

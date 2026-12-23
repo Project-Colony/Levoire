@@ -71,10 +71,13 @@ pub fn problem_code(error: &BookError) -> &'static str {
         BookError::NoTool => "no tool",
         BookError::Protected => "protected",
         BookError::NoText => "no text",
+        BookError::Dangerous => "dangerous",
         BookError::Damaged
         | BookError::Missing
         | BookError::Unreadable(_)
         | BookError::NoRoom
+        | BookError::WrongPassword
+        | BookError::LinuxOnly
         | BookError::NotSupported => "damaged",
     }
 }
@@ -87,6 +90,7 @@ pub fn problem_from(code: &str) -> BookError {
         "no tool" => BookError::NoTool,
         "protected" => BookError::Protected,
         "no text" => BookError::NoText,
+        "dangerous" => BookError::Dangerous,
         _ => BookError::Damaged,
     }
 }

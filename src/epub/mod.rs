@@ -15,7 +15,7 @@ mod sheet;
 
 pub use chapter::{Block, Chapter, Kind, Look, To};
 pub use package::CONTAINER;
-pub use search::{MOST as MOST_MATCHES, Match};
+pub use search::{MOST as MOST_MATCHES, Match, folded};
 pub use sheet::Align;
 
 use crate::archive::{Archive, BookError, ComicInfo, Opened, is_page};
@@ -196,6 +196,8 @@ fn book_error(error: PageError) -> BookError {
         PageError::TooLarge => BookError::TooLarge,
         PageError::Unreadable(reason) => BookError::Unreadable(reason),
         PageError::Damaged | PageError::Unsupported => BookError::Damaged,
+        // Only of a PDF.
+        PageError::Dangerous | PageError::Refused => BookError::Dangerous,
     }
 }
 

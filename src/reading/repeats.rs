@@ -64,7 +64,8 @@ impl Reader {
     pub(super) fn look_again(&self, desk: &Desk<'_>) {
         if let Stage::Open(open) = &self.stage {
             for which in [Which::Current, Which::Before, Which::After] {
-                if let Some(chapter) = open.chapter(which) {
+                let chapter = open.chapter(which);
+                if let Some(chapter) = chapter.filter(|open| open.archive.pdf().is_none()) {
                     self.look_for_repeats(chapter.book.id, desk);
                 }
             }

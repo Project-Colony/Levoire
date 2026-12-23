@@ -6,6 +6,7 @@ fn book(id: i64, name: &str) -> Book {
         id: BookId::for_tests(id),
         path: format!("/l/{name}.cbz").into(),
         fingerprint: 1,
+        is_document: false,
         title: name.rsplit('/').next().unwrap().to_string(),
         number: None,
         pages: Some(20),

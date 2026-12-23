@@ -10,6 +10,7 @@ mod library;
 mod logging;
 mod motion;
 mod open_with;
+mod pdf;
 mod picture;
 mod platform;
 mod preferences;
@@ -40,6 +41,9 @@ enum Cli {
     Open(PathBuf),
     /// The window, with the last book open at its place.
     Resume,
+    /// Reads one PDF, for the window that started it.
+    #[cfg(target_os = "linux")]
+    PdfWorker,
     Version,
     Help,
     Unknown(String),
@@ -56,6 +60,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Cli {
         Some("-V" | "--version") => Cli::Version,
         Some("-h" | "--help") => Cli::Help,
         Some("resume") => Cli::Resume,
+        #[cfg(target_os = "linux")]
+        Some(pdf::WORKER) => Cli::PdfWorker,
         // A name that is not text cannot be an option.
         Some(option) if option.is_empty() || option.starts_with('-') => {
             Cli::Unknown(option.to_string())
@@ -87,6 +93,8 @@ fn main() -> ExitCode {
         Cli::Window => Request::Show,
         Cli::Open(path) => Request::Open(path),
         Cli::Resume => Request::Resume,
+        #[cfg(target_os = "linux")]
+        Cli::PdfWorker => return pdf::run_worker(),
         Cli::Version => {
             println!("{VERSION_LINE}");
             return ExitCode::SUCCESS;

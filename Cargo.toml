@@ -58,6 +58,9 @@ tokio = { version = "1.54.2", features = ["signal"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Keeps the screen on while a page scrolls by itself. The version iced has.
 zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
+# Draws the pages of a PDF, in a process of its own whose memory has a limit.
+hayro = "0.10.0"
+rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
 # Draws the window into pictures, without a screen.

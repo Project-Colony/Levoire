@@ -135,7 +135,7 @@ impl Sheet {
 
         let does = |action| Message::Sheet(action);
         let mut main = row![].spacing(8);
-        if is_here && book.problem.is_none() {
+        if book.can_be_opened() {
             let label = if progress.is_under_way() {
                 "action_go_on"
             } else {
@@ -185,7 +185,7 @@ impl Sheet {
         }
         match book.presence {
             Presence::Here => {
-                if book.problem.is_none() {
+                if book.can_be_opened() {
                     actions.push((t("action_secretly").into(), SheetAction::Secretly));
                 }
                 actions.push((t("action_show_file").into(), SheetAction::ShowFile));
@@ -205,7 +205,7 @@ impl Sheet {
             .map(|(words, action)| buttons::line(typo, &words, does(action)).width(Fill).into());
 
         let mut content = column![head].spacing(14);
-        if is_here && book.problem.is_none() {
+        if book.can_be_opened() {
             content = content.push(main.wrap().vertical_spacing(8));
         }
         content = content.push(Column::with_children(actions).spacing(1));

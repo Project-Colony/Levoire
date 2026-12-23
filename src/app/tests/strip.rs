@@ -21,7 +21,7 @@ fn chapters(count: u32) -> Bench {
 }
 
 impl Bench {
-    fn reader(&self) -> &Reader {
+    pub(super) fn reader(&self) -> &Reader {
         self.app.reader.as_ref().unwrap()
     }
 

@@ -316,8 +316,35 @@ fn novel_action(press: &Press, reader: &Reader) -> Option<Action> {
     })
 }
 
+/// The keys that a document has besides those of a comic.
+fn document_action(press: &Press, reader: &Reader) -> Option<Action> {
+    let shift = press.modifiers.shift();
+    if press.is(Named::F3) {
+        return Some(Action::NextMatch(!shift));
+    }
+    if press.is(Named::Enter) && reader.page_link_in_focus().is_some() {
+        return Some(Action::Follow);
+    }
+    if press.modifiers.alt() {
+        return None;
+    }
+    if press.modifiers.command() {
+        return (press.letter()? == 'f').then_some(Action::Show(Panel::Find));
+    }
+    if press.text.as_deref() == Some("/") {
+        return Some(Action::Show(Panel::Find));
+    }
+    (press.letter()? == 'n').then_some(Action::NextLink(!shift))
+}
+
 fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
     let shift = press.modifiers.shift();
+    if let Some(action) = reader
+        .filter(|reader| reader.is_document())
+        .and_then(|reader| document_action(press, reader))
+    {
+        return Some(action);
+    }
     if let Some(action) = reader
         .filter(|reader| reader.is_text())
         .and_then(|reader| novel_action(press, reader))
@@ -384,6 +411,7 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
             'p' => Action::ShiftPairs,
             'm' => Action::ToggleMargins,
             'z' => Action::Loupe(true),
+            'c' => Action::Contents,
             _ => return None,
         },
         _ => return None,

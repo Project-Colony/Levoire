@@ -9,7 +9,7 @@ use crate::reading::Reader;
 
 /// How many screens have to be read on from a place before it becomes the one
 /// kept. One is not enough: it can be the end of what was looked for.
-const READ_HERE: f32 = 1.5;
+pub const READ_HERE: f32 = 1.5;
 
 /// The share of a book whose end was seen, but not reached by reading.
 pub const UNREAD: f64 = 0.99;
@@ -84,6 +84,7 @@ impl Reader {
     /// Goes back to the place that is kept, before the book is shown beside the
     /// shelves.
     pub(in crate::reading) fn end_look(&mut self) {
+        self.end_document_look();
         let page = self.page_height();
         let Some(open) = self.novel_mut() else {
             return;
@@ -102,6 +103,7 @@ impl Reader {
 
     /// The place that was only looked at when the book was closed. It is told once.
     pub fn looked_at(&mut self) -> Option<LookedAt> {
-        self.novel_mut()?.looked_at.take()
+        let in_document = self.looked_at.take();
+        in_document.or_else(|| self.novel_mut()?.looked_at.take())
     }
 }

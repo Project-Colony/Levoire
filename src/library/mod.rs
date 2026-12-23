@@ -141,6 +141,8 @@ pub struct Book {
     pub pages: Option<usize>,
     /// A novel, as far as is known.
     pub is_novel: bool,
+    /// A document in pages, a PDF.
+    pub is_document: bool,
     /// How many letters a novel has.
     pub letters: Option<u64>,
     pub author: Option<String>,
@@ -241,7 +243,17 @@ impl From<Bookmark> for NewMark {
 impl Book {
     /// Whether its file cannot be read, or not whole.
     pub fn is_damaged(&self) -> bool {
-        self.problem.is_some() || self.is_partial
+        (self.problem.is_some() && !self.is_locked()) || self.is_partial
+    }
+
+    /// Whether it only opens with a password, which is asked for each time.
+    pub fn is_locked(&self) -> bool {
+        self.is_document && self.problem == Some(BookError::Locked)
+    }
+
+    /// Whether its file can be opened, as far as is known.
+    pub fn can_be_opened(&self) -> bool {
+        self.presence == Presence::Here && (self.problem.is_none() || self.is_locked())
     }
 }
 
@@ -325,8 +337,7 @@ impl Library {
         };
         let mut left_out = None;
         let book = books.find(|book| {
-            let can_be_read =
-                book.presence == Presence::Here && book.problem.is_none() && !is_unreadable(book);
+            let can_be_read = book.can_be_opened() && !is_unreadable(book);
             if !can_be_read {
                 left_out.get_or_insert(*book);
             }
@@ -376,7 +387,7 @@ impl Library {
 
     fn last_read_since(&self) -> Option<(i64, &Book)> {
         let mut reading = self.reading_since().into_iter();
-        reading.find(|(_, book)| book.presence == Presence::Here && book.problem.is_none())
+        reading.find(|(_, book)| book.can_be_opened())
     }
 
     /// The books to go on with, and when their series was last read.

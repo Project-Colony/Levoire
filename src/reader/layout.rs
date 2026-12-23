@@ -30,6 +30,11 @@ const SPACE_ABOVE: f64 = 8.0;
 const COLUMN: f64 = 0.68;
 /// A strip is not enlarged more than this by itself.
 const ENLARGED: f64 = 1.5;
+/// The width of a document that goes on from page to page, in logical pixels: a
+/// line of a printed page is easy to read then.
+const DOCUMENT: f64 = 960.0;
+/// The space between two of its pages.
+const BETWEEN_PAGES: f64 = 12.0;
 /// Below this, in logical pixels, a strip takes all of the window it can.
 const NARROWEST_COLUMN: f64 = 480.0;
 /// In a strip, a page with a width under this share of the usual one is a
@@ -49,6 +54,10 @@ pub(super) const ALMOST: f64 = 1.0;
 /// Someone who saw the end and is still this near to it, in heights of the
 /// window, is done with the book.
 const NEAR_THE_END: f64 = 0.5;
+/// The part of the window where a place that was looked for is in sight, and where
+/// it is put when it was not.
+const SHOWN: (f64, f64) = (0.08, 0.86);
+const SHOWN_AT: f64 = 0.3;
 /// How far under the place where the reading stopped someone who comes back up
 /// has to be, at most, to go on from there. In heights of the window.
 const BACK_TO_PLACE: f64 = 0.25;
@@ -117,6 +126,9 @@ pub struct Reading {
     magnified: f64,
     pairs: Pairs,
     cuts_margins: bool,
+    /// The pages are sheets of paper drawn at any size, and not the pieces of a
+    /// drawing.
+    has_sheets: bool,
     /// The size of the window, in real pixels.
     view: (f64, f64),
     /// Real pixels in a logical one.
@@ -173,6 +185,7 @@ impl Reading {
             magnified: 1.0,
             pairs: Pairs::Apart,
             cuts_margins: false,
+            has_sheets: false,
             view: (1.0, 1.0),
             scale: 1.0,
             shapes: vec![Shape::Waiting; pages],
@@ -193,6 +206,30 @@ impl Reading {
         };
         reading.lay_out();
         reading.go_to(position);
+        reading
+    }
+
+    /// For a document: in a strip its pages stay apart, each as wide as the others.
+    pub fn show_sheets(&mut self) {
+        self.has_sheets = true;
+        self.lay_out();
+    }
+
+    /// The same way of showing a new version of the book, with so many pages. The
+    /// place and the sizes are to be given again.
+    pub fn renewed(&self, pages: usize) -> Self {
+        let pages = pages.max(1);
+        let mut reading = Self {
+            shapes: vec![Shape::Waiting; pages],
+            waiting: pages,
+            bands: vec![Vec::new(); pages],
+            margins: vec![Margins::default(); pages],
+            skipped: vec![false; pages],
+            unread_from: None,
+            position: Position::default(),
+            ..self.clone()
+        };
+        reading.lay_out();
         reading
     }
 
@@ -223,6 +260,18 @@ impl Reading {
     /// Where the reader is, to save it or to put a bookmark.
     pub fn position(&self) -> Position {
         self.position
+    }
+
+    /// Where a title has to be, at most, for the reader to be in its part: page by
+    /// page, anywhere on the page.
+    pub fn place_of_title(&self) -> Position {
+        match self.mode {
+            Mode::Page => Position {
+                page: self.leaf().last(),
+                offset: 1.0,
+            },
+            Mode::Strip => self.locate(self.top() + SHOWN_AT * self.view.1),
+        }
     }
 
     /// The pages in the middle of the window, which are the ones to name: two
@@ -589,6 +638,38 @@ impl Reading {
                     page: leaf.first,
                     offset,
                 };
+            }
+        }
+    }
+
+    /// Moves as little as it takes for a part of a page to show, with a few lines
+    /// above it. The part is given as shares of the page: left, top, right, bottom.
+    pub(super) fn show(&mut self, page: usize, part: [f32; 4]) {
+        if self.mode == Mode::Page && !self.leaf().holds(page) {
+            self.go_to(Position { page, offset: 0.0 });
+        }
+        let cut = self.margins(page);
+        let share = |place: f32, before: f32, whole: f32| {
+            f64::from((place - before) / whole).clamp(0.0, 1.0)
+        };
+        let down = |place: f32| {
+            let offset = share(place, cut.top, cut.height());
+            self.start_of(Position { page, offset })
+        };
+        let (start, end) = (down(part[1]), down(part[3]));
+        let (top, height) = (self.top(), self.view.1);
+        if start < top + SHOWN.0 * height || end > top + SHOWN.1 * height {
+            self.set_top(start - SHOWN_AT * height);
+        }
+        if self.width() > self.view.0 && self.mode == Mode::Page {
+            let across = |place: f32| {
+                self.place_in_leaf(page)
+                    + share(place, cut.left, cut.width()) * self.page_size(page).0
+            };
+            let (from, to) = (across(part[0]), across(part[2]));
+            let left = self.left();
+            if from + left < 0.0 || to + left > self.view.0 {
+                self.set_left(self.view.0 / 2.0 - (from + to) / 2.0);
             }
         }
     }
@@ -971,6 +1052,9 @@ impl Reading {
                 self.strip_page_width(page) * self.ratio(page)
             };
             self.spans.push((f64::round(start), f64::round(exact)));
+            if self.has_sheets && page + 1 < self.page_count() {
+                exact += BETWEEN_PAGES * self.scale;
+            }
         }
     }
 
@@ -1008,9 +1092,11 @@ impl Reading {
         let column = match self.fit {
             Fit::Width => window,
             Fit::Page => {
-                let enlarged = self
-                    .usual_width
-                    .map_or(f64::INFINITY, |width| width * ENLARGED);
+                let enlarged = match self.usual_width {
+                    _ if self.has_sheets => DOCUMENT * self.scale,
+                    Some(width) => width * ENLARGED,
+                    None => f64::INFINITY,
+                };
                 (window * COLUMN)
                     .min(enlarged)
                     .max(window.min(NARROWEST_COLUMN * self.scale))
@@ -1024,7 +1110,9 @@ impl Reading {
     fn strip_page_width(&self, page: usize) -> f64 {
         let column = self.column();
         match (self.shapes[page], self.usual_width) {
-            (Shape::Known { width, .. }, Some(usual)) if width < usual * SMALL_PAGE => {
+            (Shape::Known { width, .. }, Some(usual))
+                if width < usual * SMALL_PAGE && !self.has_sheets =>
+            {
                 (column * width / usual).round().max(1.0)
             }
             _ => column,

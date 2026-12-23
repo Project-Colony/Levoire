@@ -1,6 +1,8 @@
 //! The whole window without a screen: real files in a temporary folder, the
 //! real library, and the messages that iced would carry.
 
+#[cfg(target_os = "linux")]
+mod document;
 mod memory;
 mod novel;
 mod strip;

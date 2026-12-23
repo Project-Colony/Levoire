@@ -146,6 +146,9 @@ pub enum Command {
     },
     /// Deletes the covers, which are then made again.
     ClearCovers,
+    /// A document ended the process that reads it several times. It is not looked
+    /// into again until its file changes, or somebody opens it.
+    Refuse(BookId),
     /// Asks for the pages of a book, for a thread that opens it.
     TellSizes {
         book: BookId,
@@ -191,6 +194,7 @@ impl Command {
             | Self::LookForRepeats { .. }
             | Self::ForgetCover(_)
             | Self::ClearCovers
+            | Self::Refuse(_)
             | Self::TellSizes { .. }
             | Self::ListCopies
             | Self::LookAtCopy(_)
@@ -599,6 +603,10 @@ impl Keeper {
                 self.list_bookmarks(book, None)
             }
             Command::ClearCovers => self.clear_covers(),
+            Command::Refuse(book) => {
+                self.outdated = true;
+                self.store.refuse(book)
+            }
             Command::TellSizes { book, to } => {
                 // The book can be closed already.
                 let _ = to.send(self.store.known_pages(book)?);
@@ -817,7 +825,12 @@ impl Keeper {
         self.examining.remove(&id);
         self.outdated = true;
         let saved = match examined {
-            Err(error @ (BookError::Missing | BookError::Unreadable(_) | BookError::NoRoom)) => {
+            Err(
+                error @ (BookError::Missing
+                | BookError::Unreadable(_)
+                | BookError::NoRoom
+                | BookError::LinuxOnly),
+            ) => {
                 tracing::warn!("book {} not examined: {error:?}", id.0);
                 self.postponed.insert(id);
                 Ok(())
@@ -936,7 +949,11 @@ impl Keeper {
         let mut read: Vec<&StoredBook> = books
             .iter()
             .filter(|book| book.progress.is_under_way() && !book.progress.put_back)
-            .filter(|book| !matches!(book.facts, Some(Err(_))) && !is_inside(book))
+            .filter(|book| {
+                let is_locked = archive::is_document(&book.path)
+                    && matches!(book.facts, Some(Err(BookError::Locked)));
+                (is_locked || !matches!(book.facts, Some(Err(_)))) && !is_inside(book)
+            })
             .collect();
         read.sort_by_key(|book| Reverse(book.progress.opened));
         let last = read.into_iter().find(|book| book.path.exists())?.clone();

@@ -17,6 +17,7 @@ mod thread;
 
 pub use draw::page_color;
 pub use links::Note;
+pub use looking::{LookedAt, READ_HERE, UNREAD};
 pub use panels::{bar, find_card, note_card};
 pub use thread::{is_on_a_name, mark_near};
 
@@ -31,7 +32,7 @@ use iced::advanced::image::{Allocation, Handle};
 use iced::time::Instant;
 use iced::{Task, task};
 use layout::{Layout, Letters, Setting};
-use looking::{Look, LookedAt};
+use looking::Look;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;

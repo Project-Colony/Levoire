@@ -36,7 +36,7 @@ impl Bench {
         book.zip().save(&path);
     }
 
-    fn act(&mut self, action: Action) {
+    pub(super) fn act(&mut self, action: Action) {
         self.send(Message::Reading(reading::Message::Do(action)));
         self.settle();
     }
@@ -47,17 +47,17 @@ impl Bench {
         self.act(action.expect("a button"));
     }
 
-    fn strike(&mut self, letter: &str, modifiers: Modifiers) {
+    pub(super) fn strike(&mut self, letter: &str, modifiers: Modifiers) {
         self.press(Key::Character(letter.into()), modifiers);
         self.settle();
     }
 
-    fn type_in_panel(&mut self, words: &str) {
+    pub(super) fn type_in_panel(&mut self, words: &str) {
         self.send(Message::Reading(reading::Message::Typed(words.into())));
         self.settle();
     }
 
-    fn close_the_book(&mut self) {
+    pub(super) fn close_the_book(&mut self) {
         for _ in 0..4 {
             if self.app.is_reading() {
                 self.key(Named::Escape);

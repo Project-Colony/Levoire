@@ -36,6 +36,11 @@ pub enum PageError {
     Locked,
     /// The disk failed or is gone, with the system's reason.
     Unreadable(String),
+    /// A page of a PDF that takes too long to draw, or too much memory.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    Dangerous,
+    /// The PDF has several of them, and is not read any more.
+    Refused,
 }
 
 impl PageError {
@@ -47,6 +52,8 @@ impl PageError {
             Self::Unsupported => t("page_unsupported").to_string(),
             Self::Locked => t("page_locked").to_string(),
             Self::Unreadable(reason) => t_with("page_unreadable", &[("reason", reason)]),
+            Self::Dangerous => t("page_dangerous").to_string(),
+            Self::Refused => t("book_dangerous").to_string(),
         }
     }
 }
@@ -124,7 +131,7 @@ pub fn show(
             height,
             pixels: resized(&page, (width, height), rows.clone())?,
             rows,
-            bands: empty_bands(&page),
+            bands: empty_bands(&page, THINNEST_BAND),
             margins: margins(&page),
         })
     })
@@ -365,8 +372,8 @@ fn colour_of_row(row: &[u8], pixel: usize) -> Option<[u8; 3]> {
     colours.single()
 }
 
-/// The empty bands that cross a page.
-fn empty_bands(page: &DynamicImage) -> Vec<Band> {
+/// The empty bands that cross a page, with at least `thinnest` rows.
+pub fn empty_bands(page: &DynamicImage, thinnest: u32) -> Vec<Band> {
     let (bytes, row, pixel) = pixels(page);
     let height = page.height();
     let mut bands = Vec::new();
@@ -381,7 +388,7 @@ fn empty_bands(page: &DynamicImage) -> Vec<Band> {
         }
         if let Some((start, colour)) = open.take() {
             let rows = number - start;
-            if rows >= THINNEST_BAND || start == 0 || number == height {
+            if rows >= thinnest || start == 0 || number == height {
                 let share = |row: u32| row as f32 / height as f32;
                 bands.push(Band {
                     start: share(start),
@@ -417,7 +424,7 @@ const MOST_CUT: f32 = 0.5;
 const LEFT_OF_MARGIN: f32 = 0.01;
 
 /// The borders of one colour around a page.
-fn margins(page: &DynamicImage) -> Margins {
+pub fn margins(page: &DynamicImage) -> Margins {
     let (bytes, row, pixel) = pixels(page);
     let (width, height) = (page.width() as usize, page.height() as usize);
     let most = |length: usize| (length as f32 * WIDEST_MARGIN) as usize;
@@ -631,7 +638,7 @@ pub mod tests {
         }
         page.put_pixel(4, 80, Rgb([245, 252, 240]));
         let rows = |page: &RgbImage| -> Vec<(u32, u32)> {
-            let bands = empty_bands(&page.clone().into());
+            let bands = empty_bands(&page.clone().into(), THINNEST_BAND);
             let row = |share: f32| (share * page.height() as f32).round() as u32;
             let bands = bands.iter();
             bands.map(|band| (row(band.start), row(band.end))).collect()
@@ -650,7 +657,7 @@ pub mod tests {
 
         // White, then black: two bands.
         let halves = RgbImage::from_fn(40, 100, |_, y| Rgb([if y < 40 { 255 } else { 0 }; 3]));
-        let bands = empty_bands(&halves.into());
+        let bands = empty_bands(&halves.into(), THINNEST_BAND);
         assert_eq!((bands[0].rows, bands[1].rows), (40, 60));
         assert_eq!((bands[0].colour, bands[1].colour), ([255; 3], [0; 3]));
     }

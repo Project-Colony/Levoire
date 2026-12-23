@@ -6,7 +6,8 @@
 
 use super::Wanted;
 use crate::archive::Archive;
-use crate::picture::{self, Band, Margins, PageError, Shown};
+use crate::pdf::{Link, Pdf};
+use crate::picture::{Band, Margins, PageError, Shown};
 use iced::advanced::image::{Allocation, Handle};
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -31,11 +32,33 @@ const TILE: u32 = 2_048;
 /// shortcut: above it, those lines can show without a graphics card.
 const LARGEST_ENLARGED: u64 = 64 << 20;
 /// What is kept of a long page above and under the window, in heights of it.
-const KEPT_ABOVE: f64 = 1.5;
-const KEPT_BELOW: f64 = 4.0;
+const KEPT: Kept = Kept {
+    above: 1.5,
+    below: 4.0,
+    step: TILE,
+};
 /// It is decoded again when less than this is left under the window, or above.
 const NEEDED_BELOW: f64 = 1.5;
 const NEEDED_ABOVE: f64 = 0.5;
+/// The same for a page of a PDF. It is drawn at any width in a few milliseconds,
+/// so less of it is kept, and it is sharp at every zoom.
+const KEPT_DRAWN: Kept = Kept {
+    above: 0.5,
+    below: 1.5,
+    step: 256,
+};
+const DRAWN_NEEDED: f64 = 0.25;
+/// The most memory for what is kept of such a page.
+const LARGEST_DRAWN: u64 = 192 << 20;
+
+/// How much of a long page is kept.
+#[derive(Clone, Copy)]
+struct Kept {
+    above: f64,
+    below: f64,
+    /// It starts and ends at multiples of this.
+    step: u32,
+}
 
 /// What there is to show for a page.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,8 +79,11 @@ pub struct Picture {
     /// For the steps to stop between two drawings.
     pub bands: Arc<[Band]>,
     pub margins: Margins,
-    /// The width of the page in its file.
-    native: u32,
+    /// Those of a PDF.
+    pub links: Arc<[Link]>,
+    /// The width of the page in its file. `None` when it can be drawn at any
+    /// width.
+    native: Option<u32>,
 }
 
 /// A piece of a page, in pixels of the picture.
@@ -71,7 +97,7 @@ pub struct Tile {
 }
 
 impl Picture {
-    pub(super) fn new(page: &Shown, native: u32) -> Self {
+    pub(super) fn new(page: &Shown, native: Option<u32>) -> Self {
         let cuts = |from: u32, to: u32| {
             // The same places whatever part of the page this is.
             (from / TILE * TILE..to)
@@ -103,6 +129,7 @@ impl Picture {
             tiles,
             bands: page.bands.as_slice().into(),
             margins: page.margins,
+            links: Arc::default(),
             native,
         }
     }
@@ -115,7 +142,11 @@ impl Picture {
     /// it again and blurs its small letters. And whether what is near the window is
     /// in it.
     fn suits(&self, want: &Wanted) -> bool {
-        let needed = near_window(want, self.height, (NEEDED_ABOVE, NEEDED_BELOW));
+        let around = match self.native {
+            Some(_) => (NEEDED_ABOVE, NEEDED_BELOW),
+            None => (DRAWN_NEEDED, DRAWN_NEEDED),
+        };
+        let needed = near_window(want, self.height, around);
         self.width == made_width(want, self.native)
             && self.rows.start <= needed.start
             && self.rows.end >= needed.end
@@ -137,13 +168,16 @@ fn near_window(want: &Wanted, height: u32, (above, below): (f64, f64)) -> Range<
 /// The width a page is made at, from the one it has in its file. It is the same
 /// wherever the window is, or the page would be decoded again, and change, while it
 /// scrolls.
-fn made_width(want: &Wanted, native: u32) -> u32 {
+fn made_width(want: &Wanted, native: Option<u32>) -> u32 {
+    let Some(native) = native else {
+        return drawn_width(want);
+    };
     if want.width <= native {
         return want.width.max(1);
     }
     // The most that `kept_rows` keeps.
     let view = (want.window.1 - want.window.0).max(0) as f64;
-    let kept = (view * (KEPT_ABOVE + 1.0 + KEPT_BELOW)) as u64 + 2 * u64::from(TILE);
+    let kept = (view * (KEPT.above + 1.0 + KEPT.below)) as u64 + 2 * u64::from(TILE);
     let bytes = 4 * u64::from(want.width) * kept.min(u64::from(want.height));
     if bytes <= LARGEST_ENLARGED {
         want.width
@@ -152,14 +186,35 @@ fn made_width(want: &Wanted, native: u32) -> u32 {
     }
 }
 
+/// The same for a page of a PDF: the one of its place, unless it would take too
+/// much memory on a large screen with a large zoom.
+fn drawn_width(want: &Wanted) -> u32 {
+    let view = (want.window.1 - want.window.0).max(0) as f64;
+    let share = (view * (KEPT_DRAWN.above + 1.0 + KEPT_DRAWN.below)
+        / f64::from(want.height.max(1)))
+    .min(1.0);
+    let ratio = f64::from(want.height) / f64::from(want.width.max(1));
+    let most = (LARGEST_DRAWN as f64 / 4.0 / share / ratio).sqrt();
+    want.width
+        .clamp(1, (most as u32).clamp(1, u32::from(u16::MAX)))
+}
+
 /// What a job keeps of a page `width` by `height`: whole tiles, so that two parts
 /// of a page always meet at the same places.
-fn kept_rows(want: &Wanted, width: u32, height: u32) -> Range<u32> {
+fn kept_rows(want: &Wanted, (width, height): (u32, u32), kept: Kept) -> Range<u32> {
     if 4 * u64::from(width) * u64::from(height) <= WHOLE {
         return 0..height;
     }
-    let rows = near_window(want, height, (KEPT_ABOVE, KEPT_BELOW));
-    rows.start / TILE * TILE..rows.end.next_multiple_of(TILE).min(height)
+    let rows = near_window(want, height, (kept.above, kept.below));
+    rows.start / kept.step * kept.step..rows.end.next_multiple_of(kept.step).min(height)
+}
+
+fn kept_of(archive: &Archive) -> Kept {
+    if archive.pdf().is_some() {
+        KEPT_DRAWN
+    } else {
+        KEPT
+    }
 }
 
 fn cut(page: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
@@ -180,6 +235,15 @@ struct Key {
     page: usize,
 }
 
+impl Key {
+    fn new(archive: &Archive, page: usize) -> Self {
+        Self {
+            book: archive.id(),
+            page,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Pages {
     loaded: HashMap<Key, Loaded>,
@@ -193,6 +257,9 @@ pub struct Pages {
 
 #[derive(Debug)]
 struct Loaded {
+    /// The version of the file that it comes from. An old page shows until the new
+    /// one is there.
+    version: u32,
     page: Result<Picture, PageError>,
     /// Keeps its tiles on the graphics card, ready to be drawn.
     _allocations: Vec<Allocation>,
@@ -230,6 +297,7 @@ impl Drop for AtWork {
 #[derive(Debug, Clone)]
 pub struct LoadedPage {
     key: Key,
+    version: u32,
     result: Result<Picture, PageError>,
 }
 
@@ -243,6 +311,10 @@ impl LoadedPage {
         self.key.page
     }
 
+    pub fn error(&self) -> Option<&PageError> {
+        self.result.as_ref().err()
+    }
+
     /// The page, to send its tiles to the graphics card before it is shown.
     pub fn picture(&self) -> Option<&Picture> {
         self.result.as_ref().ok()
@@ -251,15 +323,19 @@ impl LoadedPage {
 
 impl Pages {
     pub fn state(&self, archive: &Archive, page: usize) -> PageState<'_> {
-        let key = Key {
-            book: archive.id(),
-            page,
-        };
+        let key = Key::new(archive, page);
         match self.loaded.get(&key).map(|loaded| &loaded.page) {
             None => PageState::Loading,
             Some(Ok(picture)) => PageState::Ready(picture),
             Some(Err(error)) => PageState::Failed(error),
         }
+    }
+
+    /// Whether a page comes from the file as it was before.
+    #[cfg(test)]
+    pub fn is_old(&self, archive: &Archive, page: usize) -> bool {
+        let loaded = self.loaded.get(&Key::new(archive, page));
+        loaded.is_some_and(|loaded| loaded.version != archive.version())
     }
 
     /// Takes the pages needed now, the most urgent first, and gives the jobs
@@ -273,21 +349,19 @@ impl Pages {
         let mut jobs = Vec::new();
         let mut planned = 0;
         for (archive, want) in wanted {
-            let rows = kept_rows(&want, want.width, want.height);
+            let rows = kept_rows(&want, (want.width, want.height), kept_of(archive));
             planned += 4 * u64::from(want.width) * u64::from(rows.end - rows.start);
             // Loading what will not fit would only push out the rest.
             if planned > BUDGET && !want.visible {
                 break;
             }
-            let key = Key {
-                book: archive.id(),
-                page: want.page,
-            };
+            let key = Key::new(archive, want.page);
             self.wanted.insert(key);
             let suits = self.loaded.get_mut(&key).is_some_and(|loaded| {
                 loaded.used = self.clock;
                 let page = loaded.page.as_ref();
-                page.map_or(true, |picture| picture.suits(&want))
+                loaded.version == archive.version()
+                    && page.map_or(true, |picture| picture.suits(&want))
             });
             if !suits && self.loading.len() < JOBS && self.loading.insert(key) {
                 jobs.push(PageJob {
@@ -308,6 +382,7 @@ impl Pages {
         self.loaded.insert(
             loaded.key,
             Loaded {
+                version: loaded.version,
                 page: loaded.result,
                 _allocations: allocations,
                 used: self.clock,
@@ -351,31 +426,55 @@ impl Pages {
 impl PageJob {
     /// Reads and decodes the page on a thread made for work that blocks.
     pub async fn run(self) -> LoadedPage {
-        let key = Key {
-            book: self.archive.id(),
-            page: self.wanted.page,
-        };
+        let key = Key::new(&self.archive, self.wanted.page);
+        let version = self.archive.version();
         let result = tokio::task::spawn_blocking(move || self.decode())
             .await
             .unwrap_or(Err(PageError::Damaged));
-        LoadedPage { key, result }
+        LoadedPage {
+            key,
+            version,
+            result,
+        }
     }
 
     fn decode(&self) -> Result<Picture, PageError> {
         let Wanted { page, height, .. } = self.wanted;
         let decode = || {
-            let bytes = self.archive.page(page)?;
-            let native = picture::size(&bytes)?.width;
+            let pdf = self.archive.pdf();
+            let native = match pdf {
+                Some(_) => None,
+                None => Some(self.archive.page_size(page)?.width),
+            };
             let width = made_width(&self.wanted, native);
-            let rows = |height| kept_rows(&self.wanted, width, height);
-            let page = picture::show(&bytes, width, height, rows)?;
-            Ok(Picture::new(&page, native))
+            let kept = kept_of(&self.archive);
+            let rows = |height| kept_rows(&self.wanted, (width, height), kept);
+            // A narrower page has the same proportions.
+            let height = if pdf.is_some() && width != self.wanted.width {
+                let scale = f64::from(width) / f64::from(self.wanted.width);
+                (f64::from(height) * scale).round().max(1.0) as u32
+            } else {
+                height
+            };
+            let shown = self.archive.show_page(page, width, height, rows)?;
+            Ok(Picture {
+                links: pdf.map(|pdf| links(pdf, page)).unwrap_or_default(),
+                ..Picture::new(&shown, native)
+            })
         };
         decode().inspect_err(|error| {
             let name = self.archive.page_name(page);
             tracing::warn!("page {name:?} cannot be shown: {error:?}");
         })
     }
+}
+
+/// A page without them can still be read.
+fn links(pdf: &Pdf, page: usize) -> Arc<[Link]> {
+    let links = pdf.links(page).inspect_err(|error| {
+        tracing::info!("the links of page {} are not read: {error:?}", page + 1);
+    });
+    links.unwrap_or_default().into()
 }
 
 #[cfg(test)]
@@ -518,7 +617,7 @@ mod tests {
             bands: Vec::new(),
             margins: Margins::default(),
         };
-        let picture = Picture::new(&whole, 3_000);
+        let picture = Picture::new(&whole, Some(3_000));
 
         assert_eq!(picture.tiles.len(), 6);
         let area: u32 = picture
@@ -553,13 +652,15 @@ mod tests {
             tiles: Arc::new([]),
             bands: Arc::new([]),
             margins: Margins::default(),
-            native: width,
+            links: Arc::default(),
+            native: Some(width),
         };
         let page = LoadedPage {
             key: Key {
                 book: archive.id(),
                 page,
             },
+            version: 0,
             result: Ok(picture),
         };
         pages.finish(page, Vec::new());
@@ -617,15 +718,30 @@ mod tests {
 
     #[test]
     fn a_long_page_keeps_what_is_near_the_window() {
-        assert_eq!(kept_rows(&want(0, 1_000, true), 1_000, 1_500), 0..1_500);
-        assert_eq!(kept_rows(&long(0), 1_200, 60_000), 0..8_192);
-        assert_eq!(kept_rows(&long(30_000), 1_200, 60_000), 26_624..38_912);
-        assert_eq!(kept_rows(&long(58_600), 1_200, 60_000), 55_296..60_000);
+        assert_eq!(
+            kept_rows(&want(0, 1_000, true), (1_000, 1_500), KEPT),
+            0..1_500
+        );
+        assert_eq!(kept_rows(&long(0), (1_200, 60_000), KEPT), 0..8_192);
+        assert_eq!(
+            kept_rows(&long(30_000), (1_200, 60_000), KEPT),
+            26_624..38_912
+        );
+        assert_eq!(
+            kept_rows(&long(58_600), (1_200, 60_000), KEPT),
+            55_296..60_000
+        );
         // Still to come, or already left.
-        assert_eq!(kept_rows(&long(-9_000), 1_200, 60_000), 0..2_048);
-        assert_eq!(kept_rows(&long(70_000), 1_200, 60_000), 59_392..60_000);
+        assert_eq!(kept_rows(&long(-9_000), (1_200, 60_000), KEPT), 0..2_048);
+        assert_eq!(
+            kept_rows(&long(70_000), (1_200, 60_000), KEPT),
+            59_392..60_000
+        );
         // The file has half the pixels of the screen.
-        assert_eq!(kept_rows(&long(30_000), 600, 30_000), 12_288..20_480);
+        assert_eq!(
+            kept_rows(&long(30_000), (600, 30_000), KEPT),
+            12_288..20_480
+        );
     }
 
     #[test]
@@ -659,8 +775,8 @@ mod tests {
                     visible: true,
                     window: (top, top + view),
                 };
-                let made = made_width(&want, native);
-                let rows = kept_rows(&want, made, height * made / width);
+                let made = made_width(&want, Some(native));
+                let rows = kept_rows(&want, (made, height * made / width), KEPT);
                 let bytes = 4 * u64::from(made) * u64::from(rows.end - rows.start);
                 assert!(made == native || bytes <= LARGEST_ENLARGED, "at {top}");
                 made
@@ -691,7 +807,7 @@ mod tests {
                 })
                 .collect();
             for job in start(&mut pages, &archive, &wanted) {
-                let rows = kept_rows(&job.wanted, 1_200, 22_500);
+                let rows = kept_rows(&job.wanted, (1_200, 22_500), KEPT);
                 put(&mut pages, &archive, job.wanted.page, (1_200, 22_500), rows);
             }
             assert!(pages.bytes() <= BUDGET, "at {top}");

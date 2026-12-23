@@ -548,6 +548,9 @@ impl Builder<'_> {
             .series
             .iter()
             .partition(|series| series.is_alone());
+        let (documents, alone): (Vec<&Series>, Vec<&Series>) = alone
+            .into_iter()
+            .partition(|series| series.books[0].is_document);
         let (novels, alone): (Vec<&Series>, Vec<&Series>) = alone
             .into_iter()
             .partition(|series| series.books[0].is_novel);
@@ -560,35 +563,41 @@ impl Builder<'_> {
                 self.series_candidate(shelf, label, series)
             })
             .collect();
-        let mut others = Vec::new();
-        for (folder, novels) in by_folder(self.library, novels) {
-            if folder.as_os_str().is_empty() {
-                others = novels;
-                continue;
+        let novels = (novels, Shelf::Novels as Named, NOVELS);
+        let documents = (documents, Shelf::Documents as Named, DOCUMENTS);
+        for (books, shelf, words) in [novels, documents] {
+            let mut others = Vec::new();
+            for (folder, books) in by_folder(self.library, books) {
+                if folder.as_os_str().is_empty() {
+                    others = books;
+                    continue;
+                }
+                let name = folder.file_name().unwrap_or(folder.as_os_str());
+                let name = name.to_string_lossy();
+                // "Novels, 12 novels" would say it twice.
+                let label = if fold(&name) == fold(t(words.shelf)) {
+                    name.into_owned()
+                } else {
+                    let count = wording::counted(words.count, books.len());
+                    format!("{name}, {count}")
+                };
+                candidates.push(self.candidate(shelf(folder), label, books_of(&books), false));
             }
-            let name = folder.file_name().unwrap_or(folder.as_os_str());
-            let name = name.to_string_lossy();
-            // "Novels, 12 novels" would say it twice.
-            let label = if fold(&name) == fold(t("shelf_novels")) {
-                name.into_owned()
-            } else {
-                let count = wording::counted("count_novels", novels.len());
-                format!("{name}, {count}")
-            };
-            let shelf = Shelf::Novels(folder);
-            candidates.push(self.candidate(shelf, label, books_of(&novels), false));
-        }
-        if !others.is_empty() {
-            // Another shelf can already have this name.
-            let is_first = candidates.iter().all(|other| other.shelf.is_series());
-            let key = if is_first {
-                "shelf_novels"
-            } else {
-                "shelf_other_novels"
-            };
-            let label = t(key).to_string();
-            let shelf = Shelf::Novels(PathBuf::new());
-            candidates.push(self.candidate(shelf, label, books_of(&others), false));
+            if !others.is_empty() {
+                // Another shelf can already have this name.
+                let is_same = |other: &Candidate<'_>| {
+                    std::mem::discriminant(&other.shelf)
+                        == std::mem::discriminant(&shelf(PathBuf::new()))
+                };
+                let key = if candidates.iter().any(is_same) {
+                    words.others
+                } else {
+                    words.shelf
+                };
+                let label = t(key).to_string();
+                let shelf = shelf(PathBuf::new());
+                candidates.push(self.candidate(shelf, label, books_of(&others), false));
+            }
         }
         if !alone.is_empty() {
             let label = t("shelf_alone").to_string();
@@ -1092,56 +1101,82 @@ fn window(widths: &[f32], first: usize, gap: f32, room: f32) -> Range<usize> {
     row_from(widths, first.min(widths.len() - last_ones), gap, room)
 }
 
+/// Makes the shelf of a folder.
+type Named = fn(PathBuf) -> Shelf;
+
+/// The texts of the shelves of one kind of books.
+#[derive(Clone, Copy)]
+struct Labels {
+    shelf: &'static str,
+    /// For those that are in no folder of their own, when others are.
+    others: &'static str,
+    count: &'static str,
+}
+
+const NOVELS: Labels = Labels {
+    shelf: "shelf_novels",
+    others: "shelf_other_novels",
+    count: "count_novels",
+};
+const DOCUMENTS: Labels = Labels {
+    shelf: "shelf_documents",
+    others: "shelf_other_documents",
+    count: "count_documents",
+};
+
 /// The books of `library` that a search finds, with the shelf where they stand.
 pub fn found(library: &Library, query: &str) -> Vec<(Shelf, BookId)> {
     if fold(query).trim().is_empty() {
         return Vec::new();
     }
-    let novels = shelves_of_novels(library);
+    let named = shelves_by_folder(library);
     let found = library.search(query).into_iter();
     found
-        .map(|(series, book)| (shelf_of(series, &novels), book.id))
+        .map(|(series, book)| (shelf_of(series, &named), book.id))
         .collect()
 }
 
-/// The folders that give their names to the shelves of the novels, by the folder
-/// of each novel.
-fn shelves_of_novels(library: &Library) -> HashMap<&Path, PathBuf> {
-    let novels = library.series.iter();
-    let novels = novels.filter(|series| series.is_alone() && series.books[0].is_novel);
-    let folders = by_folder(library, novels.collect()).into_iter();
-    folders
-        .flat_map(|(folder, novels)| {
-            let novels = novels.into_iter();
-            novels.map(move |novel| (novel.folder.as_path(), folder.clone()))
-        })
-        .collect()
+/// The shelves of the novels and of the documents, by the folder of each book.
+fn shelves_by_folder(library: &Library) -> HashMap<&Path, Shelf> {
+    type IsOne = fn(&Book) -> bool;
+    let kinds: [(IsOne, Named); 2] = [
+        (|book| book.is_document, Shelf::Documents),
+        (|book| book.is_novel && !book.is_document, Shelf::Novels),
+    ];
+    let mut shelves = HashMap::new();
+    for (is_one, shelf) in kinds {
+        let books = library.series.iter();
+        let books = books.filter(|series| series.is_alone() && is_one(&series.books[0]));
+        for (folder, books) in by_folder(library, books.collect()) {
+            let books = books.into_iter();
+            shelves.extend(books.map(|book| (book.folder.as_path(), shelf(folder.clone()))));
+        }
+    }
+    shelves
 }
 
 /// The shelf where the books of a series stand.
-fn shelf_of(series: &Series, novels: &HashMap<&Path, PathBuf>) -> Shelf {
+fn shelf_of(series: &Series, named: &HashMap<&Path, Shelf>) -> Shelf {
     if !series.is_alone() {
         return Shelf::Series(PathBuf::clone(&series.folder));
     }
-    match novels.get(series.folder.as_path()) {
-        Some(folder) => Shelf::Novels(folder.clone()),
-        None => Shelf::Alone,
-    }
+    let shelf = named.get(series.folder.as_path());
+    shelf.cloned().unwrap_or(Shelf::Alone)
 }
 
 /// Whether a shelf has books.
 pub fn has(library: &Library, shelf: &Shelf) -> bool {
-    let novels = shelves_of_novels(library);
+    let named = shelves_by_folder(library);
     let mut series = library.series.iter();
-    series.any(|series| shelf_of(series, &novels) == *shelf)
+    series.any(|series| shelf_of(series, &named) == *shelf)
 }
 
-/// The novels on their own, by the folder that gives its name to their shelf. The
+/// Books on their own, by the folder that gives its name to their shelf. The
 /// others are under an empty path: those right in a chosen folder, and the ones
 /// that are alone in theirs, as some programs keep them.
-fn by_folder<'a>(library: &Library, novels: Vec<&'a Series>) -> BTreeMap<PathBuf, Vec<&'a Series>> {
+fn by_folder<'a>(library: &Library, books: Vec<&'a Series>) -> BTreeMap<PathBuf, Vec<&'a Series>> {
     let mut folders: BTreeMap<PathBuf, Vec<&Series>> = BTreeMap::new();
-    for series in novels {
+    for series in books {
         let folder = series.books[0].path.parent().map(Path::to_path_buf);
         let folder = folder.unwrap_or_default();
         let is_chosen = library.folders.iter().any(|chosen| chosen.path == folder);
@@ -1150,12 +1185,12 @@ fn by_folder<'a>(library: &Library, novels: Vec<&'a Series>) -> BTreeMap<PathBuf
     }
     let lone: Vec<PathBuf> = folders
         .iter()
-        .filter(|(folder, novels)| novels.len() == 1 && !folder.as_os_str().is_empty())
+        .filter(|(folder, books)| books.len() == 1 && !folder.as_os_str().is_empty())
         .map(|(folder, _)| folder.clone())
         .collect();
     for folder in lone {
-        let novels = folders.remove(&folder).unwrap_or_default();
-        folders.entry(PathBuf::new()).or_default().extend(novels);
+        let books = folders.remove(&folder).unwrap_or_default();
+        folders.entry(PathBuf::new()).or_default().extend(books);
     }
     folders
 }

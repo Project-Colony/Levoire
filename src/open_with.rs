@@ -19,6 +19,7 @@ const TYPES: &[&str] = &[
     "application/x-cb7",
     "application/x-cbt",
     "application/epub+zip",
+    "application/pdf",
 ];
 /// Says that this file is ours, to replace or to remove.
 const OURS: &str = "X-Levoire-Open-With=true";

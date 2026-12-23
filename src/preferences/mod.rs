@@ -282,7 +282,7 @@ fn title<'a>(typo: &Typography, key: &str) -> Element<'a, Message> {
 }
 
 /// The keys, on the shelves then in a book.
-const KEYS: [(&str, &[(&str, &str)]); 4] = [
+const KEYS: [(&str, &[(&str, &str)]); 5] = [
     (
         "keys_shelves",
         &[
@@ -316,6 +316,7 @@ const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("key_t", "keys_two"),
             ("key_p", "keys_shift"),
             ("key_m", "keys_margins"),
+            ("key_c", "keys_parts"),
             ("key_f", "keys_fullscreen"),
             ("key_g", "keys_go_to"),
             ("key_backspace", "keys_return"),
@@ -324,6 +325,14 @@ const KEYS: [(&str, &[(&str, &str)]); 4] = [
             ("key_b", "keys_bookmarks"),
             ("key_tab", "keys_controls"),
             ("key_r", "keys_retry"),
+        ],
+    ),
+    (
+        "keys_document",
+        &[
+            ("key_ctrl_f", "keys_find"),
+            ("key_f3", "keys_next_match"),
+            ("key_n", "keys_page_link"),
         ],
     ),
     (

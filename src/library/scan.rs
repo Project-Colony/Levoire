@@ -19,7 +19,11 @@ const DEEPEST: usize = 32;
 
 /// What people also keep with their comics. It is counted, to say why these
 /// files are not on the shelves.
-const OTHER_FORMATS: &[&str] = &["pdf"];
+const OTHER_FORMATS: &[&str] = if cfg!(target_os = "linux") {
+    &[]
+} else {
+    &[archive::PDF_EXTENSION]
+};
 
 /// A book on the disk.
 #[derive(Debug, Clone, PartialEq, Eq)]

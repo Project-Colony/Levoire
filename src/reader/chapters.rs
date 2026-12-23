@@ -189,6 +189,12 @@ impl Chapters {
         self.current.go_to(position);
     }
 
+    /// Shows a part of a page of the current chapter.
+    pub fn show(&mut self, page: usize, part: [f32; 4]) {
+        self.is_past_end = false;
+        self.current.show(page, part);
+    }
+
     /// The end of the chapter was reached by a jump, and the reader goes on.
     pub fn go_on(&mut self) {
         self.current.go_on();

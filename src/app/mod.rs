@@ -848,10 +848,7 @@ impl App {
             self.reader = Some(reader);
             task.map(Message::Reading)
         };
-        let whole = self.with_reader(|reader, desk| {
-            reader.set_whole(true, desk);
-            Task::none()
-        });
+        let whole = self.with_reader(|reader, desk| reader.set_whole(true, desk));
         Task::batch([opening, whole, self.arrange()])
     }
 
@@ -871,10 +868,7 @@ impl App {
     }
 
     fn close_book(&mut self) -> Task<Message> {
-        let closed = self.with_reader(|reader, desk| {
-            reader.set_whole(false, desk);
-            Task::none()
-        });
+        let closed = self.with_reader(|reader, desk| reader.set_whole(false, desk));
         let window = if self.fullscreen {
             self.toggle_fullscreen()
         } else {
@@ -927,10 +921,7 @@ impl App {
             }
             // Beside the shelves, a click opens the book.
             reading::Message::Press(_) if !self.is_reading() => {
-                let whole = self.with_reader(|reader, desk| {
-                    reader.set_whole(true, desk);
-                    Task::none()
-                });
+                let whole = self.with_reader(|reader, desk| reader.set_whole(true, desk));
                 return Task::batch([whole, self.arrange()]);
             }
             // And the wheel leaves it where it is: it only reads an open one.

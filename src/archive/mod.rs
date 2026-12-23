@@ -1,12 +1,13 @@
 //! Reading a book: which pages it holds, in which order, and their bytes.
 //!
-//! A book is an archive (CBZ, CBR, CB7 or CBT) or a folder of pictures. An
+//! A book is an archive (CBZ, CBR, CB7 or CBT), a PDF or a folder of pictures. An
 //! archive comes from anywhere, so nothing in it is trusted. Its names are
 //! compared and shown, never used as paths. Every size is limited on the bytes
 //! that come out, not on what the file claims.
 
 mod comic_info;
 mod container;
+mod drawing;
 pub mod folder;
 mod shared_file;
 mod stored;
@@ -17,6 +18,7 @@ pub use comic_info::ComicInfo;
 use crate::epub::{self, CONTAINER, Novel};
 use crate::i18n::{t, t_with};
 use crate::library::natural;
+use crate::pdf::Pdf;
 use crate::picture::PageError;
 use crate::wording;
 use container::Container;
@@ -32,7 +34,12 @@ use zip::result::ZipError;
 use zip::{ZipArchive, ZipReadOptions};
 
 /// The formats Levoire opens, as file extensions.
+#[cfg(target_os = "linux")]
+pub const EXTENSIONS: &[&str] = &["cbz", "cbr", "cb7", "cbt", "epub", PDF_EXTENSION];
+#[cfg(not(target_os = "linux"))]
 pub const EXTENSIONS: &[&str] = &["cbz", "cbr", "cb7", "cbt", "epub"];
+/// Read on Linux only: see [`crate::pdf`].
+pub const PDF_EXTENSION: &str = "pdf";
 /// The one of a novel, which can also be a comic.
 const NOVEL_EXTENSION: &str = "epub";
 
@@ -71,8 +78,15 @@ pub enum BookError {
     TooLarge,
     /// An archive without a single page.
     NoPages,
-    /// The archive is protected by a password.
+    /// The file is protected by a password.
     Locked,
+    /// The password that was typed does not open it.
+    WrongPassword,
+    /// A PDF that ends the process that reads it, again and again.
+    Dangerous,
+    /// A PDF, on a system where Levoire cannot read it safely.
+    #[cfg_attr(target_os = "linux", expect(dead_code))]
+    LinuxOnly,
     /// Only the program of the shop that sold it can open it.
     Protected,
     /// A novel without a word.
@@ -95,6 +109,9 @@ impl BookError {
             Self::TooLarge => t("book_too_large").to_string(),
             Self::NoPages => t("book_no_pages").to_string(),
             Self::Locked => t("book_locked").to_string(),
+            Self::WrongPassword => t("book_wrong_password").to_string(),
+            Self::Dangerous => t("book_dangerous").to_string(),
+            Self::LinuxOnly => t("book_linux_only").to_string(),
             Self::Protected => t("book_protected").to_string(),
             Self::NoText => t("book_no_text").to_string(),
             Self::NoTool => t("book_no_tool").to_string(),
@@ -128,8 +145,11 @@ pub enum Opened {
 #[derive(Debug, Clone)]
 pub struct Archive {
     id: u64,
-    /// `None` for a folder.
+    /// How many times its file was opened again since.
+    version: u32,
+    /// `None` for a folder and for a PDF.
     file: Option<SharedFile>,
+    pdf: Option<Pdf>,
     contents: Arc<Contents>,
 }
 
@@ -151,8 +171,9 @@ struct Contents {
 struct Page {
     name: String,
     entry: Entry,
-    /// The checksum of its bytes. A CBZ says it. In the others it is made the
-    /// first time the page is read, and a page of a folder has none.
+    /// The checksum of its bytes. A CBZ says it, and the reading of a PDF too. In
+    /// the others it is made the first time the page is read, and a page of a
+    /// folder has none.
     checksum: OnceLock<u32>,
     size: u64,
 }
@@ -186,6 +207,8 @@ enum Entry {
     Stored { start: u64, size: u64 },
     /// A file of its own, in a folder.
     Alone(PathBuf),
+    /// A page of a PDF, which has no bytes of its own.
+    Drawn,
 }
 
 /// Whether Levoire opens this file, by its extension.
@@ -201,6 +224,12 @@ pub fn is_novel(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(NOVEL_EXTENSION))
 }
 
+/// Whether a file is a document in pages, by its name.
+pub fn is_document(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(PDF_EXTENSION))
+}
+
 fn is_one_of(extension: &str, list: &[&str]) -> bool {
     list.iter()
         .any(|known| known.eq_ignore_ascii_case(extension))
@@ -213,14 +242,18 @@ impl Archive {
 
     /// A comic. A novel has no pages of its own.
     fn open_while(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
-        match open(path, is_wanted)? {
+        match open(path, "", is_wanted)? {
             Opened::Pictures(archive) => Ok(archive),
             Opened::Text(_) => Err(BookError::NoPages),
         }
     }
 
     /// The file as it is, whatever is in it.
-    fn open_file(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
+    fn open_file(
+        path: &Path,
+        password: &str,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<Self, BookError> {
         // Asked before opening: opening a named pipe would wait forever.
         let metadata = fs::metadata(path)?;
         if metadata.is_dir() {
@@ -259,6 +292,26 @@ impl Archive {
                 }
                 Self::new(Some(file), contents)
             }
+            Container::Pdf => {
+                let pdf = Pdf::open(opened, password)?;
+                let pages = (0..pdf.page_count()).map(|page| {
+                    let (checksum, size) = pdf.mark(page);
+                    Page {
+                        name: (page + 1).to_string(),
+                        entry: Entry::Drawn,
+                        checksum: OnceLock::from(checksum),
+                        size,
+                    }
+                });
+                let contents = Contents {
+                    pages: pages.collect(),
+                    ..Contents::default()
+                };
+                Ok(Self {
+                    pdf: Some(pdf),
+                    ..Self::new(None, contents)?
+                })
+            }
         }
     }
 
@@ -273,7 +326,9 @@ impl Archive {
         static OPENED: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             id: OPENED.fetch_add(1, Ordering::Relaxed),
+            version: 0,
             file,
+            pdf: None,
             contents: Arc::new(contents),
         })
     }
@@ -352,7 +407,7 @@ impl Archive {
             return pages_key(&self.page_keys());
         }
         let names = self.contents.files.keys();
-        let read = names.filter(|name| is_page(name) || is_document(name));
+        let read = names.filter(|name| is_page(name) || is_web_page(name));
         pages_key(&read.map(|name| self.file_key(name)).collect::<Vec<_>>())
     }
 
@@ -360,6 +415,24 @@ impl Archive {
     /// clones have the same.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The same book as `old`, whose file was written again.
+    pub fn in_place_of(self, old: &Self) -> Self {
+        Self {
+            id: old.id,
+            version: old.version + 1,
+            ..self
+        }
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The document, when the book is a PDF.
+    pub fn pdf(&self) -> Option<&Pdf> {
+        self.pdf.as_ref()
     }
 
     pub fn page_count(&self) -> usize {
@@ -521,7 +594,7 @@ impl Archive {
                 .take(most)
                 .read_to_end(&mut bytes),
             Entry::Stored { size, .. } => reader.take(most.min(*size)).read_to_end(&mut bytes),
-            Entry::Alone(_) => Ok(0),
+            Entry::Alone(_) | Entry::Drawn => Ok(0),
         }
         .map_err(ZipError::Io)?;
         Ok(bytes)
@@ -555,17 +628,22 @@ pub fn pages_key(pages: &[PageKey]) -> u64 {
 pub fn glance(path: &Path) -> io::Result<(bool, Option<u64>)> {
     let file = SharedFile::new(File::open(path)?)?;
     let is_zip = Container::of(&file)? == Container::Zip;
-    let archive = is_zip.then(|| Archive::open_file(path, &|| true).ok());
+    let archive = is_zip.then(|| Archive::open_file(path, "", &|| true).ok());
     Ok((
         is_zip,
         archive.flatten().map(|archive| archive.contents_key()),
     ))
 }
 
-/// Opens a book of any kind. Unpacking a large archive takes a while: it stops
+/// Opens a book of any kind. Only a PDF can be opened with a password, which is
+/// empty until it is asked for. Unpacking a large archive takes a while: it stops
 /// once `is_wanted` says no.
-pub fn open(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Opened, BookError> {
-    let archive = Archive::open_file(path, is_wanted)?;
+pub fn open(
+    path: &Path,
+    password: &str,
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<Opened, BookError> {
+    let archive = Archive::open_file(path, password, is_wanted)?;
     if archive.has_file(CONTAINER) {
         epub::open(archive, is_wanted)
     } else {
@@ -735,7 +813,7 @@ pub fn is_page(name: &str) -> bool {
 }
 
 /// Whether a file of an EPUB is one of its web pages.
-fn is_document(name: &str) -> bool {
+fn is_web_page(name: &str) -> bool {
     file_name(name)
         .rsplit_once('.')
         .is_some_and(|(_, extension)| is_one_of(extension, &["xhtml", "html", "htm", "xml"]))

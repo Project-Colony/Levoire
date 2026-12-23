@@ -5,7 +5,8 @@
 //! drawing is tiring. The line and the ribbons follow the theme.
 
 use super::{
-    Action, CUT_STAYS, Message, Open, Reader, Stage, Zoom, thread, words_about_next, words_at_end,
+    Action, CUT_STAYS, Message, Open, Reader, Stage, Zoom, document, thread, words_about_next,
+    words_at_end,
 };
 use crate::i18n::t;
 use crate::library::Library;
@@ -111,6 +112,22 @@ pub(super) fn skipped_lines(reader: &Reader) -> Vec<(Rectangle, Which, usize)> {
         lines.push((line, Which::Current, page));
     }
     lines
+}
+
+/// Where a whole page is in the window, the margins that are cut included.
+pub(super) fn whole_page(reader: &Reader, which: Which, placed: &Placed) -> Rectangle {
+    let shown = Rectangle::new(
+        Point::new(placed.x + reader.inset, placed.y),
+        Size::new(placed.width, placed.height),
+    );
+    let margins = match &reader.stage {
+        Stage::Open(open) => open
+            .chapters
+            .get(which)
+            .map(|reading| reading.margins(placed.page)),
+        _ => None,
+    };
+    with_margins(shown, margins.unwrap_or_default())
 }
 
 /// The part in the window of each page that could not be read, with its number
@@ -266,7 +283,12 @@ impl PageView<'_> {
     fn pages(&self, renderer: &mut Renderer, open: &Open, bounds: Rectangle) {
         let place = Vector::new(bounds.x + self.reader.inset, bounds.y);
         // Under a page to come, and in the place of one that cannot be read.
-        let ghost = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
+        let ghost = if self.reader.is_document() {
+            // The pages of a document are white: the dark one would flash.
+            document::PAPER
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.045)
+        };
         for (which, placed) in open.chapters.visible() {
             let reading = open.chapters.get(which).unwrap_or(open.chapters.current());
             if reading.is_skipped(placed.page) {
@@ -277,8 +299,9 @@ impl PageView<'_> {
                 Size::new(placed.width, placed.height),
             );
             match open.page(which, placed.page) {
-                PageState::Loading | PageState::Failed(_) => {
-                    renderer.fill_quad(plain(page), ghost);
+                PageState::Loading => renderer.fill_quad(plain(page), ghost),
+                PageState::Failed(_) => {
+                    renderer.fill_quad(plain(page), Color::from_rgba(1.0, 1.0, 1.0, 0.045));
                 }
                 PageState::Ready(picture) => {
                     if !is_covered(picture, &placed, self.reader.size) {
@@ -527,6 +550,7 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
         let is_over = |(line, ..): &(Rectangle, Which, usize)| line.expand(6.0).contains(at);
         if thread::is_over(self.reader, at)
             || self.reader.link_under(at).is_some()
+            || self.reader.page_link_under(at).is_some()
             || skipped_lines(self.reader).iter().any(is_over)
         {
             return mouse::Interaction::Pointer;
@@ -563,15 +587,22 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
                 Stage::Open(open) => {
                     self.pages(renderer, open, bounds);
                     renderer.with_layer(bounds, |renderer| {
+                        self.over_pages(renderer, bounds);
                         self.bands(renderer, open, bounds);
                         self.skipped(renderer, bounds);
                         self.cut(renderer, open, bounds);
                     });
                     self.thread(renderer, open, bounds);
+                    self.peek(renderer, open, bounds);
                 }
                 Stage::Opening { since, .. } => {
                     if self.now.saturating_duration_since(*since) > SLOW {
                         self.say(renderer, t("reading_opening").to_string(), bounds);
+                    }
+                }
+                Stage::Locked(_) => {
+                    if !self.reader.is_whole() {
+                        self.say(renderer, t("password_beside").to_string(), bounds);
                     }
                 }
                 // Over the whole window, the controls say it, with buttons.

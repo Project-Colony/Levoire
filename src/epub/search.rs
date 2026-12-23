@@ -54,7 +54,7 @@ impl Novel {
 
 /// The text to compare, and for each of its bytes the place of its letter in
 /// `text`. The last one is the end.
-fn folded(text: &str) -> (String, Vec<usize>) {
+pub fn folded(text: &str) -> (String, Vec<usize>) {
     let mut result = String::with_capacity(text.len());
     let mut places = Vec::with_capacity(text.len() + 1);
     for (place, letter) in text.char_indices() {

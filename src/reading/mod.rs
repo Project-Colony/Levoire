@@ -3,7 +3,9 @@
 //! On a wide window it stays beside the shelves, small. Opened, it takes the
 //! whole window and nothing else shows but the page and a thin line.
 
+mod contents;
 mod controls;
+mod document;
 mod draw;
 mod history;
 mod loading;
@@ -26,14 +28,16 @@ use crate::library::{
     Repeats, Series, SeriesChoice, Skipped,
 };
 use crate::motion::{Fade, Glide};
+use crate::pdf::{self, Words};
 use crate::picture::{PageError, PageSize};
 use crate::reader::{
-    self, Chapters, Direction, Fit, LoadedPage, Mode, Opened, PageSizes, PageState, Pages, Picture,
-    Position, Reading, SmallPages, Stop, Which,
+    self, Chapters, Direction, Fit, LoadedPage, Mode, Opened, PageSizes, PageState, Pages, Part,
+    Picture, Position, Reading, SmallPages, Stop, Which,
 };
 use crate::wording;
+use document::{Find, Focus, Locked, Look, Peek};
 use history::History;
-use iced::advanced::image::Allocation;
+use iced::advanced::image::{Allocation, Handle};
 use iced::mouse::ScrollDelta;
 use iced::task;
 use iced::time::{Duration, Instant};
@@ -98,6 +102,13 @@ pub enum Message {
     Small(u64, SmallPages),
     /// A page to offer to skip, if there is one, for a chapter.
     Proposed(BookId, Search),
+    /// Places found in a document, for an archive and what was typed.
+    Searched(u64, String, pdf::Search),
+    /// The file of a document was written again.
+    Changed(u64),
+    Reloaded(u64, Result<Opened, BookError>),
+    /// The place that a link of a document goes to, drawn.
+    Peek(Focus, Option<(Handle, Option<Allocation>)>),
     Do(Action),
     /// Typed in the field of a panel.
     Typed(String),
@@ -152,7 +163,8 @@ pub enum Action {
     Retry,
     /// Changes how the novels are shown.
     Novel(NovelChange),
-    /// The names of the chapters beside the line, or no longer.
+    /// The names of the chapters of a novel beside the line, the contents of a
+    /// document or the parts of a volume, or no longer.
     Contents,
     /// Enter, on a link or in the contents.
     Follow,
@@ -197,7 +209,8 @@ pub enum Panel {
         is_new: bool,
     },
     Bookmarks,
-    /// The search in a novel, which keeps what is typed.
+    Contents,
+    /// The search in a novel or in a document, which keeps what is typed.
     Find,
     /// A note of the novel.
     FootNote(Note),
@@ -283,6 +296,15 @@ pub struct Reader {
     /// The next list of bookmarks has a new one, to write a note for.
     noting: bool,
     novel_choice: NovelChoice,
+
+    // For a document.
+    /// The one that was typed. It is never written.
+    password: String,
+    find: Option<Find>,
+    /// The link that the keyboard is on.
+    link: Option<Focus>,
+    peek: Option<Peek>,
+    looked_at: Option<novel::LookedAt>,
 }
 
 struct Loupe {
@@ -327,6 +349,8 @@ enum Stage {
     },
     Open(Box<Open>),
     Text(Box<OpenNovel>),
+    /// A document that waits for its password.
+    Locked(Locked),
     Failed(BookError),
 }
 
@@ -344,7 +368,11 @@ struct Chapter {
     is_entered: bool,
     visit: Option<Visit>,
     archive: Archive,
-    parts: Vec<(usize, String)>,
+    parts: Vec<Part>,
+    /// The place kept while the reader looks elsewhere in a document.
+    look: Option<Look>,
+    /// The words of a document, once it was searched.
+    words: Option<Arc<Words>>,
     /// The pages that the other books of the series have.
     repeats: Repeats,
     /// The skipped pages that the reader wanted to see.
@@ -356,6 +384,8 @@ struct Chapter {
     making: Option<task::Handle>,
     /// Stops reading the sizes when the chapter is closed.
     _sizes: task::Handle,
+    /// Stops watching the file of a document.
+    _changes: Option<task::Handle>,
 }
 
 /// A chapter entered from the one around it, by its start or its end: maybe for
@@ -408,7 +438,7 @@ impl Reader {
         now: Instant,
     ) -> (Self, Task<Message>) {
         let left = at.is_some() && book.progress.is_under_way();
-        let (task, file) = open_file(&book, choice.mode, Message::Opened);
+        let (task, file) = open_file(&book, choice.mode, "", Message::Opened);
         let reader = Self {
             choice,
             guess: None,
@@ -457,6 +487,11 @@ impl Reader {
             bookmarks: Vec::new(),
             noting: false,
             novel_choice: NovelChoice::default(),
+            password: String::new(),
+            find: None,
+            link: None,
+            peek: None,
+            looked_at: None,
             book,
         };
         (reader, task)
@@ -533,6 +568,10 @@ impl Reader {
         let Stage::Open(open) = &self.stage else {
             return false;
         };
+        if open.current.archive.pdf().is_some() {
+            // It is watched, and is up to date.
+            return false;
+        }
         let opened = &open.current.book;
         library
             .find(opened.id)
@@ -545,9 +584,9 @@ impl Reader {
         self.settled
             && match &self.stage {
                 Stage::Opening { .. } => true,
-                Stage::Open(open) => open.is_waiting(),
+                Stage::Open(open) => open.is_waiting() || open.shows_old_pages(),
                 Stage::Text(_) => self.is_novel_loading(),
-                Stage::Failed(_) => false,
+                Stage::Locked(_) | Stage::Failed(_) => false,
             }
     }
 
@@ -612,7 +651,7 @@ impl Reader {
     }
 
     /// Fills the window, or goes back beside the shelves.
-    pub fn set_whole(&mut self, whole: bool, desk: &Desk<'_>) {
+    pub fn set_whole(&mut self, whole: bool, desk: &Desk<'_>) -> Task<Message> {
         let was_whole = self.is_whole();
         if !whole && was_whole {
             self.end_loupe();
@@ -626,6 +665,9 @@ impl Reader {
             self.proposal = None;
             self.offer = None;
             self.word = None;
+            self.find = None;
+            self.link = None;
+            self.peek = None;
             self.controls_held = false;
             self.controls.turn(false, desk.now);
         }
@@ -637,8 +679,10 @@ impl Reader {
             self.say_what_moved(desk.now);
             if !was_whole {
                 self.say_what_is_missing(desk.now);
+                return self.ask_password();
             }
         }
+        Task::none()
     }
 
     /// Gives the book its place in the window. `settled` is false while this
@@ -671,7 +715,12 @@ impl Reader {
     /// For the settings of the series, changed while the book is open.
     pub fn set_library(&mut self, desk: &Desk<'_>) {
         if let Some((series, index)) = desk.library.find(self.book.id) {
+            let is_new_version = self.book.fingerprint != series.books[index].fingerprint;
             self.book = series.books[index].clone();
+            if is_new_version && self.is_document() {
+                // The bookmarks followed their pages.
+                (desk.send)(Command::ListBookmarks(self.book.id));
+            }
             self.choice = series.choice;
             if let Stage::Open(open) = &mut self.stage
                 && let Some(visit) = &mut open.current.visit
@@ -863,6 +912,15 @@ impl Reader {
             open.current.visit = None;
             open.chapters.read_from_here();
         }
+    }
+
+    /// A document that ended the process that reads it several times: it is not
+    /// opened by itself any more.
+    fn refuse(&mut self, desk: &Desk<'_>) {
+        (desk.send)(Command::Refuse(self.book.id));
+        self.unsaved = None;
+        self.find = None;
+        self.stage = Stage::Failed(BookError::Dangerous);
     }
 
     // The choices of the series.
@@ -1082,8 +1140,10 @@ impl Reader {
                     Ok(Opened::Pictures(book)) => self.opened(book, desk),
                     Ok(Opened::Text(novel)) => self.opened_novel(novel, desk),
                     Err(error) => {
-                        self.stage = Stage::Failed(error);
-                        Task::none()
+                        if error == BookError::Dangerous {
+                            (desk.send)(Command::Refuse(id));
+                        }
+                        self.failed(error)
                     }
                 }
             }
@@ -1110,6 +1170,14 @@ impl Reader {
                         .update(which, |reading| reading.set_sizes(sizes));
                 }
                 Task::batch([self.open_neighbours(desk.library), self.load()])
+            }
+            Message::Decoded(page) if page.error() == Some(&PageError::Refused) => {
+                if let Stage::Open(open) = &self.stage
+                    && page.is_of(&open.current.archive)
+                {
+                    self.refuse(desk);
+                }
+                Task::none()
             }
             Message::Decoded(page) => {
                 let handles: Vec<_> = page
@@ -1151,6 +1219,9 @@ impl Reader {
                 }
                 self.pointer = at;
                 self.thread_moved(desk.now);
+                let link = at.filter(|_| self.drag.is_none() && !self.wide.is_there());
+                let link = link.and_then(|at| self.page_link_under(at));
+                let peek = self.peek_at(link);
                 if self.loupe.is_some() {
                     return self.follow_loupe(0.0);
                 }
@@ -1158,10 +1229,11 @@ impl Reader {
                     self.controls_used = desk.now;
                     self.controls.turn(true, desk.now);
                 }
-                match at {
+                let dragged = match at {
                     Some(at) => self.drag_to(at, desk),
                     None => Task::none(),
-                }
+                };
+                Task::batch([peek, dragged])
             }
             Message::Wheel(delta) => self.wheel(delta, desk),
             Message::Press(at) => self.press(at, desk),
@@ -1183,12 +1255,30 @@ impl Reader {
                 self.proposed(book, search);
                 Task::none()
             }
+            Message::Searched(archive, query, search) => {
+                self.searched(archive, &query, search, desk)
+            }
+            Message::Changed(archive) => self.file_changed(archive),
+            Message::Reloaded(archive, opened) => self.reloaded(archive, opened, desk),
+            Message::Peek(focus, drawn) => {
+                self.peek_drawn(focus, drawn);
+                Task::none()
+            }
+            Message::Typed(typed) if matches!(self.stage, Stage::Locked(_)) => {
+                self.type_password(typed);
+                Task::none()
+            }
             Message::Typed(typed) => {
                 // Up to 100 %, or the number of a page.
                 let digits = if self.is_text() { 3 } else { 6 };
                 match &mut self.panel {
                     Some(Panel::Find) => {
-                        return self.find_in_novel(typed.chars().take(100).collect());
+                        let typed = typed.chars().take(100).collect();
+                        return if self.is_text() {
+                            self.find_in_novel(typed)
+                        } else {
+                            self.find_in_document(typed)
+                        };
                     }
                     Some(Panel::GoTo(value)) => {
                         let typed = typed.chars().filter(char::is_ascii_digit);
@@ -1199,8 +1289,13 @@ impl Reader {
                 }
                 Task::none()
             }
+            Message::Submit if matches!(self.stage, Stage::Locked(_)) => {
+                self.try_password(desk.now)
+            }
             // It goes from one place to the next, and stays open.
-            Message::Submit if self.panel == Some(Panel::Find) => self.next_match(true, desk),
+            Message::Submit if self.panel == Some(Panel::Find) => {
+                self.act(Action::NextMatch(true), desk)
+            }
             Message::Submit => match self.panel.take() {
                 Some(Panel::GoTo(value)) if self.is_text() => {
                     let percent = value.parse::<f64>().ok();
@@ -1415,21 +1510,27 @@ impl Reader {
             }
             Action::Retry => {
                 if let Stage::Open(open) = &mut self.stage {
+                    if let Some(pdf) = open.current.archive.pdf() {
+                        pdf.forgive();
+                    }
                     open.pages.retry();
                     return self.load();
                 }
                 self.open_other(self.book.clone(), None, desk.now)
             }
+            Action::Contents => self.show_contents(desk.now),
+            Action::Follow => match self.page_link_in_focus() {
+                Some(link) => self.follow_link(link, desk),
+                None => Task::none(),
+            },
+            Action::NextLink(forward) => self.next_page_link(forward, desk),
+            Action::NextMatch(forward) => self.next_found(forward, desk),
             // The window does the first ones before they come here, and the others
             // are for a novel.
             Action::Fullscreen
             | Action::Close
             | Action::Copy(_)
             | Action::Novel(_)
-            | Action::Contents
-            | Action::Follow
-            | Action::NextLink(_)
-            | Action::NextMatch(_)
             | Action::GoToSpot(_) => Task::none(),
         }
     }
@@ -1448,9 +1549,13 @@ impl Reader {
         self.thread_moved(now);
         if self.panel == Some(Panel::Find) {
             self.end_find();
+            self.end_document_find();
         }
+        self.peek = None;
         if was_dragged
             || self.panel.take().is_some()
+            || self.link.take().is_some()
+            || self.end_document_find()
             || self.leave_novel()
             || self.proposal.take().is_some()
             || self.offer.take().is_some()
@@ -1561,6 +1666,16 @@ impl Open {
         })
     }
 
+    /// Whether some pages in the window are those of the file as it was before.
+    #[cfg(test)]
+    fn shows_old_pages(&self) -> bool {
+        let mut pages = self.chapters.visible().into_iter();
+        pages.any(|(which, page)| {
+            let chapter = self.chapter(which);
+            chapter.is_some_and(|chapter| self.pages.is_old(&chapter.archive, page.page))
+        })
+    }
+
     fn which(&self, archive: u64) -> Option<Which> {
         let is = |chapter: Option<&Chapter>| {
             chapter.is_some_and(|chapter| chapter.archive.id() == archive)
@@ -1614,6 +1729,22 @@ impl Open {
 }
 
 impl Chapter {
+    /// The name of the part of the volume, or of the document, that a place is in.
+    fn part_at(&self, position: Position) -> Option<&str> {
+        let rank = self.part_rank(position)?;
+        Some(self.parts[rank].name.as_str())
+    }
+
+    fn part_rank(&self, position: Position) -> Option<usize> {
+        let is_before = |part: &&Part| {
+            let start = part.position;
+            // A title is just under the place that the contents say.
+            start.page < position.page
+                || (start.page == position.page && start.offset <= position.offset + 0.02)
+        };
+        self.parts.iter().rposition(|part| is_before(&part))
+    }
+
     fn place(&self, position: Position) -> Place {
         let (checksum, size) = self.archive.page_mark(position.page);
         Place {
@@ -1656,12 +1787,12 @@ impl Neighbour {
 fn open_file(
     book: &Book,
     mode: Option<Mode>,
+    password: &str,
     message: impl Fn(BookId, Result<Opened, BookError>) -> Message + Send + 'static,
 ) -> (Task<Message>, task::Handle) {
     let id = book.id;
-    let opening = Task::perform(reader::open(book.path.clone(), mode), move |opened| {
-        message(id, opened)
-    });
+    let opening = reader::open(book.path.clone(), mode, password.to_string());
+    let opening = Task::perform(opening, move |opened| message(id, opened));
     let (opening, handle) = opening.abortable();
     (opening, handle.abort_on_drop())
 }
@@ -1676,6 +1807,15 @@ fn set_view(reading: &mut Reading, view: Size, scale: f32, strip_zoom: Option<f6
 }
 
 fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
+    if let Some(look) = &chapter.look {
+        (desk.send)(Command::SavePlace {
+            book: chapter.book.id,
+            place: look.place.clone(),
+            share: look.share,
+            is_read: look.is_read,
+        });
+        return;
+    }
     let visit = chapter.visit.as_ref();
     if visit.is_some_and(|visit| visit.is_look(reading)) {
         return;

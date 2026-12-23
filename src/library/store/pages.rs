@@ -60,6 +60,15 @@ impl Store {
         change.commit()
     }
 
+    /// A document that ends the process that reads it. Its file is only looked at
+    /// again once it changes.
+    pub fn refuse(&self, id: BookId) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached("UPDATE books SET pages = 0, problem = ?2 WHERE id = ?1")?
+            .execute(params![id.0, problem_code(&BookError::Dangerous)])?;
+        Ok(())
+    }
+
     /// What is known of each page, to lay a book out without reading them.
     pub fn known_pages(&self, id: BookId) -> rusqlite::Result<Vec<KnownPage>> {
         self.db

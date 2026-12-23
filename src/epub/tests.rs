@@ -100,7 +100,7 @@ impl Epub {
 
 pub fn opened(zip: Cbz) -> Result<Opened, BookError> {
     let folder = tempfile::tempdir().unwrap();
-    archive::open(&zip.save(&folder.path().join("a.epub")), &|| true)
+    archive::open(&zip.save(&folder.path().join("a.epub")), "", &|| true)
 }
 
 fn text(book: Epub) -> Novel {
@@ -348,7 +348,7 @@ fn a_book_that_nobody_waits_for_is_left() {
     let folder = tempfile::tempdir().unwrap();
     let book = Epub::new("x").chapter("", "<p>x</p>").zip();
     let path = book.save(&folder.path().join("a.epub"));
-    assert!(archive::open(&path, &|| false).is_err());
+    assert!(archive::open(&path, "", &|| false).is_err());
 }
 
 #[test]

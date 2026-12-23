@@ -9,6 +9,8 @@
 //! The books in them are drawn here: a few shapes, in the colours of the
 //! approved drawing.
 
+#[cfg(target_os = "linux")]
+mod document;
 mod novel;
 mod strip;
 

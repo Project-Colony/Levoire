@@ -210,6 +210,11 @@ pub fn state(book: &Book) -> String {
     match (book.presence, &book.problem) {
         (Presence::Away, _) => return t("state_away").to_string(),
         (Presence::Missing, _) => return t("state_missing").to_string(),
+        (Presence::Here, Some(_)) if book.is_locked() => {
+            if !book.progress.is_under_way() {
+                return t("state_locked").to_string();
+            }
+        }
         (Presence::Here, Some(problem)) => return problem.message(),
         (Presence::Here, None) => {}
     }

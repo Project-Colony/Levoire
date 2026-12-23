@@ -1,7 +1,7 @@
 //! Opening a book and learning the size of its pages, off the window's thread.
 
 use super::{Direction, Mode, Position};
-use crate::archive::{self, Archive, BookError};
+use crate::archive::{self, Archive, BookError, ComicInfo};
 use crate::epub::Novel;
 use crate::library::{KnownSizes, Place};
 use crate::picture::{self, PageError, PageSize};
@@ -33,6 +33,15 @@ const LONG_PAGE: f64 = 1.9;
 /// two rows were next to each other in the drawing.
 const SAME_DRAWING: f64 = 16.0;
 
+/// A part of a volume, or a line of the contents of a document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub position: Position,
+    pub name: String,
+    /// 0, or more for a part of the one before.
+    pub level: u8,
+}
+
 /// A book ready to be read.
 #[derive(Debug, Clone)]
 pub struct OpenBook {
@@ -41,8 +50,7 @@ pub struct OpenBook {
     pub mode: Mode,
     /// What `ComicInfo.xml` says, if it does.
     pub direction: Option<Direction>,
-    /// The parts of a volume, with the page each starts at.
-    pub parts: Vec<(usize, String)>,
+    pub parts: Vec<Part>,
 }
 
 impl OpenBook {
@@ -98,10 +106,15 @@ impl Drop for Leaving {
 
 /// Opens a book and reads its description. `mode` is the one chosen or guessed
 /// before for this series. Without it, the pages are looked at, which takes a
-/// moment longer. Dropping the future stops the unpacking of an archive.
-pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<Opened, BookError> {
+/// moment longer. `password` is empty until it is asked for. Dropping the future
+/// stops the unpacking of an archive.
+pub async fn open(
+    path: PathBuf,
+    mode: Option<Mode>,
+    password: String,
+) -> Result<Opened, BookError> {
     let opened = aside(move |is_wanted| {
-        let archive = match archive::open(&path, is_wanted)? {
+        let archive = match archive::open(&path, &password, is_wanted)? {
             archive::Opened::Pictures(archive) => archive,
             archive::Opened::Text(novel) => return Ok(Opened::Text(Arc::from(novel))),
         };
@@ -109,16 +122,43 @@ pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<Opened, BookError
         let mode = mode.unwrap_or_else(|| match info.direction {
             // Only a manga is read from right to left.
             Some(Direction::RightToLeft) => Mode::Page,
+            _ if archive.pdf().is_some() => guess_for_document(&archive),
             _ => guess_mode(&archive),
         });
         Ok(Opened::Pictures(OpenBook {
-            parts: archive.parts(&info),
+            parts: parts(&archive, &info),
             direction: info.direction,
             mode,
             archive,
         }))
     });
     opened.await.unwrap_or(Err(BookError::Damaged))
+}
+
+/// The contents of a document, or the parts of a volume.
+fn parts(archive: &Archive, info: &ComicInfo) -> Vec<Part> {
+    if let Some(pdf) = archive.pdf() {
+        let entries = pdf.contents().iter();
+        let entries = entries.filter(|entry| entry.page < archive.page_count());
+        return entries
+            .map(|entry| Part {
+                position: Position {
+                    page: entry.page,
+                    offset: entry.offset,
+                },
+                name: entry.name.clone(),
+                level: entry.level,
+            })
+            .collect();
+    }
+    let parts = archive.parts(info).into_iter();
+    parts
+        .map(|(page, name)| Part {
+            position: Position { page, offset: 0.0 },
+            name,
+            level: 0,
+        })
+        .collect()
 }
 
 /// The size of some pages of a book.
@@ -140,6 +180,15 @@ pub fn page_sizes(
     let (sender, receiver) = mpsc::unbounded();
     thread::spawn(move || {
         let count = archive.page_count();
+        if archive.pdf().is_some() {
+            // They came with the file.
+            let sizes = (0..count).map(|page| (page, archive.page_size(page)));
+            let _ = sender.unbounded_send(PageSizes {
+                sizes: sizes.collect(),
+                are_new: false,
+            });
+            return;
+        }
         let known = known.recv_timeout(KNOWN_SOON).unwrap_or_default();
         let is_known = |page: usize| {
             let (bytes, size) = known.get(page)?;
@@ -159,7 +208,7 @@ pub fn page_sizes(
         let pages: Vec<usize> = pages.filter(|page| is_known(*page).is_none()).collect();
         let (start, rest) = pages.split_at(FIRST_GROUP.min(pages.len()));
         for group in [start].into_iter().chain(rest.chunks(GROUP)) {
-            let sizes = group.iter().map(|page| (*page, page_size(&archive, *page)));
+            let sizes = group.iter().map(|page| (*page, archive.page_size(*page)));
             let sizes = PageSizes {
                 sizes: sizes.collect(),
                 are_new: true,
@@ -172,14 +221,17 @@ pub fn page_sizes(
     receiver
 }
 
-pub(super) fn page_size(archive: &Archive, page: usize) -> Result<PageSize, PageError> {
-    let size = archive
-        .page_head(page)
-        .and_then(|head| picture::size(&head));
-    match size {
-        // The start was not enough: the size comes after a long description.
-        Err(PageError::Damaged) => archive.page(page).and_then(|bytes| picture::size(&bytes)),
-        size => size,
+/// Text goes on from a page to the next. The pages of a presentation are wider
+/// than long, and each is made to be seen whole.
+fn guess_for_document(archive: &Archive) -> Mode {
+    let pages = 0..archive.page_count();
+    let count = pages.len();
+    let sizes = pages.filter_map(|page| archive.page_size(page).ok());
+    let wide = sizes.filter(|size| size.width > size.height).count();
+    if wide * 2 > count {
+        Mode::Page
+    } else {
+        Mode::Strip
     }
 }
 
@@ -197,7 +249,7 @@ fn guess_mode(archive: &Archive) -> Mode {
     let sizes: Vec<PageSize> = pages
         .clone()
         .step_by(step)
-        .filter_map(|page| page_size(archive, page).ok())
+        .filter_map(|page| archive.page_size(page).ok())
         // A double page says nothing.
         .filter(|size| size.height > size.width || count == 1)
         .collect();
@@ -348,7 +400,7 @@ mod tests {
             book = book.file(&format!("{number}.jpg"), bytes.into_inner());
         }
         let path = book.save(&folder.path().join("a.cbz"));
-        comic(open(path, None)).unwrap().mode
+        comic(open(path, None, String::new())).unwrap().mode
     }
 
     #[test]
@@ -387,16 +439,20 @@ mod tests {
             "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>",
         );
 
-        let opened = comic(open(plain.clone(), None)).unwrap();
+        let opened = comic(open(plain.clone(), None, String::new())).unwrap();
         assert_eq!((opened.mode, opened.direction), (Mode::Strip, None));
-        assert_eq!(opened.parts, [(0, "a".into()), (1, "b".into())]);
-        let opened = comic(open(plain, Some(Mode::Page))).unwrap();
+        let parts = opened.parts.iter();
+        let parts: Vec<_> = parts
+            .map(|part| (part.position.page, part.name.as_str()))
+            .collect();
+        assert_eq!(parts, [(0, "a"), (1, "b")]);
+        let opened = comic(open(plain, Some(Mode::Page), String::new())).unwrap();
         assert_eq!(opened.mode, Mode::Page, "the choice comes first");
-        let opened = comic(open(manga, None)).unwrap();
+        let opened = comic(open(manga, None, String::new())).unwrap();
         assert_eq!(opened.direction, Some(Direction::RightToLeft));
         assert_eq!(opened.mode, Mode::Page);
 
-        let missing = comic(open(folder.path().join("none.cbz"), None));
+        let missing = comic(open(folder.path().join("none.cbz"), None, String::new()));
         assert_eq!(missing.unwrap_err(), BookError::Missing);
     }
 
@@ -408,7 +464,7 @@ mod tests {
             .file("1.png", "one")
             .file("2.png", "two")
             .save(&folder.path().join("a.cbz"));
-        let book = comic(open(path, Some(Mode::Page))).unwrap();
+        let book = comic(open(path, Some(Mode::Page), String::new())).unwrap();
         let saved = |page, (checksum, size): (Option<u32>, u64)| Place {
             position: Position { page, offset: 0.3 },
             checksum,

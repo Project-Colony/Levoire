@@ -3,7 +3,7 @@
 
 use super::draw::{NIGHT, PageView, WORDS, draw_picture, plain};
 use super::{Chapter, Drag, Open, Reader};
-use crate::reader::{Direction, Mode, Position, Reading, Which};
+use crate::reader::{Direction, Mode, Part, Position, Reading, Which};
 use crate::wording;
 use colony_ui::fonts::glyph_font;
 use colony_ui::theme::Palette;
@@ -86,10 +86,7 @@ pub fn mark_near(reader: &Reader, share: f64) -> Option<Position> {
     } else {
         reader.size.width
     };
-    let parts = open.current.parts.iter().map(|(page, _)| Position {
-        page: *page,
-        offset: 0.0,
-    });
+    let parts = open.current.parts.iter().map(|part| part.position);
     let bookmarks = reader.bookmarks.iter();
     parts
         .chain(bookmarks.map(|bookmark| bookmark.place.position))
@@ -108,6 +105,19 @@ fn is_backward(reader: &Reader) -> bool {
         && reader
             .reading()
             .is_some_and(|reading| reading.direction() == Direction::RightToLeft)
+}
+
+/// The parts that the line shows: the widest ones. A document whose title is the
+/// only line at the top of its contents shows the ones under it.
+fn ticks(parts: &[Part]) -> impl Iterator<Item = &Part> {
+    let widest = parts.iter().map(|part| part.level).min().unwrap_or(0);
+    let count = parts.iter().filter(|part| part.level == widest).count();
+    let level = if count == 1 && parts.len() > 1 {
+        widest + 1
+    } else {
+        widest
+    };
+    parts.iter().filter(move |part| part.level <= level)
 }
 
 /// The line is full at the end of the book, and starts with something.
@@ -298,13 +308,12 @@ impl PageView<'_> {
         rail: &Rail,
     ) {
         let away = rail.mix(THIN, WIDE - THIN);
-        let start = |page: usize| Position { page, offset: 0.0 };
         let parts = chapter.map_or(&[][..], |chapter| &chapter.parts);
-        for (page, _) in parts {
+        for part in ticks(parts) {
             let share = match reading.mode() {
                 // Before the page, not in its middle.
-                Mode::Page => *page as f64 / reading.page_count() as f64,
-                Mode::Strip => reading.share_of(start(*page)),
+                Mode::Page => part.position.page as f64 / reading.page_count() as f64,
+                Mode::Strip => reading.share_of(part.position),
             };
             let thickness = rail.mix(THIN, WIDE);
             let bar = rail.mark(share, 2.0, thickness, rail.mix(THIN, 0.0));
@@ -314,6 +323,23 @@ impl PageView<'_> {
         if chapter.is_none() {
             // They are those of the chapter that is still at the top.
             return;
+        }
+        if let Some(find) = self.reader.find() {
+            let mut last = f64::NEG_INFINITY;
+            for found in &find.found {
+                let offset = found.areas.first().map_or(0.0, |area| f64::from(area[1]));
+                let share = reading.share_of(Position {
+                    page: found.page,
+                    offset,
+                });
+                // Two marks on the same pixel are one.
+                if share - last < 1.0 / f64::from(rail.length().max(1.0)) {
+                    continue;
+                }
+                last = share;
+                let bar = rail.mark(share, 2.0, rail.mix(THIN + 4.0, 12.0), away);
+                renderer.fill_quad(plain(bar), Palette::WARNING());
+            }
         }
         let ribbon = Palette::ERROR_LIGHT();
         for bookmark in &self.reader.bookmarks {
@@ -342,7 +368,7 @@ impl PageView<'_> {
     fn names_of_parts(
         &self,
         renderer: &mut Renderer,
-        parts: &[(usize, String)],
+        parts: &[Part],
         reading: &Reading,
         rail: &Rail,
         taken: Option<(f32, f32)>,
@@ -351,11 +377,8 @@ impl PageView<'_> {
         let line = size * 1.3 + 6.0;
         let room = (rail.bounds.width - WIDE - 24.0).min(220.0 * self.typo.scale);
         let mut free = rail.bounds.y;
-        for (page, name) in parts {
-            let share = reading.share_of(Position {
-                page: *page,
-                offset: 0.0,
-            });
+        for part in ticks(parts) {
+            let share = reading.share_of(part.position);
             let top = rail.bounds.y + share as f32 * rail.bounds.height;
             let top = top.min(rail.bounds.y + rail.bounds.height - line);
             let is_taken = taken.is_some_and(|(from, to)| top + line > from && top < to);
@@ -363,7 +386,7 @@ impl PageView<'_> {
                 continue;
             }
             free = top + line + 2.0;
-            let name = wording::fitted(name, size, self.typo.regular, room);
+            let name = wording::fitted(&part.name, size, self.typo.regular, room);
             let width = wording::width(&name, size, self.typo.regular) + 14.0;
             let label = Rectangle {
                 x: rail.bounds.x + rail.bounds.width - WIDE - 6.0 - width,
@@ -456,10 +479,14 @@ impl PageView<'_> {
     ) {
         let position = reading.at_share(share);
         let page = position.page;
-        let part = chapter.parts.iter().rfind(|(start, _)| *start <= page);
+        // Page by page, the whole page is the place.
+        let part = chapter.part_at(match reading.mode() {
+            Mode::Page => Position { page, offset: 1.0 },
+            Mode::Strip => position,
+        });
         let number = format!("{} / {}", page + 1, reading.page_count());
         let words = match part {
-            Some((_, name)) => format!("{number}  {name}"),
+            Some(name) => format!("{number}  {name}"),
             None => number,
         };
         let size = self.typo.sz(12);

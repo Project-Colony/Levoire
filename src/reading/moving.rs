@@ -50,6 +50,7 @@ impl Reader {
             self.crossed(crossed, desk);
         }
         self.see_whether_it_is_read_here();
+        self.read_on();
         if moved {
             self.offer = None;
             self.beyond = None;
@@ -153,6 +154,7 @@ impl Reader {
                     if open.chapters.is_past_end());
                 let task = self.after_move(true, crossed, desk);
                 if is_past_end && crossed.is_none() {
+                    self.settle_here();
                     // The end of the book is a moment to keep.
                     self.word = None;
                     self.save(desk);
@@ -175,6 +177,7 @@ impl Reader {
                 open.chapters.go_on();
             }
             self.beyond = None;
+            self.settle_here();
             self.touch(desk.now);
             self.save(desk);
         }
@@ -243,8 +246,11 @@ impl Reader {
         self.moved = None;
         self.beyond = None;
         self.guess = None;
+        self.find = None;
+        self.link = None;
+        self.peek = None;
         self.is_new = book.progress.opened.is_none();
-        let (task, file) = open_file(&book, self.choice.mode, Message::Opened);
+        let (task, file) = open_file(&book, self.choice.mode, &self.password, Message::Opened);
         self.stage = Stage::Opening {
             since: now,
             at: at.unwrap_or_else(|| book.progress.start()),
@@ -279,6 +285,7 @@ impl Reader {
             return self.jump_novel(spot, desk);
         }
         self.end_loupe();
+        self.look_elsewhere();
         self.read_from_here();
         let _ = self.glide.finish();
         self.landing = None;
@@ -291,6 +298,7 @@ impl Reader {
         let page = open.chapters.current().current_pages().0;
         open.chapters.go_to(position);
         let far = (open.chapters.current().screens_read() - before).abs() > FAR;
+        self.look_from_here();
         let has_moved = self.here() != here;
         if let Some(here) = here.filter(|_| has_moved) {
             self.history.leave(here);
@@ -320,10 +328,12 @@ impl Reader {
             return self.return_novel(spot, back, desk);
         }
         if spot.book == book {
+            self.look_elsewhere();
             self.read_from_here();
             if let Stage::Open(open) = &mut self.stage {
                 open.chapters.go_to(spot.place.position);
             }
+            self.look_from_here();
             return self.after_move(true, None, desk);
         }
         let Some((series, index)) = desk.library.find(spot.book) else {
@@ -515,6 +525,9 @@ impl Reader {
         }
         if let Some(link) = self.link_under(at) {
             return self.follow(link, desk);
+        }
+        if let Some(link) = self.page_link_under(at) {
+            return self.follow_link(link, desk);
         }
         if let Some((which, page)) = self.skipped_at(at) {
             return self.reveal(which, page);

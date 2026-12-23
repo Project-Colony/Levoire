@@ -43,6 +43,8 @@ pub enum Shelf {
     /// The novels of this folder, each on its own. Without a folder, those that
     /// have none for them.
     Novels(PathBuf),
+    /// The same for the documents in pages.
+    Documents(PathBuf),
 }
 
 impl Shelf {

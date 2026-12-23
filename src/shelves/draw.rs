@@ -110,7 +110,10 @@ pub fn arrows(row: &Row, run: &Run, margin: f32) -> impl Iterator<Item = (bool, 
     });
     // The spines of the first shelf that do not show are in the runs below, and
     // the books of a series are all there, in volumes or on the next shelf.
-    let can_move = matches!(run.shelf, Shelf::Alone | Shelf::Novels(_)) && !run.goes_on;
+    let can_move = matches!(
+        run.shelf,
+        Shelf::Alone | Shelf::Novels(_) | Shelf::Documents(_)
+    ) && !run.goes_on;
     before.into_iter().chain(after).filter(move |_| can_move)
 }
 
@@ -286,7 +289,7 @@ impl Painter<'_> {
         let colour = colour.or_else(|| {
             let own = || book.path.file_name().unwrap_or_default();
             let name = series.map_or_else(own, |series| OsStr::new(&series.name));
-            book.is_novel.then(|| cloth(name))
+            (book.is_novel || book.is_document).then(|| cloth(name))
         });
         Tones::new(colour)
     }
@@ -1036,7 +1039,7 @@ impl Painter<'_> {
                     (wording::counted("count_pages", pages), quiet)
                 }
             });
-            let state = (wording::state(book), warned(book.problem.is_some()));
+            let state = (wording::state(book), warned(book.is_damaged()));
             (state, length.or(pages), "card_hint")
         };
         let absent = absent.filter(|_| !standing.is_volume());

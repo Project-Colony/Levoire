@@ -6,8 +6,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "usage",
         "Usage: {bin} [OPTION | FILE | resume]\n\n\
          With no option, {name} opens its window. With a book, it opens it, in the window\n\
-         that is already there if there is one. A book is a CBZ, CBR, CB7, CBT or EPUB\n\
-         file, or a folder of pictures. With the word resume, it opens the last book at its place.\n\n\
+         that is already there if there is one. A book is a CBZ, CBR, CB7, CBT, EPUB or\n\
+         PDF file, or a folder of pictures. With the word resume, it opens the last book at its place.\n\n\
          Options:\n\
          \x20 -h, --help     Print this help and exit\n\
          \x20 -V, --version  Print the version and exit",
@@ -118,12 +118,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Your shelves are empty"),
     (
         "empty_first_desc",
-        "Choose the folder where you keep your comics, manhwa and novels. Levoire shows the books it finds there (CBZ, CBR, CB7, CBT and EPUB files, and folders of pictures) and leaves them where they are.",
+        "Choose the folder where you keep your comics, manhwa, novels and PDF files. Levoire shows the books it finds there (CBZ, CBR, CB7, CBT, EPUB and PDF files, and folders of pictures) and leaves them where they are.",
     ),
     ("empty_no_books", "No book in your folders"),
     (
         "empty_no_books_desc",
-        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, and folders of at least 3 pictures.",
+        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux, and folders of at least 3 pictures.",
     ),
     (
         "empty_no_books_later",
@@ -416,7 +416,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_too_large",
-        "This file is above the limits: 8 GB, 20,000 files inside, and 4 GB once unpacked for a CBR or a CB7.",
+        "This file is above the limits: 8 GB, 20,000 files inside, and 4 GB once unpacked for a CBR or a CB7. For a PDF, 2 GB and 20,000 pages.",
     ),
     (
         "book_no_pages",
@@ -424,7 +424,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, and folders of at least 3 pictures.",
+        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux, and folders of at least 3 pictures.",
     ),
     (
         "book_locked",
@@ -682,7 +682,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("open_with", "Offer Levoire in “Open with”"),
     ("switch_on", "On"),
     ("switch_off", "Off"),
-    ("open_with_types", "For CBZ, CBR, CB7, CBT and EPUB files."),
+    (
+        "open_with_types",
+        "For CBZ, CBR, CB7, CBT, EPUB and PDF files.",
+    ),
     (
         "open_with_desc",
         "Writes one file, {path}. A double click still opens the program it opens now: to change that, choose Levoire in the properties of a CBZ file.",
@@ -834,4 +837,67 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("key_f3", "F3, Shift+F3"),
     ("key_shift_f3", "Shift+F3"),
     ("key_right_click", "Right click"),
+    // Documents in pages (PDF)
+    (
+        "book_wrong_password",
+        "This is not the password of the file.",
+    ),
+    (
+        "book_dangerous",
+        "Reading this file takes too much time or memory, and Levoire stopped after 3 tries. You can try again.",
+    ),
+    (
+        "book_linux_only",
+        "This is a PDF. PDF works on Linux for now.",
+    ),
+    (
+        "page_dangerous",
+        "This page cannot be shown: drawing it takes too much time or memory. The others can still be read.",
+    ),
+    ("state_locked", "Opens with a password"),
+    ("password_needed", "This document opens with a password."),
+    (
+        "password_wrong",
+        "This is not the right password. Try again.",
+    ),
+    ("password_hint", "Password"),
+    ("password_open", "Open"),
+    (
+        "password_not_kept",
+        "Levoire does not keep it, and asks for it each time. No picture of the pages is kept on the disk.",
+    ),
+    (
+        "password_beside",
+        "This document opens with a password. Click here to type it.",
+    ),
+    ("count_documents", "{count} PDF files"),
+    ("count_documents_one", "{count} PDF file"),
+    ("shelf_documents", "PDF"),
+    ("shelf_other_documents", "Other PDF files"),
+    (
+        "document_no_words",
+        "The pages of this document are pictures: there are no words to search",
+    ),
+    (
+        "document_some_words",
+        "Not found. {count} pages are pictures, without words",
+    ),
+    (
+        "document_some_words_one",
+        "Not found. {count} page is a picture, without words",
+    ),
+    ("document_goes_to", "Page {page}, {part}"),
+    (
+        "document_reloaded",
+        "The file has changed: here is the new version.",
+    ),
+    (
+        "document_not_reloaded",
+        "The file has changed, but it cannot be read as it is now. These are the pages of before.",
+    ),
+    ("contents_none", "This book has no table of contents."),
+    ("panel_contents", "Contents"),
+    ("keys_document", "In a PDF, besides"),
+    ("keys_parts", "Contents, or the parts of a volume"),
+    ("keys_page_link", "Next link of the page. Enter follows it"),
 ];

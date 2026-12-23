@@ -103,17 +103,17 @@ impl Bench {
         book.zip().save(&path);
     }
 
-    fn command(&mut self, letter: &str) {
+    pub(super) fn command(&mut self, letter: &str) {
         self.press(Key::Character(letter.into()), Modifiers::COMMAND);
         self.settle();
     }
 
-    fn does(&mut self, action: Action) {
+    pub(super) fn does(&mut self, action: Action) {
         self.send(Message::Reading(reading::Message::Do(action)));
         self.settle();
     }
 
-    fn late(&mut self) {
+    pub(super) fn late(&mut self) {
         self.send(Message::Tick(Instant::now() + Duration::from_secs(12)));
         self.settle();
     }

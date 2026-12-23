@@ -3,6 +3,7 @@
 //! formats it reads is a text that names other files of the disk.
 
 use super::shared_file::SharedFile;
+use crate::pdf;
 use std::io::{self, Read};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,8 @@ pub enum Container {
     Tar,
     /// A RAR or 7-Zip archive, which has to be unpacked first.
     Packed,
+    /// Its pages are drawn, by another process.
+    Pdf,
 }
 
 const RAR: &[u8] = b"Rar!\x1a\x07";
@@ -24,7 +27,9 @@ const TAR: (usize, &[u8]) = (257, b"ustar");
 impl Container {
     pub fn of(file: &SharedFile) -> io::Result<Self> {
         let mut start = Vec::new();
-        file.clone().take(512).read_to_end(&mut start)?;
+        file.clone()
+            .take(pdf::HEADER_WITHIN)
+            .read_to_end(&mut start)?;
         Ok(Self::from_start(&start))
     }
 
@@ -35,6 +40,11 @@ impl Container {
             Self::Zip
         } else if start.get(TAR.0..).is_some_and(|end| end.starts_with(TAR.1)) {
             Self::Tar
+        } else if start
+            .windows(pdf::HEADER.len())
+            .any(|part| part == pdf::HEADER)
+        {
+            Self::Pdf
         } else {
             Self::Zip
         }

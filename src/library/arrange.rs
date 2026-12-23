@@ -188,7 +188,7 @@ fn is_novel(stored: &StoredBook) -> bool {
 fn groups(entries: Vec<Entry>, folders: &[Folder]) -> Vec<Group> {
     let (novels, comics): (Vec<Entry>, Vec<Entry>) = entries
         .into_iter()
-        .partition(|entry| is_novel(&entry.stored));
+        .partition(|entry| is_novel(&entry.stored) || archive::is_document(&entry.stored.path));
     let mut groups = novel_series(novels, folders);
     for (folder, entries) in by_folder(comics) {
         if folders.iter().any(|chosen| chosen.path == folder) {
@@ -218,7 +218,7 @@ fn by_folder(entries: Vec<Entry>) -> HashMap<PathBuf, Vec<Entry>> {
     by_folder
 }
 
-/// The novels of a folder are not chapters: each is a book on its own, unless
+/// The novels and the documents of a folder are not chapters: each is a book on its own, unless
 /// several name the same series, or have the same name with another number.
 fn novel_series(novels: Vec<Entry>, folders: &[Folder]) -> Vec<Group> {
     // A series can be in several folders, one for each book.
@@ -437,6 +437,7 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
     Book {
         id: stored.id,
         is_novel,
+        is_document: archive::is_document(&stored.path),
         letters: facts.as_ref().and_then(|facts| facts.letters),
         author: facts.as_ref().and_then(|facts| facts.author.clone()),
         fingerprint: stored.fingerprint,

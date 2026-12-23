@@ -1,5 +1,7 @@
 //! What comes over the page from its edges, and leaves with the pointer.
 
+use super::contents::contents;
+use super::document::password_card;
 use super::draw::{QUIET_WORDS, WORDS, failed_pages, page_view};
 use super::{
     Action, FIELD, Message, Panel, Reader, Stage, Zoom, novel, words_about_next, words_at_end,
@@ -31,6 +33,8 @@ const SHIFT: &str = "\u{f0ec}";
 const MARGINS: &str = "\u{f125}";
 const PLAY: &str = "\u{f04b}";
 const COVER: &str = "\u{f03e}";
+const CONTENTS: &str = "\u{f02d}";
+const FIND: &str = "\u{f002}";
 const RETURN: &str = "\u{f0e2}";
 const FORWARD: &str = "\u{f01e}";
 
@@ -56,6 +60,15 @@ pub fn view<'a>(
                 .vertical_spacing(8)
                 .align_x(Center),
         );
+        return layers
+            .push(container(card).center(Fill).padding(24))
+            .width(Fill)
+            .height(Fill)
+            .into();
+    }
+    if let Stage::Locked(locked) = &reader.stage {
+        let title = wording::full_name(reader.series(library), reader.book());
+        let card = password_card(title, locked, &typo);
         return layers
             .push(container(card).center(Fill).padding(24))
             .width(Fill)
@@ -377,10 +390,24 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         does(Action::Show(Panel::GoTo(String::new()))),
         shown,
     );
-    let last = row![
-        buttons::named(typo, numbers, with_key("control_go_to", "G")),
-        reader.last_buttons(typo, shown),
-    ]
+    let contents = reader.has_contents().then(|| {
+        let is_open = reader.panel == Some(Panel::Contents);
+        let name = with_key("control_contents", "C");
+        glyph(CONTENTS, name, is_open, Action::Contents)
+    });
+    let find = reader.is_document().then(|| {
+        let is_open = reader.panel == Some(Panel::Find);
+        let name = with_key("control_find", "Ctrl+F");
+        glyph(FIND, name, is_open, Action::Show(Panel::Find))
+    });
+    let last = row![buttons::named(
+        typo,
+        numbers,
+        with_key("control_go_to", "G")
+    )]
+    .push(contents)
+    .push(find)
+    .push(reader.last_buttons(typo, shown))
     .spacing(2)
     .align_y(Center);
 
@@ -507,6 +534,7 @@ fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element
             }
         }
         Panel::Bookmarks => bookmarks(reader, typo),
+        Panel::Contents => contents(reader, typo),
         Panel::Find => novel::find_card(reader, typo),
         Panel::FootNote(note) => novel::note_card(reader, note, typo),
     };
