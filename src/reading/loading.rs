@@ -53,11 +53,12 @@ impl Reader {
             is_by_the_end,
             left,
             ..
-        } = self.stage
+        } = &self.stage
         else {
             return Task::none();
         };
-        let position = book.find(at);
+        let (at, left, is_by_the_end) = (at.clone(), left.clone(), *is_by_the_end);
+        let position = book.find(&at);
         self.guess = Some(book.mode);
         let (mut chapter, reading, sizes) =
             self.start_chapter(self.book.clone(), &book, position, desk);
@@ -66,8 +67,9 @@ impl Reader {
         if progress.is_under_way() && at == progress.start() {
             let was = progress.moved_from.unwrap_or(at.position.page);
             self.moved = (was != position.page).then_some((was, position.page));
-            self.beyond = book.ends_before(at).then_some((at, progress.share));
+            self.beyond = book.ends_before(&at).then_some((at, progress.share));
         }
+        let left = left.map(|left| left.position);
         if let Some(left) = left.filter(|left| *left != position) {
             // The file can end before that place.
             let left = Position {
@@ -319,7 +321,7 @@ impl Reader {
                 // Looked at from its end and left by it: it has again what it had.
                 Some(visit) if crossed == Crossed::Next && reading.is_seen_from_the_end() => {
                     if std::mem::take(&mut visit.is_reading) {
-                        let was = vec![(left.book.id, visit.was)];
+                        let was = vec![(left.book.id, visit.was.clone())];
                         (desk.send)(Command::SetProgress(was));
                     }
                 }
@@ -349,7 +351,7 @@ impl Reader {
         let Some((series, index)) = desk.library.find(id) else {
             return;
         };
-        let was = series.books[index].progress;
+        let was = series.books[index].progress.clone();
         let place = was.start();
         let has_place = was.is_under_way() && place.position != Position::default();
         let Stage::Open(open) = &mut self.stage else {
@@ -368,8 +370,8 @@ impl Reader {
             });
         }
         if has_place {
-            self.history.leave(Spot { book: id, place });
             self.say_place_left(place.position.page, desk.now);
+            self.history.leave(Spot { book: id, place });
         }
     }
 

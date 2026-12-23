@@ -81,7 +81,8 @@ impl OpenNovel {
     }
 
     /// Goes to a place of the book, or to the end of a chapter.
-    fn go_to(&mut self, spot: Spot, goal: Goal, page: f32) {
+    pub(super) fn go_to(&mut self, spot: Spot, goal: Goal, page: f32) {
+        let spot = self.novel.seen(spot);
         if spot.chapter != self.spot.chapter {
             self.letters.clear();
             self.link = None;
@@ -237,9 +238,7 @@ impl Reader {
             furthest(&layout, page).max(before)
         };
         open.scroll = (before + distance).clamp(0.0, most);
-        if distance > 0.0 {
-            open.came_by_jump = false;
-        }
+        open.read_on((open.scroll - before) / page);
         if open.scroll == before {
             let _ = self.glide.finish();
             return Task::none();
@@ -264,7 +263,7 @@ impl Reader {
         let is_whole = self.is_whole();
         if let Some(open) = self.novel_mut() {
             let is_over = open.is_last() && open.is_at_end(page);
-            open.is_read |= is_whole && is_over && !open.came_by_jump;
+            open.is_read |= is_whole && is_over && open.look.is_none();
         }
     }
 
@@ -310,10 +309,15 @@ impl Reader {
             let next = open.next_screen(&layout, page);
             let here = open.scroll;
             open.steps.push(here);
+            // A picture that did not fit makes a short step. It is a screen too.
+            open.read_on(1.0 - (next - here) / page);
             return self.glide_to(next, desk);
         }
         let top = match open.steps.pop() {
-            Some(top) => top,
+            Some(top) => {
+                open.read_on((open.scroll - top) / page - 1.0);
+                top
+            }
             None if open.scroll <= NEARLY => return self.cross(false, desk),
             None => {
                 let wanted = open.scroll - page;
@@ -333,23 +337,13 @@ impl Reader {
         let Some(open) = self.novel_mut() else {
             return Task::none();
         };
-        let (chapter, chapters) = (open.spot.chapter, &open.novel.chapters);
-        // Some books have a file without anything between two chapters.
-        let has_something = |chapter: &usize| {
-            let chapter = &chapters[*chapter];
-            !chapter.blocks.is_empty() || chapter.problem.is_some()
-        };
-        let to = if forward {
-            (chapter + 1..chapters.len()).find(has_something)
-        } else {
-            (0..chapter).rfind(has_something)
-        };
-        let Some(chapter) = to else {
+        let Some(chapter) = open.novel.next_to(open.spot.chapter, forward) else {
             if !forward {
                 return self.at_edge(false, desk);
             }
             // Going on from the end is reading it, even after a jump.
             open.is_read = true;
+            open.look = None;
             // The offer of another book takes the room under the last line.
             if let Some(layout) = open.layout().cloned() {
                 open.scroll = open.scroll.max(furthest(&layout, page));
@@ -363,8 +357,10 @@ impl Reader {
             ..Spot::default()
         };
         let goal = if forward { Goal::Top } else { Goal::End };
+        if forward {
+            open.read_on(1.0);
+        }
         open.go_to(spot, goal, page);
-        open.came_by_jump &= !forward;
         let task = self.after_novel_move(desk);
         Task::batch([task, self.arrange_novel()])
     }
@@ -385,21 +381,40 @@ impl Reader {
         if is_in_sight {
             return Task::none();
         }
+        self.look_away();
         self.go_to_novel(spot, Goal::Show(spot), desk)
     }
 
     fn leave_for(&mut self, spot: Spot, goal: Goal, desk: &Desk<'_>) -> Task<Outer> {
         let here = self.here();
+        self.look_away();
         let task = self.go_to_novel(spot, goal, desk);
-        if let Some(here) = here.filter(|here| Some(*here) != self.here()) {
+        if let Some(here) = here.filter(|here| Some(here) != self.here().as_ref()) {
             self.history.leave(here);
         }
         task
     }
 
-    /// The same without the way back.
-    pub(in crate::reading) fn return_novel(&mut self, spot: Spot, desk: &Desk<'_>) -> Task<Outer> {
+    /// Back to a place that was left, or forward again.
+    pub(in crate::reading) fn return_novel(
+        &mut self,
+        spot: Spot,
+        back: bool,
+        desk: &Desk<'_>,
+    ) -> Task<Outer> {
+        // The reading was there, and goes on there, unless another place is kept.
+        let is_looking = self.novel().is_some_and(|open| open.look.is_some());
+        if is_looking || !back {
+            self.look_away();
+        }
         self.go_to_novel(spot, Goal::Top, desk)
+    }
+
+    fn look_away(&mut self) {
+        let page = self.page_height();
+        if let Some(open) = self.novel_mut() {
+            open.look_away(page);
+        }
     }
 
     fn go_to_novel(&mut self, spot: Spot, goal: Goal, desk: &Desk<'_>) -> Task<Outer> {
@@ -407,9 +422,9 @@ impl Reader {
         self.stop_running();
         let page = self.page_height();
         if let Some(open) = self.novel_mut() {
-            open.came_by_jump = true;
             open.cursor = None;
             open.go_to(spot, goal, page);
+            open.end_look_at_home();
         }
         let task = self.after_novel_move(desk);
         Task::batch([task, self.arrange_novel()])
@@ -429,6 +444,7 @@ impl Reader {
         let mut spots: Vec<Spot> = open.novel.contents.iter().map(|entry| entry.spot).collect();
         if spots.is_empty() {
             let chapters = 0..open.novel.chapters.len();
+            let chapters = chapters.filter(|chapter| open.novel.is_in_order(*chapter));
             spots.extend(chapters.map(|chapter| Spot {
                 chapter,
                 ..Spot::default()
@@ -447,10 +463,9 @@ impl Reader {
                 if open.is_last() && open.is_at_end(page) {
                     return self.open_chapter(true, desk);
                 }
-                let end = open.novel.at_share(1.0);
-                self.jump_novel(end, desk)
+                self.end_of_novel(true, desk)
             }
-            None if open.spot > Spot::default() => self.jump_novel(Spot::default(), desk),
+            None if open.spot > open.novel.start() => self.end_of_novel(false, desk),
             None => self.open_chapter(false, desk),
         }
     }
@@ -505,10 +520,10 @@ impl Reader {
             return Task::none();
         };
         if !is_end {
-            return self.jump_novel(Spot::default(), desk);
+            return self.jump_novel(open.novel.start(), desk);
         }
         let spot = Spot {
-            chapter: open.novel.chapters.len() - 1,
+            chapter: open.novel.last_chapter(),
             ..Spot::default()
         };
         self.leave_for(spot, Goal::End, desk)

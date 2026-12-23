@@ -191,7 +191,7 @@ impl<'a> Shelfmaker<'a> {
         let books = self
             .read
             .iter()
-            .map(|(name, progress)| (self.bench.book_id(name), *progress))
+            .map(|(name, progress)| (self.bench.book_id(name), progress.clone()))
             .collect();
         self.bench.app.send(Command::SetProgress(books));
         self.bench.settle();
@@ -1060,7 +1060,6 @@ fn lost_pictures() {
         place,
         share,
         is_read: false,
-        around: None,
     });
     bench.settle();
     bench.type_text("l");

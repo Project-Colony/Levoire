@@ -192,6 +192,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("forgotten_one", "Book forgotten."),
     ("undo", "Undo"),
     ("undone", "Undone."),
+    (
+        "place_kept",
+        "You looked elsewhere in this book. Your place is still at {percent} %.",
+    ),
+    ("place_keep_other", "Keep the other place"),
+    ("place_moved", "Your place is now at {percent} %."),
     ("place_left", "Your earlier place in this book was left."),
     (
         "show_file_failed",
@@ -379,6 +385,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("panel_go_to", "Go to page"),
     ("panel_go_to_hint", "1 to {count}"),
     ("panel_note", "Bookmark added"),
+    ("panel_old_note", "Bookmark"),
     ("panel_note_hint", "A note, if you like"),
     ("panel_bookmarks", "Bookmarks"),
     (

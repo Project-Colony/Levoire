@@ -49,7 +49,7 @@ pub fn told(change: Change, choice: Choice) -> String {
             let rank = rank(choice.column, &super::COLUMNS).unwrap_or(1);
             t(["novel_column_1", "novel_column_2", "novel_column_3"][rank]).to_string()
         }
-        Change::Justified if choice.is_justified => t("novel_justified").to_string(),
+        Change::Justified if choice.is_justified() => t("novel_justified").to_string(),
         Change::Justified => t("novel_left").to_string(),
         Change::Serif if choice.is_serif => t("novel_serif").to_string(),
         Change::Serif => t("novel_window_font").to_string(),
@@ -91,7 +91,7 @@ pub fn bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'
     ]
     .spacing(2)
     .align_y(Center);
-    let (align, name) = if choice.is_justified {
+    let (align, name) = if choice.is_justified() {
         (JUSTIFIED, "control_left")
     } else {
         (LEFT, "control_justified")
@@ -147,8 +147,9 @@ pub fn bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'
 pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> {
     let find = reader.novel().and_then(OpenNovel::find);
     let query = find.map_or("", |find| find.query.as_str());
-    // Beside the buttons, or above them in a window without the room for both.
-    let beside = reader.size.width - 210.0 * typo.scale;
+    // Beside the count and the three buttons, or above them in a window without the
+    // room for all.
+    let beside = reader.size.width - 56.0 - 224.0 * typo.scale;
     let width = if beside > 110.0 * typo.scale {
         beside.min(230.0 * typo.scale)
     } else {
@@ -226,6 +227,12 @@ pub fn note_card<'a>(
 }
 
 impl Reader {
+    /// The name of the part that the reader is in, in the contents.
+    pub(in crate::reading) fn part_of_novel(&self) -> Option<&str> {
+        let open = self.novel()?;
+        Some(&open.novel.entry_at(open.spot)?.title)
+    }
+
     /// Where a place of the book is, in words: "Le départ, 12 %".
     pub fn told_place(&self, position: crate::reader::Position) -> Option<String> {
         let open = self.novel()?;

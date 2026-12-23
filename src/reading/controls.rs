@@ -203,7 +203,15 @@ fn top_bar<'a>(
     );
     let (book, _) = reader.chapter_in_the_middle();
     let name = wording::full_name(reader.series(library), book);
-    let taken = if reader.is_secret() { 390.0 } else { 290.0 };
+    // Around the name: the way back, the two arrows and the edges.
+    let around = if reader.is_text() {
+        let arrows = [false, true].map(|forward| reader.next_to(reader.book.id, library, forward));
+        let arrows = arrows.iter().filter(|next| next.book.is_some()).count();
+        165.0 + 45.0 * arrows as f32
+    } else {
+        290.0
+    };
+    let taken = around + if reader.is_secret() { 100.0 } else { 0.0 };
     let room = (reader.size.width - taken * typo.scale).max(80.0);
     let fits = |name: &String| wording::width(name, typo.sz(13), typo.bold) <= room;
     // The number says more than the start of the name of the series.
@@ -211,6 +219,17 @@ fn top_bar<'a>(
         .into_iter()
         .find(fits)
         .unwrap_or_else(|| wording::fitted(&name, typo.sz(13), typo.bold, room));
+    // Where the reader is in a novel, in the room that is left.
+    let part = reader.part_of_novel().and_then(|part| {
+        let left = room - wording::width(&title, typo.sz(13), typo.bold) - 10.0;
+        let part = wording::fitted(part, typo.sz(12), typo.regular, left);
+        (left > 40.0 * typo.scale).then(|| {
+            text(part)
+                .size(typo.sz(12))
+                .font(typo.regular)
+                .color(Palette::TEXT_MUTED().scale_alpha(shown))
+        })
+    });
     let title = text(title).size(typo.sz(13)).font(typo.bold);
     let chapter = |forward, glyph, name, key| {
         let next = reader.next_to(reader.book.id, library, forward);
@@ -226,6 +245,7 @@ fn top_bar<'a>(
             "key_chapter_before",
         ))
         .push(title)
+        .push(part)
         .push(reader.is_secret().then(|| {
             text(t("secret_reading"))
                 .size(typo.sz(12))
@@ -449,15 +469,43 @@ fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element
                 .align_y(Center)
                 .into()
         }
-        Panel::Note { note, .. } => row![
-            title("panel_note"),
-            field(t("panel_note_hint"), note, 260.0)
-        ]
-        .spacing(12)
-        .align_y(Center)
-        .wrap()
-        .vertical_spacing(8)
-        .into(),
+        Panel::Note {
+            note,
+            bookmark,
+            is_new,
+            ..
+        } => {
+            let name = if *is_new {
+                "panel_note"
+            } else {
+                "panel_old_note"
+            };
+            let line = row![title(name), field(t("panel_note_hint"), note, 260.0)]
+                .spacing(12)
+                .align_y(Center)
+                .wrap()
+                .vertical_spacing(8);
+            let mut marks = reader.bookmarks.iter();
+            let mark = marks.find(|mark| mark.id == *bookmark && !mark.sentence.is_empty());
+            match mark {
+                // Which words it is about, and the way back from a wrong click.
+                Some(mark) => {
+                    let (size, font) = (typo.sz(14), reader.novel_font().unwrap_or(typo.regular));
+                    let width = (436.0 * typo.scale).min(reader.size.width - 60.0);
+                    let words = wording::quoted(&mark.sentence);
+                    let words = wording::fitted(&words, size, font, width * 2.7);
+                    let sentence = text(words)
+                        .size(size)
+                        .font(font)
+                        .color(Palette::TEXT_SECONDARY());
+                    let remove = Message::Do(Action::RemoveBookmark(mark.id));
+                    let remove =
+                        buttons::choice(typo, t("panel_remove_bookmark"), false, remove, 1.0);
+                    column![sentence, line, remove].spacing(10).into()
+                }
+                None => line.into(),
+            }
+        }
         Panel::Bookmarks => bookmarks(reader, typo),
         Panel::Find => novel::find_card(reader, typo),
         Panel::FootNote(note) => novel::note_card(reader, note, typo),

@@ -54,7 +54,8 @@ pub struct Notice {
     pub words: String,
     /// It stays until it is closed.
     pub is_bad: bool,
-    pub can_undo: bool,
+    /// The name of the button that takes back what is said.
+    pub undo: Option<&'static str>,
     since: Instant,
 }
 
@@ -272,7 +273,7 @@ impl App {
         self.notice = Some(Notice {
             words,
             is_bad: false,
-            can_undo,
+            undo: can_undo.then_some("undo"),
             since: self.now,
         });
     }
@@ -281,7 +282,7 @@ impl App {
         self.notice = Some(Notice {
             words,
             is_bad: true,
-            can_undo: false,
+            undo: None,
             since: self.now,
         });
     }
@@ -1009,14 +1010,6 @@ impl App {
             return Task::none();
         };
         let id = sheet.book;
-        let around = match &action {
-            SheetAction::At(place) => {
-                let mut marks = sheet.bookmarks.iter();
-                let mark = marks.find(|mark| mark.place == *place);
-                mark.and_then(|mark| mark.around.clone())
-            }
-            _ => None,
-        };
         let Some((series, index)) = self.library().find(id) else {
             self.sheet = None;
             return Task::none();
@@ -1032,13 +1025,7 @@ impl App {
             SheetAction::Open => return self.open(book, choice, None),
             SheetAction::FromStart => return self.open_at(book, choice, Place::default()),
             SheetAction::Secretly => return self.open_as(book, choice, None, true),
-            SheetAction::At(place) => {
-                let task = self.open_at(book, choice, place);
-                if let Some(reader) = &mut self.reader {
-                    reader.look_for(around);
-                }
-                return task;
-            }
+            SheetAction::At(place) => return self.open_at(book, choice, place),
             SheetAction::Read(read) => {
                 let (mark, key): (fn(Progress) -> Progress, _) = if read {
                     (Progress::marked_read, "marked_read")
@@ -1105,15 +1092,15 @@ impl App {
             .iter()
             .filter_map(|id| {
                 let (series, index) = library.find(*id)?;
-                let before = series.books[index].progress;
+                let before = series.books[index].progress.clone();
                 Some(Given {
                     book: *id,
+                    after: change(before.clone()),
                     before,
-                    after: change(before),
                 })
             })
             .collect();
-        let after = given.iter().map(|given| (given.book, given.after));
+        let after = given.iter().map(|given| (given.book, given.after.clone()));
         self.send(Command::SetProgress(after.collect()));
         self.done(Undo::Progress(given), words);
     }

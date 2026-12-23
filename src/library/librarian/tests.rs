@@ -165,7 +165,6 @@ fn a_place_in_a_book_survives_a_restart_and_a_move_made_meanwhile() {
         place: at(3),
         share: 0.7,
         is_read: false,
-        around: None,
     });
 
     let folder = desk.books();
@@ -195,7 +194,6 @@ fn an_edited_book_keeps_its_place_and_shows_its_new_title() {
         place: at(2),
         share: 0.9,
         is_read: false,
-        around: None,
     });
 
     let mut book = Cbz::new().file(
@@ -212,7 +210,7 @@ fn an_edited_book_keeps_its_place_and_shows_its_new_title() {
     let library = desk.library(|library| library.series[0].books[0].title == "Neuf");
     assert_eq!(library.series[0].books.len(), 1);
     let book = &library.series[0].books[0];
-    assert_eq!((book.id, book.progress.place), (id, at(2)));
+    assert_eq!((book.id, &book.progress.place), (id, &at(2)));
 }
 
 #[test]
@@ -226,7 +224,6 @@ fn files_that_come_and_go_are_noticed() {
         place: at(0),
         share: 0.5,
         is_read: false,
-        around: None,
     });
 
     desk.add("new/b/2.cbz", 1);
@@ -287,7 +284,6 @@ fn a_folder_taken_out_of_the_library_takes_its_books_but_not_the_places() {
         place: at(2),
         share: 0.5,
         is_read: false,
-        around: None,
     });
 
     desk.librarian.send(Command::SetFolders(vec![]));
@@ -309,7 +305,6 @@ fn a_file_outside_the_library_keeps_its_place_too() {
         place: at(4),
         share: 0.9,
         is_read: false,
-        around: None,
     });
     let moved = path.with_file_name("renamed.cbz");
     fs::rename(path, &moved).unwrap();
@@ -378,16 +373,15 @@ fn marking_as_read_can_be_undone() {
         place: at(2),
         share: 0.5,
         is_read: false,
-        around: None,
     });
-    let progress = |library: &Library| library.series[0].books[0].progress;
+    let progress = |library: &Library| library.series[0].books[0].progress.clone();
     let before = progress(&desk.library(|library| progress(library).share == 0.5));
 
     desk.librarian
         .send(Command::SetProgress(vec![(id, Progress::read())]));
     desk.library(|library| progress(library).finished);
     desk.librarian
-        .send(Command::SetProgress(vec![(id, before)]));
+        .send(Command::SetProgress(vec![(id, before.clone())]));
     let library = desk.library(|library| !progress(library).finished);
     assert_eq!(progress(&library), before);
 }
@@ -471,7 +465,6 @@ fn a_file_given_another_way_is_the_same_book() {
         place: at(3),
         share: 0.6,
         is_read: false,
-        around: None,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();
@@ -494,14 +487,13 @@ fn a_folder_reached_through_a_link_finds_the_places_of_its_books() {
         place: at(3),
         share: 0.6,
         is_read: false,
-        around: None,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();
     desk.librarian.send(Command::SetFolders(vec![link]));
     let library = desk.library(|library| !library.is_empty() && !library.searching);
     let found = &library.series[0].books[0];
-    assert_eq!((found.id, found.progress.place), (book, at(3)));
+    assert_eq!((found.id, &found.progress.place), (book, &at(3)));
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use super::*;
 use crate::epub::tests::Epub;
 use iced::keyboard::{Key, Modifiers};
+use iced::mouse;
 
 const TITLES: [&str; 9] = [
     "La lettre",
@@ -25,9 +26,9 @@ const PARAGRAPHS: [&str; 9] = [
     "Elle prit le bateau de sept heures.",
     "Sur le pont, un homme en ciré jaune comptait des caisses de citrons. Il s’arrêta à quarante-deux, la regarda, \
      et recommença depuis le début sans rien dire.",
-    "« Vous allez à l’île ?",
-    "– J’y suis née.",
-    "– Alors vous savez qu’il n’y a plus de quai. On vous portera. »",
+    "« Vous allez à l’île ? »",
+    "« J’y suis née. »",
+    "« Alors vous savez qu’il n’y a plus de quai. On vous portera. »",
     "Le vent tourna vers midi. L’île apparut d’abord comme une erreur dans la ligne de l’horizon, puis comme un dos \
      de bête endormie, et enfin comme ce qu’elle était : quatre maisons, un phare, et beaucoup de ciel autour.",
     "On la porta, en effet. Anselme l’attendait sur les rochers, plus petit que dans ses souvenirs, avec le même \
@@ -86,7 +87,9 @@ fn mixed() -> String {
         <p style='text-align:center'>Fin de la première page</p>
         <figure><img src='map.png' alt='La carte de l’île'/></figure>
         <table><tr><th>Année</th><th>Bateaux</th><th>Retours</th></tr><tr><td>1911</td><td>12</td><td>12</td></tr>
-        <tr><td>1912</td><td>14</td><td>13</td></tr></table>
+        <tr><td><p>1912</p></td><td><p>14</p></td><td><p>13<sup>2</sup></p></td></tr></table>
+        <p>Il était écrit 1<sup>er</sup> mars<a epub:type='noteref' href='#mars'>3</a>, et H<sub>2</sub>O sous un dessin.</p>
+        <aside epub:type='footnote' id='mars'><p>Le jour où la pompe gela.</p></aside>
         <pre>47° 12′ N\n03° 02′ O</pre>
         <p>{}</p><p>Le texte était signé <a href='https://example.org/anselme'>Anselme</a>, <ruby>島<rt>しま</rt></ruby>, 섬.</p>",
         PARAGRAPHS[7], PARAGRAPHS[8]
@@ -124,14 +127,14 @@ fn pictures_of_novels() {
     let shelf = [
         "Roman",
         "La Mer",
-        "Un hiver",
-        "Cendres",
-        "Le Phare",
-        "Minuit",
+        "Vingt mille lieues sous les mers",
+        "Un hiver sans bateaux",
+        "Le Phare du bout du monde",
+        "Les Travailleurs de la mer",
         "Racines",
-        "Les Îles",
+        "Voyage au centre de la Terre",
         "Le Vent",
-        "Sable",
+        "Le Tour du monde en quatre-vingts jours",
         "Octobre",
         "Nord",
     ];
@@ -162,6 +165,9 @@ fn pictures_of_novels() {
         );
         let book = novel(&format!("Traversée {number}"), "B. Autre", 3).metadata(&series);
         bench.write_novel(&format!("B. Autre/{number}/livre {number}.epub"), book);
+        // One without covers.
+        let bare = Epub::new(&format!("Les Marées {number}")).chapter("Un", &chapter(0));
+        bench.write_novel(&format!("Marées/Les Marées {number}.epub"), bare);
     }
     bench.send(Message::Refresh);
     bench.settle();
@@ -223,6 +229,22 @@ fn pictures_of_novels() {
     bench.settle();
     bench.picture("211-novel-bookmarks");
     bench.key(Named::Escape);
+    let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+    for (name, y) in [
+        ("214-novel-right-click", 250.0),
+        ("215-novel-marked", 420.0),
+    ] {
+        bench.point(Point::new(560.0, y), [right.clone()]);
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.send(Message::Reading(reading::Message::Submit));
+    bench.point(Point::new(560.0, 250.0), [right]);
+    bench.settle();
+    bench.picture("216-novel-old-bookmark");
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.picture("217-novel-tint");
     bench.key(Named::End);
     bench.settle();
     bench.late();
@@ -259,6 +281,14 @@ fn pictures_of_novels() {
     bench.settle();
     bench.late();
     bench.picture("233-mixed-third");
+    bench.key(Named::Space);
+    bench.settle();
+    bench.key(Named::Home);
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.picture("234-shelves-after-a-look");
+    bench.send(Message::DismissNotice);
+    bench.open("Le Registre.epub");
     pictures_of_every_look(&mut bench);
 }
 

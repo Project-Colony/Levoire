@@ -48,7 +48,7 @@ pub struct OpenBook {
 impl OpenBook {
     /// Brings back a saved place. The file can have been replaced by another
     /// version that nobody looked at yet: the page is found by its contents.
-    pub fn find(&self, saved: Place) -> Position {
+    pub fn find(&self, saved: &Place) -> Position {
         let position = saved.position;
         let last = self.archive.page_count() - 1;
         let page = saved
@@ -61,7 +61,7 @@ impl OpenBook {
     }
 
     /// Whether the file ends before a saved place, whose page is nowhere in it.
-    pub fn ends_before(&self, saved: Place) -> bool {
+    pub fn ends_before(&self, saved: &Place) -> bool {
         let page = self.find(saved).page;
         let is_same = saved.checksum.is_some() && self.archive.page_mark(page).0 == saved.checksum;
         saved.position.page >= self.archive.page_count() && !is_same
@@ -413,15 +413,16 @@ mod tests {
             position: Position { page, offset: 0.3 },
             checksum,
             size: Some(size),
+            around: None,
         };
         let two = book.archive.page_mark(2);
-        assert_eq!(book.find(saved(1, two)).page, 2);
-        assert_eq!(book.find(saved(1, (Some(1), 3))).page, 1, "it is gone");
-        assert_eq!(book.find(saved(1, (None, 3))).page, 1);
-        assert_eq!(book.find(saved(9, (None, 3))).page, 2, "a shorter book");
-        assert!(book.ends_before(saved(9, (None, 3))) && !book.ends_before(saved(1, (None, 3))));
-        assert!(!book.ends_before(saved(9, two)), "it has another number");
-        assert_eq!(book.find(saved(1, two)).offset, 0.3);
+        assert_eq!(book.find(&saved(1, two)).page, 2);
+        assert_eq!(book.find(&saved(1, (Some(1), 3))).page, 1, "it is gone");
+        assert_eq!(book.find(&saved(1, (None, 3))).page, 1);
+        assert_eq!(book.find(&saved(9, (None, 3))).page, 2, "a shorter book");
+        assert!(book.ends_before(&saved(9, (None, 3))) && !book.ends_before(&saved(1, (None, 3))));
+        assert!(!book.ends_before(&saved(9, two)), "it has another number");
+        assert_eq!(book.find(&saved(1, two)).offset, 0.3);
     }
 
     #[test]

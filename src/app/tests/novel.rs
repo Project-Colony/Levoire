@@ -41,6 +41,12 @@ impl Bench {
         self.settle();
     }
 
+    /// The button of what was just said over the page.
+    fn act_on_the_word(&mut self) {
+        let action = self.app.reader.as_ref().unwrap().offered_action();
+        self.act(action.expect("a button"));
+    }
+
     fn strike(&mut self, letter: &str, modifiers: Modifiers) {
         self.press(Key::Character(letter.into()), modifiers);
         self.settle();
@@ -67,6 +73,11 @@ impl Bench {
         self.settle();
         self.app.sheet.take().unwrap().bookmarks
     }
+}
+
+/// The words at the top of the window.
+fn words(bench: &Bench) -> String {
+    bench.app.reader.as_ref().unwrap().words_here()
 }
 
 fn with_a_novel() -> Bench {
@@ -138,6 +149,9 @@ fn a_jump_to_the_end_does_not_read_a_novel() {
 
     // Going on from there does.
     bench.act_on("Le Retour.epub", SheetAction::Open);
+    assert_eq!(bench.position(), Position::default(), "it was only a look");
+    bench.key(Named::End);
+    bench.settle();
     bench.key(Named::Space);
     bench.settle();
     bench.close_the_book();
@@ -183,12 +197,10 @@ fn the_place_is_found_in_a_corrected_edition() {
     let mut bench = with_a_novel();
     bench.open_first();
     bench.act(Action::Chapter(true));
-    bench.key(Named::Space);
-    bench.settle();
-    let words = |bench: &Bench| {
-        let reader = bench.app.reader.as_ref().unwrap();
-        reader.words_here()
-    };
+    for _ in 0..2 {
+        bench.key(Named::Space);
+        bench.settle();
+    }
     let before = words(&bench);
     bench.strike("d", Modifiers::COMMAND);
     bench.type_in_panel("ici");
@@ -217,15 +229,177 @@ fn the_place_is_found_in_a_corrected_edition() {
         "{}",
         marks[0].sentence
     );
-    let around = marks[0].around.clone().unwrap();
+    let around = marks[0].place.around.clone().unwrap();
     assert!(before.starts_with(&around) || around.starts_with(&before));
     let mut sheet = Sheet::new(bench.book("Le Retour.epub").id);
-    let place = marks[0].place;
+    let place = marks[0].place.clone();
     sheet.bookmarks = marks;
     bench.app.sheet = Some(sheet);
     bench.send(Message::Sheet(SheetAction::At(place)));
     bench.settle();
     assert_eq!(words(&bench), before);
+}
+
+/// Read to the last part, a few screens in.
+fn far_in_a_novel() -> Bench {
+    let mut bench = with_a_novel();
+    bench.open_first();
+    bench.act(Action::Chapter(true));
+    bench.act(Action::Chapter(true));
+    for _ in 0..2 {
+        bench.key(Named::Space);
+        bench.settle();
+    }
+    assert_eq!(bench.position().page, 2);
+    bench
+}
+
+/// A name that is looked up, a chapter chosen for a look: the place of the reading
+/// is still there the next day.
+#[test]
+fn a_look_elsewhere_does_not_lose_the_place() {
+    let looks: [fn(&mut Bench); 5] = [
+        |bench| {
+            bench.strike("f", Modifiers::COMMAND);
+            bench.type_in_panel("Partie 1");
+        },
+        |bench| bench.key(Named::Home),
+        |bench| {
+            bench.act(Action::Show(crate::reading::Panel::GoTo(String::new())));
+            bench.type_in_panel("4");
+            bench.send(Message::Reading(reading::Message::Submit));
+        },
+        |bench| bench.act(Action::Chapter(false)),
+        // From one place to the other, then a screen of the last one.
+        |bench| {
+            bench.key(Named::Home);
+            bench.act(Action::Chapter(true));
+            bench.key(Named::Space);
+        },
+    ];
+    let mut bench = far_in_a_novel();
+    let before = (bench.position(), words(&bench));
+    for (rank, look) in looks.into_iter().enumerate() {
+        look(&mut bench);
+        bench.settle();
+        assert_ne!(bench.position(), before.0, "look {rank}");
+        bench.close_the_book();
+        assert_eq!(bench.position(), before.0, "beside the shelves");
+        let kept = bench.app.notice.as_ref().unwrap().undo;
+        assert_eq!(kept, Some("place_keep_other"));
+        let progress = bench.book("Le Retour.epub").progress;
+        assert!(progress.share > 0.7 && !progress.finished, "{progress:?}");
+        bench = bench.restart();
+        bench.settle();
+        bench.act_on("Le Retour.epub", SheetAction::Open);
+        assert_eq!((bench.position(), words(&bench)), before, "look {rank}");
+    }
+}
+
+#[test]
+fn the_place_goes_where_the_reader_goes_on() {
+    let mut bench = far_in_a_novel();
+    bench.key(Named::Home);
+    for _ in 0..3 {
+        bench.key(Named::Space);
+        bench.settle();
+    }
+    let place = bench.position();
+    bench.close_the_book();
+    assert_eq!(bench.position(), place);
+    assert!(bench.app.notice.is_none());
+
+    // One step back is where the reading was before: it goes on there at once.
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    bench.act(Action::Chapter(true));
+    let there = bench.position();
+    bench.close_the_book();
+    bench.send(Message::Undo);
+    bench.settle();
+    assert_eq!(bench.position(), there, "the reader wants the other place");
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    bench.key(Named::Home);
+    bench.settle();
+    bench.key(Named::Backspace);
+    bench.settle();
+    bench.close_the_book();
+    assert_eq!(bench.position(), there);
+    assert!(bench.app.notice.is_none());
+}
+
+/// The letters after the place go back with it.
+#[test]
+fn starting_over_by_mistake_is_taken_back() {
+    for is_restarted in [false, true] {
+        let mut bench = far_in_a_novel();
+        let before = (bench.position(), words(&bench));
+        bench.close_the_book();
+        bench.act_on("Le Retour.epub", SheetAction::FromStart);
+        assert_eq!(bench.position(), Position::default());
+        bench.close_the_book();
+        bench.send(Message::Undo);
+        bench.settle();
+        assert_eq!(
+            (bench.position(), words(&bench)),
+            before,
+            "beside the shelves"
+        );
+        if is_restarted {
+            bench = bench.restart();
+            bench.settle();
+        }
+        bench.act_on("Le Retour.epub", SheetAction::Open);
+        assert_eq!((bench.position(), words(&bench)), before);
+    }
+}
+
+/// In the open book, a bookmark is where its sentence is now, in the list as on
+/// the line and in the notes that are copied.
+#[test]
+fn bookmarks_follow_a_corrected_edition_in_the_open_book() {
+    let mut bench = far_in_a_novel();
+    let before = words(&bench);
+    bench.strike("d", Modifiers::COMMAND);
+    bench.send(Message::Reading(reading::Message::Submit));
+    bench.settle();
+    bench.close_the_book();
+
+    let foreword = "<p>Une préface de l’auteur, qui n’était pas là avant.</p>".repeat(40);
+    let book = Epub::new("Le Retour").chapter("Préface", &foreword);
+    let book = (1..=3).fold(book, |book, chapter| {
+        book.chapter(&format!("Partie {chapter}"), &body(chapter))
+    });
+    bench.add_novel("Le Retour.epub", book);
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    assert_eq!(words(&bench), before);
+    let notes = bench.app.reader.as_ref().unwrap().notes_as_markdown();
+    assert!(notes.contains("\n## Partie 3, "), "{notes}");
+    let place = bench.position();
+    bench.key(Named::Home);
+    bench.settle();
+    bench.strike("b", Modifiers::empty());
+    let told = bench
+        .app
+        .reader
+        .as_ref()
+        .unwrap()
+        .told_place(place)
+        .unwrap();
+    assert!(bench.ui().find(told.as_str()).is_ok(), "{told}");
+    bench.act(Action::GoTo(place));
+    assert_eq!(words(&bench), before);
+
+    // The one on this line is found, and not a second one added.
+    bench.strike("d", Modifiers::COMMAND);
+    assert!(bench.marks("Le Retour.epub").is_empty());
+    // It comes back with its words.
+    bench.act_on_the_word();
+    let mark = bench.marks("Le Retour.epub").remove(0);
+    let there = mark.place.position;
+    assert!(there.page == place.page && (there.offset - place.offset).abs() < 1e-9);
+    assert!(before.starts_with(&mark.place.around.unwrap()));
 }
 
 #[test]
@@ -366,16 +540,103 @@ fn a_right_click_marks_the_sentence_under_the_pointer() {
     bench.settle();
     bench.open_first();
     let right = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
-    // Across the first line, until the second sentence.
-    for x in (0..40).map(|step| 250.0 + step as f32 * 15.0) {
+    // Across the first line, until the second sentence. Each has one bookmark,
+    // whatever the number of clicks.
+    for x in (0..20).map(|step| 250.0 + step as f32 * 30.0) {
         bench.point(Point::new(x, 62.0), [right.clone()]);
+        bench.settle_for(2);
     }
-    bench.settle();
     bench.close_the_book();
     let marks = bench.marks("Un.epub").into_iter();
-    let sentences: std::collections::BTreeSet<String> = marks.map(|mark| mark.sentence).collect();
+    let sentences: Vec<String> = marks.map(|mark| mark.sentence).collect();
     let both = ["Une première phrase.", "Une seconde, plus longue."];
-    assert_eq!(sentences, both.map(String::from).into());
+    assert_eq!(sentences, both);
+
+    // On a sentence that has one, its note opens with the words that it is about.
+    bench.act_on("Un.epub", SheetAction::Open);
+    bench.point(Point::new(300.0, 62.0), [right.clone()]);
+    bench.settle();
+    assert!(
+        bench
+            .ui()
+            .find("«\u{a0}Une première phrase.\u{a0}»")
+            .is_ok()
+    );
+    bench.type_in_panel("à relire");
+    bench.send(Message::Reading(reading::Message::Submit));
+    bench.settle();
+    bench.point(Point::new(300.0, 62.0), [right]);
+    bench.type_in_panel("");
+    bench.send(Message::Reading(reading::Message::Submit));
+    bench.settle();
+    let first = bench.app.reader.as_ref().unwrap().bookmarks()[0].clone();
+    assert_eq!(first.note, "", "a note can be emptied");
+    bench.act(Action::RemoveBookmark(first.id));
+    bench.close_the_book();
+    assert_eq!(bench.marks("Un.epub").len(), 1);
+}
+
+/// Some programs leave a file without anything at the end of a book.
+#[test]
+fn a_book_ends_with_its_last_words() {
+    let mut bench = Bench::new(WINDOW, true);
+    bench.add_novel("Fin.epub", novel("Fin").chapter("", " "));
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.open_first();
+    bench.key(Named::End);
+    bench.settle();
+    assert_eq!(bench.position().page, 2);
+    assert!(words(&bench).starts_with("Paragraphe"), "{}", words(&bench));
+    bench.key(Named::Space);
+    bench.settle();
+    bench.close_the_book();
+    let progress = bench.book("Fin.epub").progress;
+    assert!(progress.finished && progress.share >= 1.0, "{progress:?}");
+}
+
+/// 2 KB that would each take minutes, and the memory of the computer.
+#[test]
+fn books_made_to_break_the_library_do_not_hold_the_others() {
+    let mut bench = Bench::new(WINDOW, true);
+    let quotes = "<a \">\"".repeat(60_000) + "<a \"";
+    for number in 0..6 {
+        let body = format!("<p>{number}</p>{quotes}");
+        bench.add_novel(
+            &format!("A{number}.epub"),
+            Epub::new("x").chapter("", &body),
+        );
+    }
+    let blocks = "<p>a".repeat(1_000_000);
+    bench.add_novel("B.epub", Epub::new("B").chapter("", &blocks));
+    bench.add_novel("C.epub", novel("C"));
+    bench.send(Message::Refresh);
+    bench.settle();
+    assert!(bench.book("C.epub").letters.is_some());
+    assert!(bench.book("A5.epub").letters.is_some());
+    assert_eq!(bench.book("B.epub").problem, Some(BookError::TooLarge));
+}
+
+/// The controls say where the reader is, and the letters for dyslexia have no
+/// holes between the words.
+#[test]
+fn the_part_is_named_and_the_text_follows_the_preferences() {
+    let mut bench = with_a_novel();
+    bench.open_first();
+    bench.act(Action::Chapter(true));
+    bench.key(Named::Tab);
+    bench.settle();
+    assert!(bench.ui().find("Partie 2").is_ok());
+    let is_justified = |bench: &Bench| {
+        let choice = bench.app.reader.as_ref().unwrap().novel_choice();
+        choice.is_justified()
+    };
+    assert!(is_justified(&bench));
+    bench.send(Message::Preference(Change::DyslexiaFont(true)));
+    assert!(!is_justified(&bench));
+    bench.act(Action::Novel(NovelChange::Justified));
+    assert!(is_justified(&bench), "the reader wants it");
+    bench.send(Message::Preference(Change::DyslexiaFont(false)));
 }
 
 #[test]

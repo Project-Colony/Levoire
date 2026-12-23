@@ -62,6 +62,7 @@ impl PageView<'_> {
         let top = whole(bounds.y + self.reader.ends() - open.scroll);
         let shown = layout.between(open.scroll - bounds.height, open.scroll + bounds.height);
         let chapter = &open.novel.chapters[open.spot.chapter];
+        self.marked_sentences(renderer, open, &shown, Vector::new(left, top));
         self.found(renderer, open, layout, &shown, Vector::new(left, top));
         for index in shown {
             let (block, placed) = (&chapter.blocks[index], &layout.blocks[index]);
@@ -289,20 +290,15 @@ impl PageView<'_> {
         if !self.reader.is_whole() || is_taken || end > bounds.y + bounds.height {
             return;
         }
-        let words = if open.is_last() {
-            t("novel_the_end").to_string()
-        } else {
-            let next = crate::epub::Spot {
-                chapter: open.spot.chapter + 1,
-                ..Default::default()
-            };
+        let words = if let Some(next) = open.novel.next_to(open.spot.chapter, true) {
             // A part of the book can be cut in several files, without a name.
-            let entries = open.novel.contents.iter();
-            let mut entries = entries.filter(|entry| entry.spot.chapter == next.chapter);
-            let Some(entry) = entries.next() else {
+            let mut entries = open.novel.contents.iter();
+            let Some(entry) = entries.find(|entry| entry.spot.chapter == next) else {
                 return;
             };
             t_with("novel_next", &[("part", &entry.title)])
+        } else {
+            t("novel_the_end").to_string()
         };
         let line = layout.setting.size * layout.setting.line;
         let middle = Point::new(bounds.center_x(), end + line * 1.9);

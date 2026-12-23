@@ -467,7 +467,7 @@ fn everything_before_a_book_is_marked_and_taken_back() {
     assert!(bench.book("Ch 1.cbz").progress.finished);
     assert!(bench.book("Ch 2.cbz").progress.finished);
     assert!(!bench.book("Ch 3.cbz").progress.finished);
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
 
     bench.press(Key::Character("z".into()), keyboard::Modifiers::COMMAND);
     bench.settle();
@@ -545,7 +545,8 @@ fn control_and_the_wheel_change_the_width_of_the_strip() {
     let zoom = bench.app.library().series[0].choice.strip_zoom;
     assert!((zoom.unwrap() - 1.05).abs() < 0.001, "{zoom:?}");
 
-    let before = bench.app.reader.as_ref().unwrap().book().progress.place;
+    let shown = bench.app.reader.as_ref().unwrap();
+    let before = shown.book().progress.place.clone();
     bench.point(Point::new(500.0, 300.0), [wheel(-1.0)]);
     bench.settle();
     bench.key(Named::Escape);
@@ -913,7 +914,6 @@ fn starting_over_by_mistake_loses_no_place() {
         place: page(7),
         share: 0.8,
         is_read: false,
-        around: None,
     });
     bench.settle();
 
@@ -932,7 +932,7 @@ fn starting_over_by_mistake_loses_no_place() {
     bench.key(Named::Escape);
     bench.settle();
     assert_eq!(bench.place("Tome 1.cbz"), 2);
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
     bench.send(Message::Undo);
     bench.settle();
     assert_eq!(bench.place("Tome 1.cbz"), 7);
@@ -991,7 +991,7 @@ fn a_folder_taken_away_comes_back_with_undo() {
     bench.send(Message::RemoveFolder(books.clone()));
     bench.settle();
     assert!(bench.app.library().is_empty());
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
     bench.send(Message::Undo);
     bench.settle();
     assert_eq!(bench.app.prefs.folders, [books]);

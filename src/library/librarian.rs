@@ -89,8 +89,6 @@ pub enum Command {
         share: f64,
         /// Its end was reached by reading, wherever the reader is now.
         is_read: bool,
-        /// The letters that follow the place, in a novel.
-        around: Option<String>,
     },
     /// Marks books as read or not, puts them back on their shelf, or gives them
     /// what they had before.
@@ -532,11 +530,9 @@ impl Keeper {
                 place,
                 share,
                 is_read,
-                around,
             } => {
                 self.outdated = true;
-                self.store
-                    .save_place(book, place, share, is_read, around.as_deref())
+                self.store.save_place(book, &place, share, is_read)
             }
             Command::SetShifted { book, shifted } => {
                 self.outdated = true;

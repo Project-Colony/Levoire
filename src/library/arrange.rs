@@ -143,8 +143,8 @@ fn join_copies(books: Vec<StoredBook>, folders: &[Folder]) -> Vec<Entry> {
             (!is_alive, book.id.0)
         });
         // Version 0.1.0 gave each copy a progress of its own.
-        let progress = same.iter().map(|book| book.progress);
-        let progress = progress.max_by_key(|progress| progress.opened);
+        let progress = same.iter().map(|book| &book.progress);
+        let progress = progress.max_by_key(|progress| progress.opened).cloned();
         let is_marked = same.iter().any(|book| book.is_marked);
         let finished_on = same.iter().find_map(|book| book.finished_on.clone());
         // What can be opened, or else where it was.
@@ -439,7 +439,6 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
         is_novel,
         letters: facts.as_ref().and_then(|facts| facts.letters),
         author: facts.as_ref().and_then(|facts| facts.author.clone()),
-        around: stored.around,
         fingerprint: stored.fingerprint,
         title: facts
             .as_ref()

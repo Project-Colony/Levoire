@@ -194,6 +194,7 @@ pub enum Panel {
         book: BookId,
         bookmark: BookmarkId,
         note: String,
+        is_new: bool,
     },
     Bookmarks,
     /// The search in a novel, which keeps what is typed.
@@ -282,8 +283,6 @@ pub struct Reader {
     /// The next list of bookmarks has a new one, to write a note for.
     noting: bool,
     novel_choice: NovelChoice,
-    /// The letters after the place to open, in a novel.
-    around: Option<String>,
 }
 
 struct Loupe {
@@ -322,7 +321,7 @@ enum Stage {
         /// It is reached from the chapter after it.
         is_by_the_end: bool,
         /// The place left for that one, to return to.
-        left: Option<Position>,
+        left: Option<Place>,
         /// Stops unpacking the file when another book is opened.
         _file: task::Handle,
     },
@@ -420,7 +419,7 @@ impl Reader {
                 since: now,
                 at: at.unwrap_or_else(|| book.progress.start()),
                 is_by_the_end: false,
-                left: left.then_some(book.progress.place.position),
+                left: left.then(|| book.progress.place.clone()),
                 _file: file,
             },
             whole: Fade::new(false, OPENING),
@@ -458,7 +457,6 @@ impl Reader {
             bookmarks: Vec::new(),
             noting: false,
             novel_choice: NovelChoice::default(),
-            around: None,
             book,
         };
         (reader, task)
@@ -622,6 +620,7 @@ impl Reader {
             let _ = self.settle(desk);
             self.end_visit();
             self.save(desk);
+            self.end_look();
             self.wide.turn(false, desk.now);
             self.panel = None;
             self.proposal = None;
@@ -679,7 +678,7 @@ impl Reader {
                 && !visit.is_reading
             {
                 // A place saved just before the chapter was entered comes late.
-                visit.was = self.book.progress;
+                visit.was = self.book.progress.clone();
             }
             if self.skipped != series.skipped {
                 self.skipped.clone_from(&series.skipped);
@@ -698,7 +697,7 @@ impl Reader {
         if book != self.book.id {
             return Task::none();
         }
-        self.bookmarks = bookmarks;
+        let placed = self.place_marks(bookmarks);
         if let Some(bookmark) = added
             && std::mem::take(&mut self.noting)
         {
@@ -706,10 +705,11 @@ impl Reader {
                 book,
                 bookmark,
                 note: String::new(),
+                is_new: true,
             });
-            return operation::focus(FIELD);
+            return Task::batch([placed, operation::focus(FIELD)]);
         }
-        Task::none()
+        placed
     }
 
     /// Whether something comes with time: a place to save, words or controls that
@@ -815,13 +815,12 @@ impl Reader {
             self.save_novel(desk);
             return;
         }
-        if let Some((place, share)) = self.beyond {
+        if let Some((place, share)) = self.beyond.clone() {
             (desk.send)(Command::SavePlace {
                 book: self.book.id,
                 place,
                 share,
                 is_read: false,
-                around: None,
             });
         } else if let Stage::Open(open) = &self.stage {
             save_place(&open.current, open.chapters.current(), desk);
@@ -1097,10 +1096,7 @@ impl Reader {
                 self.neighbour_opened(which, id, opened, desk)
             }
             Message::Novel(id, message) => self.novel_message(id, message, desk),
-            Message::Mark(at) => {
-                self.mark_at(at, desk);
-                Task::none()
-            }
+            Message::Mark(at) => self.mark_at(at, desk),
             Message::Sizes(archive, PageSizes { sizes, are_new }) => {
                 let Stage::Open(open) = &mut self.stage else {
                     return Task::none();
@@ -1230,9 +1226,12 @@ impl Reader {
                     book,
                     bookmark,
                     note,
+                    ..
                 }) => {
                     let note = note.trim().to_string();
-                    if !note.is_empty() {
+                    let mut known = self.bookmarks.iter();
+                    let known = known.find(|known| known.id == bookmark);
+                    if known.map_or("", |known| &known.note) != note {
                         (desk.send)(Command::SetNote {
                             book,
                             bookmark,
@@ -1388,6 +1387,9 @@ impl Reader {
             }
             Action::RemoveBookmark(bookmark) => {
                 self.remove_bookmark(bookmark, desk);
+                // The card of its note goes with it. The list stays.
+                self.panel
+                    .take_if(|panel| matches!(panel, Panel::Note { .. }));
                 Task::none()
             }
             Action::PutBack(book, mark) => {
@@ -1618,6 +1620,7 @@ impl Chapter {
             position,
             checksum,
             size: Some(size),
+            around: None,
         }
     }
 
@@ -1687,7 +1690,6 @@ fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
         place: chapter.place(reading.position()),
         share: reading.progress().min(most),
         is_read: reading.is_read() && !chapter.archive.is_partial(),
-        around: None,
     });
 }
 

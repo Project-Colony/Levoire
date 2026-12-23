@@ -24,7 +24,7 @@ pub struct Note {
 
 impl OpenNovel {
     /// The block with a point of the window, and the place in its text.
-    fn text_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+    pub(super) fn text_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let layout = self.layout()?;
         let y = y + self.scroll;
         let block = layout.between(y, y + 1.0).next()?;
@@ -226,21 +226,5 @@ impl Reader {
     /// The link that the keyboard is on.
     pub fn link_in_focus(&self) -> Option<(usize, usize)> {
         self.novel()?.link
-    }
-
-    /// A bookmark on the sentence under the pointer.
-    pub(in crate::reading) fn mark_at(&mut self, at: Point, desk: &Desk<'_>) {
-        let (x, y) = self.point_of_text(at);
-        let spot = self.novel().and_then(|open| {
-            let (block, at) = open.text_at(x, y)?;
-            Some(Spot {
-                chapter: open.spot.chapter,
-                block,
-                at,
-            })
-        });
-        if let Some(spot) = spot {
-            self.add_novel_mark(spot, desk);
-        }
     }
 }

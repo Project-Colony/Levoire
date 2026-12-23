@@ -134,7 +134,7 @@ fn two_hundred_changes_of_size_leave_the_place_where_it_was() {
             size: 0.6 + dice.roll(20) as f32 / 10.0,
             line: LINES[dice.roll(LINES.len())],
             column: COLUMNS[dice.roll(COLUMNS.len())],
-            is_justified: dice.roll(2) == 0,
+            is_justified: Some(dice.roll(2) == 0),
             is_serif: dice.roll(2) == 0,
         };
         let layout = laid(&novel, 0, setting(80.0 + dice.roll(700) as f32, choice));

@@ -310,15 +310,16 @@ impl Reader {
         let Some(here) = self.here() else {
             return Task::none();
         };
+        let book = here.book;
         let Some(spot) = self.history.go(back, here) else {
             return Task::none();
         };
-        if spot.book == here.book
+        if spot.book == book
             && let Some(spot) = self.spot_of(spot.place.position)
         {
-            return self.return_novel(spot, desk);
+            return self.return_novel(spot, back, desk);
         }
-        if spot.book == here.book {
+        if spot.book == book {
             self.read_from_here();
             if let Stage::Open(open) = &mut self.stage {
                 open.chapters.go_to(spot.place.position);

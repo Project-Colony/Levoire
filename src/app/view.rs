@@ -113,11 +113,13 @@ fn notice_card<'a>(notice: &'a Notice, typo: &Typography) -> Element<'a, Message
     let is_bad = notice.is_bad;
     let words = text(&notice.words).size(typo.sz(13)).font(typo.regular);
     // Long words leave their place to the buttons.
-    let buttons = if notice.can_undo { 160.0 } else { 70.0 };
-    let words = container(words).max_width((620.0 - buttons) * typo.scale);
+    let button = notice.undo.map_or(0.0, |key| {
+        wording::width(t(key), typo.sz(12), typo.regular) + 34.0
+    });
+    let words = container(words).max_width((620.0 - 70.0) * typo.scale - button);
     let mut content = row![words].spacing(14).align_y(Center);
-    if notice.can_undo {
-        content = content.push(buttons::choice(typo, t("undo"), true, Message::Undo, 1.0));
+    if let Some(key) = notice.undo {
+        content = content.push(buttons::choice(typo, t(key), true, Message::Undo, 1.0));
     }
     content = content.push(buttons::glyph(
         typo,

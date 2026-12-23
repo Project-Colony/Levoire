@@ -5,7 +5,7 @@ use crate::library::{BookId, Place};
 /// How many are kept.
 const MOST: usize = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Spot {
     pub book: BookId,
     pub place: Place,

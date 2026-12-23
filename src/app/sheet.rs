@@ -250,7 +250,7 @@ impl Sheet {
                     &[("page", &words), ("note", &bookmark.note)],
                 );
             }
-            let action = SheetAction::At(bookmark.place);
+            let action = SheetAction::At(bookmark.place.clone());
             buttons::line(typo, &words, Message::Sheet(action))
                 .width(Fill)
                 .into()

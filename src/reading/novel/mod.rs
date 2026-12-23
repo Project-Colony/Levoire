@@ -9,6 +9,8 @@ mod find;
 mod fonts;
 mod layout;
 mod links;
+mod looking;
+mod marks;
 mod moving;
 mod panels;
 mod thread;
@@ -21,7 +23,7 @@ pub use thread::{is_on_a_name, mark_near};
 use super::{Desk, Message as Outer, Reader, Stage};
 use crate::epub::{Kind, Match, Novel, Spot};
 use crate::i18n::{t, t_with};
-use crate::library::{Command, NewMark, Place};
+use crate::library::{Bookmark, Command, NewMark, Place};
 use crate::picture::{self, PageError, PageSize};
 use crate::reader::{self, Position};
 use find::Find;
@@ -29,7 +31,9 @@ use iced::advanced::image::{Allocation, Handle};
 use iced::time::Instant;
 use iced::{Task, task};
 use layout::{Layout, Letters, Setting};
+use looking::{Look, LookedAt};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +70,9 @@ pub struct Choice {
     pub line: f32,
     /// How many letters a line has, more or less.
     pub column: f32,
-    pub is_justified: bool,
+    /// Without an answer, both sides are straight, but not with the font for
+    /// dyslexia: the holes between the words are what its readers want to avoid.
+    pub is_justified: Option<bool>,
     /// With the font of a book, or the one of the window.
     pub is_serif: bool,
 }
@@ -77,13 +83,18 @@ impl Default for Choice {
             size: 1.0,
             line: LINES[1],
             column: COLUMNS[1],
-            is_justified: true,
+            is_justified: None,
             is_serif: true,
         }
     }
 }
 
 impl Choice {
+    pub fn is_justified(&self) -> bool {
+        self.is_justified
+            .unwrap_or_else(|| !colony_ui::fonts::is_dyslexia_font())
+    }
+
     /// What a file by hand can hold is brought back to what makes sense.
     fn sound(self) -> Self {
         let near = |value: f32, known: &[f32], usual: f32| {
@@ -126,6 +137,8 @@ pub enum Message {
     /// A picture, or `None` when it cannot be read.
     Picture(String, Option<(Handle, Option<Allocation>)>),
     Found(String, Vec<Match>),
+    /// The bookmarks at their places in this edition.
+    Marks(Vec<Bookmark>),
 }
 
 /// A picture of the book, once it was asked for.
@@ -171,12 +184,15 @@ pub struct OpenNovel {
     landing: Option<f32>,
     pictures: HashMap<String, Picture>,
     find: Option<Find>,
+    /// Stops looking for the bookmarks that are not where they were.
+    marks: Option<task::Handle>,
     /// The link that the keyboard is on, by its block and its rank.
     link: Option<(usize, usize)>,
     /// The contents beside the line, with the one that the arrows are on.
     cursor: Option<usize>,
-    /// The place was reached without reading what is before it.
-    came_by_jump: bool,
+    /// The place reached is only looked at, and another one is kept.
+    look: Option<Look>,
+    looked_at: Option<LookedAt>,
     is_read: bool,
 }
 
@@ -186,7 +202,7 @@ impl OpenNovel {
         Self {
             id: OPENED.fetch_add(1, Ordering::Relaxed),
             fingerprint,
-            spot,
+            spot: novel.seen(spot),
             within: 0.0,
             scroll: 0.0,
             goal: Goal::Top,
@@ -197,9 +213,11 @@ impl OpenNovel {
             landing: None,
             pictures: HashMap::new(),
             find: None,
+            marks: None,
             link: None,
             cursor: None,
-            came_by_jump: false,
+            look: None,
+            looked_at: None,
             is_read: false,
             novel,
         }
@@ -210,7 +228,7 @@ impl OpenNovel {
     }
 
     fn is_last(&self) -> bool {
-        self.spot.chapter + 1 == self.novel.chapters.len()
+        self.novel.next_to(self.spot.chapter, true).is_none()
     }
 
     /// The share of the book that is read, for the line at the edge: the end once
@@ -252,38 +270,36 @@ impl Reader {
         self.novel_choice = choice.sound();
     }
 
-    /// The letters that follow the place to open, which find it in another
-    /// edition.
-    pub fn look_for(&mut self, around: Option<String>) {
-        self.around = around;
-    }
-
     pub(super) fn opened_novel(&mut self, novel: Arc<Novel>, desk: &Desk<'_>) -> Task<Outer> {
-        let Stage::Opening { at, left, .. } = self.stage else {
+        let Stage::Opening { at, left, .. } = &self.stage else {
             return Task::none();
         };
         let progress = &self.book.progress;
-        let is_saved = progress.is_under_way() && at == progress.start();
-        let around = if is_saved {
-            self.book.around.clone()
+        let is_saved = progress.is_under_way() && *at == progress.start();
+        let share = is_saved.then_some(progress.share);
+        let is_start = at.position == Position::default();
+        let (spot, is_found) = if is_start {
+            (novel.start(), true)
         } else {
-            self.around.take()
+            find(&novel, at, share)
         };
-        let share = if is_saved { progress.share } else { 0.0 };
-        let (spot, is_found) = match &around {
-            Some(around) => novel.find_around(at.position, around, share),
-            None => (novel.spot_at(at.position), true),
-        };
+        let left = left.as_ref().filter(|left| *left != at);
+        let left = left.map(|left| find(&novel, left, Some(progress.share)).0);
+        // Someone who starts the book over leaves the old place. A bookmark can be
+        // for a look.
+        let look = left.filter(|_| !is_start);
+        let look = look.map(|left| Look::away_from(left, progress.share));
         if !is_found {
             self.say(t("novel_place_lost").to_string(), None, desk.now);
         } else if self.is_whole() && self.is_new {
             self.present_novel(desk);
         }
-        let open = OpenNovel::new(novel, spot, self.book.fingerprint);
-        if let Some(left) = left.filter(|left| *left != at.position) {
+        let mut open = OpenNovel::new(novel, spot, self.book.fingerprint);
+        open.look = look;
+        if let Some(left) = left {
             self.history.leave(super::history::Spot {
                 book: self.book.id,
-                place: open.place(open.novel.spot_at(left)),
+                place: open.place(left),
             });
         }
         if open.novel.is_partial && self.is_whole() {
@@ -339,13 +355,9 @@ impl Reader {
             return Task::none();
         };
         let here = open.spot.chapter;
-        let last = open.novel.chapters.len() - 1;
-        let around = [Some(here), Some(here + 1), here.checked_sub(1)];
-        let around: Vec<usize> = around
-            .into_iter()
-            .flatten()
-            .filter(|c| *c <= last)
-            .collect();
+        let next = |forward| open.novel.next_to(here, forward);
+        let around = [Some(here), next(true), next(false)];
+        let around: Vec<usize> = around.into_iter().flatten().collect();
         open.layouts.retain(|chapter, _| around.contains(chapter));
         open.asked.retain(|chapter, _| around.contains(chapter));
         let mut tasks = Vec::new();
@@ -360,7 +372,13 @@ impl Reader {
             let (novel, id) = (open.novel.clone(), open.id);
             let work = reader::aside(move |is_wanted| {
                 let chapter = &novel.chapters[chapter];
-                let size_of = |file: &str| size_of(&novel, file);
+                // One ornament can come back a thousand times.
+                let known = RefCell::new(HashMap::new());
+                let size_of = |file: &str| {
+                    let mut known = known.borrow_mut();
+                    let size = known.entry(file.to_string());
+                    *size.or_insert_with(|| size_of(&novel, file))
+                };
                 layout::lay_out(chapter, setting, &size_of, is_wanted).map(Arc::new)
             });
             let (task, handle) = Task::perform(work, move |laid| {
@@ -395,6 +413,10 @@ impl Reader {
                 Task::none()
             }
             Message::Found(query, matches) => self.found(&query, matches, desk),
+            Message::Marks(marks) => {
+                self.marks_found(marks);
+                Task::none()
+            }
         }
     }
 
@@ -474,11 +496,24 @@ impl Reader {
     pub(super) fn is_novel_loading(&self) -> bool {
         self.novel().is_some_and(|open| {
             !open.asked.is_empty()
+                || open.marks.is_some()
                 || open
                     .pictures
                     .values()
                     .any(|picture| picture.drawn.is_none())
         })
+    }
+
+    #[cfg(test)]
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    /// What the button of the last words does.
+    #[cfg(test)]
+    pub fn offered_action(&self) -> Option<super::Action> {
+        let (_, action) = self.word.as_ref()?.button.as_ref()?;
+        Some(action.clone())
     }
 
     /// The words at the top of the window.
@@ -495,22 +530,21 @@ impl Reader {
         Some(open.novel.position(open.spot))
     }
 
-    /// Saves the place, with the letters that find it again.
+    /// Saves the place that is kept, with the letters that find it again.
     pub(super) fn save_novel(&self, desk: &Desk<'_>) {
         let Some(open) = self.novel() else {
             return;
         };
-        let share = open.share(self.page_height());
+        let (spot, share) = open.kept(self.page_height());
         let is_over = share >= 1.0;
         // The end that is only seen after a jump is not read.
         let is_read = open.is_read && !open.novel.is_partial;
         let share = if is_over && !is_read { 0.99 } else { share };
         (desk.send)(Command::SavePlace {
             book: self.book.id,
-            place: open.place(open.spot),
+            place: open.place(spot),
             share,
             is_read,
-            around: Some(open.novel.around(open.spot)),
         });
     }
 
@@ -526,7 +560,6 @@ impl Reader {
         let mark = NewMark {
             place: open.place(spot),
             note: String::new(),
-            around: Some(open.novel.around(spot)),
             sentence: open.novel.sentence_at(spot),
         };
         (desk.send)(Command::AddBookmark(self.book.id, mark));
@@ -614,7 +647,7 @@ impl Reader {
             Change::UsualSize => choice.size = 1.0,
             Change::Line => choice.line = next(choice.line, &LINES),
             Change::Column => choice.column = next(choice.column, &COLUMNS),
-            Change::Justified => choice.is_justified = !choice.is_justified,
+            Change::Justified => choice.is_justified = Some(!choice.is_justified()),
             Change::Serif => choice.is_serif = !choice.is_serif,
         }
         self.novel_choice = choice.sound();
@@ -627,13 +660,31 @@ impl Reader {
 
 impl OpenNovel {
     fn place(&self, spot: Spot) -> Place {
-        let file = &self.novel.chapters[spot.chapter].file;
-        let key = self.novel.archive.file_key(file);
-        Place {
-            position: self.novel.position(spot),
-            checksum: key.checksum,
-            size: Some(key.size),
+        place(&self.novel, spot)
+    }
+}
+
+/// A place to save, with all that finds it again.
+fn place(novel: &Novel, spot: Spot) -> Place {
+    let key = novel.archive.file_key(&novel.chapters[spot.chapter].file);
+    Place {
+        position: novel.position(spot),
+        checksum: key.checksum,
+        size: Some(key.size),
+        around: Some(novel.around(spot)),
+    }
+}
+
+/// Where a saved place is in this edition, and whether it was found by its
+/// letters. `share` is the one of the book before it, when it is known.
+fn find(novel: &Novel, place: &Place, share: Option<f64>) -> (Spot, bool) {
+    let there = novel.spot_at(place.position);
+    match &place.around {
+        Some(around) => {
+            let share = share.unwrap_or_else(|| novel.share(there));
+            novel.find_around(place.position, around, share)
         }
+        None => (there, true),
     }
 }
 

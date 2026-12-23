@@ -144,8 +144,6 @@ pub struct Book {
     /// How many letters a novel has.
     pub letters: Option<u64>,
     pub author: Option<String>,
-    /// The letters that follow the place, in a novel.
-    pub around: Option<String>,
     /// Why it cannot be read, when it cannot.
     pub problem: Option<BookError>,
     /// Its file is damaged, and lost some of its pages.
@@ -181,7 +179,7 @@ pub struct Twin {
 }
 
 /// What the reader did with a book. The default is a book never opened.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Progress {
     pub place: Place,
     /// The share of the book before the position, 1 at the end.
@@ -201,12 +199,14 @@ pub struct Progress {
 }
 
 /// A saved position, with what finds it again in another version of the file.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Place {
     pub position: Position,
     /// [`crate::archive::Archive::page_mark`] of the page.
     pub checksum: Option<u32>,
     pub size: Option<u64>,
+    /// The letters that follow it, in a novel.
+    pub around: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,9 +216,7 @@ pub struct Bookmark {
     /// Can be empty.
     pub note: String,
     pub created: i64,
-    /// The letters that follow the place, in a novel.
-    pub around: Option<String>,
-    /// Its sentence there. Empty in a comic.
+    /// Its sentence, in a novel. Empty in a comic.
     pub sentence: String,
 }
 
@@ -227,7 +225,6 @@ pub struct Bookmark {
 pub struct NewMark {
     pub place: Place,
     pub note: String,
-    pub around: Option<String>,
     pub sentence: String,
 }
 
@@ -236,7 +233,6 @@ impl From<Bookmark> for NewMark {
         Self {
             place: mark.place,
             note: mark.note,
-            around: mark.around,
             sentence: mark.sentence,
         }
     }
@@ -279,7 +275,7 @@ impl Progress {
         if self.share >= 1.0 {
             Place::default()
         } else {
-            self.place
+            self.place.clone()
         }
     }
 }
@@ -470,7 +466,6 @@ pub mod tests {
             is_marked: false,
             finished_on: None,
             is_shifted: false,
-            around: None,
             progress: Progress::default(),
         }
     }
@@ -706,9 +701,10 @@ pub mod tests {
             },
             checksum: Some(3),
             size: Some(9),
+            around: Some("Le vent".into()),
         };
         let mut progress = Progress {
-            place,
+            place: place.clone(),
             share: 0.8,
             finished: true,
             opened: Some(1),

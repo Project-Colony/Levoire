@@ -53,7 +53,7 @@ impl Setting {
             height: height.round().max(1.0),
             size,
             line: choice.line,
-            is_justified: choice.is_justified,
+            is_justified: choice.is_justified(),
             face,
             link: super::draw::link_color(),
             fonts: system.version(),
