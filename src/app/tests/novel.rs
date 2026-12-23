@@ -296,6 +296,31 @@ fn a_look_elsewhere_does_not_lose_the_place() {
     }
 }
 
+/// The card of a book on the shelves opens it at a bookmark, which can be for a
+/// look too.
+#[test]
+fn a_bookmark_opened_from_the_shelves_keeps_the_place() {
+    let mut bench = far_in_a_novel();
+    let before = (bench.position(), words(&bench));
+    bench.key(Named::Home);
+    bench.settle();
+    bench.strike("d", Modifiers::COMMAND);
+    bench.close_the_book();
+    let mark = bench.marks("Le Retour.epub").remove(0);
+    let open = SheetAction::At(mark.place.clone());
+    bench.act_on("Le Retour.epub", open.clone());
+    assert_eq!(bench.position(), mark.place.position);
+    let mut bench = bench.restart();
+    bench.settle();
+    bench.act_on("Le Retour.epub", SheetAction::Open);
+    assert_eq!((bench.position(), words(&bench)), before);
+
+    bench.act_on("Le Retour.epub", open);
+    bench.key(Named::Backspace);
+    bench.settle();
+    assert_eq!(bench.position(), before.0, "one step back");
+}
+
 #[test]
 fn the_place_goes_where_the_reader_goes_on() {
     let mut bench = far_in_a_novel();

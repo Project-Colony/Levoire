@@ -277,7 +277,7 @@ impl Reader {
         let progress = &self.book.progress;
         let is_saved = progress.is_under_way() && *at == progress.start();
         let share = is_saved.then_some(progress.share);
-        let is_start = at.position == Position::default();
+        let is_start = *at == Place::default();
         let (spot, is_found) = if is_start {
             (novel.start(), true)
         } else {
@@ -286,7 +286,7 @@ impl Reader {
         let left = left.as_ref().filter(|left| *left != at);
         let left = left.map(|left| find(&novel, left, Some(progress.share)).0);
         // Someone who starts the book over leaves the old place. A bookmark can be
-        // for a look.
+        // for a look, also one on the first line.
         let look = left.filter(|_| !is_start);
         let look = look.map(|left| Look::away_from(left, progress.share));
         if !is_found {
