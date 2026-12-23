@@ -1232,6 +1232,7 @@ impl Reader {
                     std::mem::discriminant(open) == std::mem::discriminant(&panel)
                 });
                 self.panel = (!same).then_some(panel);
+                self.thread_moved(desk.now);
                 match self.panel {
                     Some(Panel::GoTo(_)) => operation::focus(FIELD),
                     _ => Task::none(),

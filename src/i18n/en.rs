@@ -543,7 +543,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_covers", "Covers"),
     (
         "preferences_covers_desc",
-        "Small pictures kept in the cache folder. They are made again from the books.",
+        "Small pictures of the books and of the pages you read, kept in the cache folder. They are made again from the files.",
     ),
     ("preferences_covers_clear", "Clear the covers"),
     ("preferences_cat_shortcuts", "Shortcuts"),

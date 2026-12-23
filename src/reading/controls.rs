@@ -91,20 +91,24 @@ pub fn view<'a>(
     }
     if let Some(panel) = &reader.panel {
         messages = messages.push(self::panel(reader, panel, &typo));
-    } else if reader.is_past_end() {
-        // Page by page, what comes next has a page of its own.
-        let words = offer(reader, library, true, true, &typo);
-        layers = layers.push(container(words).center(Fill).padding(24));
-    } else if let Some(proposal) = &reader.proposal {
-        messages = messages.push(self::proposal(reader, library, proposal, &typo));
-    } else if let Some(forward) = reader.offer {
-        // A strip leaves a space at its end: the offer is written there, unless
-        // the controls hide it.
-        let is_in_space = forward && is_strip && shown == 0.0;
-        if is_in_space {
-            margin = reader.size.height / 12.0;
+    } else {
+        if let Some(proposal) = &reader.proposal {
+            messages = messages.push(self::proposal(reader, library, proposal, &typo));
         }
-        messages = messages.push(offer(reader, library, forward, is_in_space, &typo));
+        if reader.is_past_end() {
+            // Page by page, what comes next has a page of its own.
+            let words = offer(reader, library, true, true, &typo);
+            layers = layers.push(container(words).center(Fill).padding(24));
+        } else if let Some(forward) = reader.offer {
+            // A strip leaves a space at its end: the offer is written there,
+            // unless something else takes it.
+            let is_free = shown == 0.0 && reader.proposal.is_none();
+            let is_in_space = forward && is_strip && is_free;
+            if is_in_space {
+                margin = reader.size.height / 12.0;
+            }
+            messages = messages.push(offer(reader, library, forward, is_in_space, &typo));
+        }
     }
     layers
         .push(at_the_bottom(messages.into(), margin))

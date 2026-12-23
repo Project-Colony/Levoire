@@ -194,9 +194,28 @@ impl PageView<'_> {
                 self.small_pictures(renderer, chapter, reading, &rail);
             });
         }
+        let under = reader.pointer.and_then(|at| share(reader, at));
+        let pointed = dragged.or(under).filter(|_| reader.wide.is_there());
         renderer.with_layer(bounds, |renderer| {
             self.progress(renderer, reading, &rail, dragged);
-            self.marks(renderer, chapter.filter(|_| !is_entering), reading, &rail);
+            let own = chapter.filter(|_| !is_entering);
+            self.marks(renderer, own, reading, &rail);
+            if let Some(chapter) = own
+                && rail.wide >= 1.0
+                && rail.is_upright
+            {
+                // The words about the place under the pointer take their room.
+                let half = if dragged.is_some() {
+                    PREVIEW.height / 2.0 + 40.0
+                } else {
+                    self.typo.sz(12) * 1.3 + 8.0
+                };
+                let taken = pointed.map(|share| {
+                    let middle = bounds.y + share as f32 * bounds.height;
+                    (middle - half, middle + half)
+                });
+                self.names_of_parts(renderer, &chapter.parts, reading, &rail, taken);
+            }
             if reader.is_secret() {
                 // Nothing of this reading is kept.
                 let corner = Point::new(bounds.x + bounds.width - 30.0, bounds.y + 18.0);
@@ -209,8 +228,6 @@ impl PageView<'_> {
                 );
             }
         });
-        let under = reader.pointer.and_then(|at| share(reader, at));
-        let pointed = dragged.or(under).filter(|_| reader.wide.is_there());
         if let (Some(share), Some(chapter)) = (pointed, chapter) {
             self.destination(
                 renderer,
@@ -287,9 +304,6 @@ impl PageView<'_> {
             let color = if rail.wide > 0.5 { WORDS } else { NIGHT };
             renderer.fill_quad(plain(bar), color);
         }
-        if rail.wide >= 1.0 && rail.is_upright {
-            self.names_of_parts(renderer, parts, reading, rail);
-        }
         if chapter.is_none() {
             // They are those of the chapter that is still at the top.
             return;
@@ -324,6 +338,7 @@ impl PageView<'_> {
         parts: &[(usize, String)],
         reading: &Reading,
         rail: &Rail,
+        taken: Option<(f32, f32)>,
     ) {
         let size = self.typo.sz(11);
         let line = size * 1.3 + 6.0;
@@ -336,7 +351,8 @@ impl PageView<'_> {
             });
             let top = rail.bounds.y + share as f32 * rail.bounds.height;
             let top = top.min(rail.bounds.y + rail.bounds.height - line);
-            if top < free || room < 40.0 {
+            let is_taken = taken.is_some_and(|(from, to)| top + line > from && top < to);
+            if top < free || room < 40.0 || is_taken {
                 continue;
             }
             free = top + line + 2.0;

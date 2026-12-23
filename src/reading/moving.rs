@@ -511,6 +511,10 @@ impl Reader {
         if self.loupe.is_some() {
             return self.follow_loupe(y / NOTCH);
         }
+        if self.is_held() {
+            // One thing moves the page at a time.
+            self.stop_running();
+        }
         if self.is_steady() {
             return if y == 0.0 {
                 Task::none()

@@ -43,10 +43,29 @@ progress.
   them.
 - It shows one page at a time, or one long strip for manhwa. The mode is
   guessed from the pages of each book, and your correction is kept for the
-  series, which is a folder. The strip goes on into the next chapter, and the
-  space bar stops between two drawings. Page by page, the end of a chapter
-  offers the next one, and only a new press of the key opens it. There is also
-  right to left, zoom, full width and full screen.
+  series, which is a folder. There is also right to left, zoom, full width and
+  full screen.
+- Chapters follow each other, up and down. Between two of them, a line says
+  which one comes next, and which one is missing or damaged: "Chapter 14. 13 is
+  not in the folder." A chapter is read once its last line was on the screen,
+  however fast you went. Jumping to the end does not count.
+- The space bar goes on by a screen and stops between two drawings. When a
+  drawing is taller than the window, two ticks show where the last screen ended.
+  Shift and the space bar go back by the same steps. Held down, the key glides
+  until you let go. `A` scrolls by itself, the wheel sets the speed, and the
+  screen stays on meanwhile, on Linux desktops that have the
+  `org.freedesktop.ScreenSaver` service.
+- The thin line at the edge widens under the pointer into small pictures of the
+  whole chapter, with your bookmarks and the names of its parts. Backspace and
+  the back button of the mouse return to where you were before a jump, also in
+  another chapter.
+- Page by page, `T` puts two pages side by side in a wide window, with the cover
+  and the double pages alone, and `P` shifts the pairs. `M` cuts the empty
+  margins. `Z`, held down, shows what is under the pointer twice as large.
+- An image that comes back in three chapters or more, such as the notice of a
+  team, can be skipped in the whole series. Levoire asks once, at the end of a
+  chapter. The files do not change, and a line stays where the image was. Any
+  page can become the cover of its series.
 - Your place is saved 2 seconds after you stop, and when you leave. It follows a
   file that you rename, move, edit or pack in another format: the page is found by
   its contents. Two copies of one file are one book, with one place.
@@ -167,10 +186,10 @@ network code and connects to no server.
 | Data | Stored or sent | Where, and why |
 |---|---|---|
 | Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
-| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
+| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes, small pictures of the covers you chose and of the images you skip. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
 | A book you forget | deleted when Levoire closes | its line in the library, its bookmarks and its cover. The copies made before still have them |
 | A CBR or CB7 you open | on this computer, while it is open | its pages go to a file without a name in the cache folder, which the system deletes when the book or the program closes |
-| The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book. Preferences, Library clears them |
+| The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book, and one with all the pages of each of the last 200 chapters you read. Preferences, Library clears them |
 | Log | stored on this computer | `levoire.log` in the data folder: the version, how many books each search found, then warnings and errors from the program and its graphics libraries. They can hold the paths of your folders and books, and the names of the pages inside. Each launch starts the file over |
 
 | Platform | Config folder | Data folder | Cache folder |

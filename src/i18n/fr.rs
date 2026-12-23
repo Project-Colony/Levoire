@@ -563,7 +563,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_covers", "Couvertures"),
     (
         "preferences_covers_desc",
-        "De petites images gardées dans le dossier de cache. Elles sont refaites à partir des livres.",
+        "De petites images des livres et des pages lues, gardées dans le dossier de cache. Elles sont refaites à partir des fichiers.",
     ),
     ("preferences_covers_clear", "Effacer les couvertures"),
     ("preferences_cat_shortcuts", "Raccourcis"),
@@ -609,7 +609,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("key_space", "Espace"),
     (
         "keys_step",
-        "Avancer d’un écran, en s’arrêtant entre deux dessins. Avec Maj, reculer. Dans une bande, glisser tant qu’elle est maintenue.",
+        "Avancer d’un écran, en s’arrêtant entre deux dessins. Avec Maj, reculer. Dans une bande, glisser tant que la touche est maintenue.",
     ),
     ("keys_screen", "Reculer ou avancer d’un écran"),
     ("key_left_right", "Gauche et droite"),
@@ -617,7 +617,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("key_up_down", "Haut et bas"),
     (
         "keys_line",
-        "Se déplacer un peu, ou glisser tant qu’elle est maintenue",
+        "Se déplacer un peu, ou glisser tant que la touche est maintenue",
     ),
     ("key_home_end", "Début et Fin"),
     ("keys_ends", "Aller au début ou à la fin"),
