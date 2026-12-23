@@ -77,6 +77,7 @@ fn facts() -> Facts {
         title: Some("Le départ".into()),
         number: Some("4.5".into()),
         volume: None,
+        is_partial: false,
         cover: true,
         colour: Some([200, 0, 7]),
     }
@@ -648,15 +649,23 @@ fn a_place_and_its_bookmarks_follow_an_edited_file() {
     assert_eq!(known[3], (103, Some(size)), "the dimensions follow too");
     assert_eq!(known[5], (104, None), "one of another file was not kept");
 
-    // The page being read is gone, then so are most of them.
+    // The page being read is gone, then so are most of them. They can come
+    // back.
+    let pages = |store: &Store| {
+        let marks = store.bookmarks(id).unwrap();
+        let marks = marks.iter().map(|mark| mark.place.position.page);
+        (
+            book(store, id).progress.place.position.page,
+            marks.collect::<Vec<_>>(),
+        )
+    };
     edit(&mut store, 6, &[9, 1, 2, 7, 4]);
-    assert_eq!(book(&store, id).progress.place.position.page, 3);
+    assert_eq!(pages(&store), (3, vec![1, 4]));
     edit(&mut store, 7, &[9, 1]);
-    let progress = book(&store, id).progress;
-    assert_eq!(
-        (progress.place.position.page, progress.moved_from),
-        (1, Some(2))
-    );
+    assert_eq!(pages(&store), (3, vec![1, 4]));
+    edit(&mut store, 8, &[1, 2, 3, 4]);
+    assert_eq!(pages(&store), (2, vec![0, 3]));
+    assert_eq!(book(&store, id).progress.moved_from, Some(2));
     store.save_place(id, at(1, 1), 0.5).unwrap();
     assert_eq!(book(&store, id).progress.moved_from, None);
 }

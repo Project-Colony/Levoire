@@ -190,8 +190,10 @@ fn name_of(folder: &Path) -> String {
 /// the books that are on their own.
 fn families(folder: &Path, entries: Vec<Entry>) -> Vec<Group> {
     let mut families: HashMap<String, (Vec<Family>, Vec<Entry>)> = HashMap::new();
-    for entry in entries {
-        let family = numbering::family(&file_stem(&entry.stored.path));
+    let stems = entries.iter().map(|entry| file_stem(&entry.stored.path));
+    let stems: Vec<String> = stems.collect();
+    let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
+    for (entry, family) in entries.into_iter().zip(numbering::families(&stems)) {
         let (names, entries) = families.entry(family.key.clone()).or_default();
         names.push(family);
         entries.push(entry);
@@ -311,6 +313,7 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
 
     Book {
         id: stored.id,
+        fingerprint: stored.fingerprint,
         title: facts
             .as_ref()
             .and_then(|facts| facts.title.clone())
@@ -318,6 +321,7 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
         path: file,
         number: declared.or(number),
         colour: facts.as_ref().and_then(|facts| facts.colour),
+        is_partial: facts.as_ref().is_some_and(|facts| facts.is_partial),
         pages: facts.map(|facts| facts.pages),
         problem,
         presence,

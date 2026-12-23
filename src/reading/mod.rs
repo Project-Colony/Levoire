@@ -41,6 +41,9 @@ const SAVE_WHILE_MOVING: Duration = Duration::from_secs(5);
 /// How long a word about what was done stays, and one with a button.
 const WORD_STAYS: Duration = Duration::from_secs(4);
 const BUTTON_STAYS: Duration = Duration::from_secs(9);
+/// How much of a damaged file is read at the last page that is left: it is not
+/// finished, whatever the reader does.
+const END_OF_WHAT_IS_LEFT: f64 = 0.99;
 /// A press of an arrow, as a share of the window.
 const ARROW: f32 = 0.12;
 /// The field of the panels, to give it the focus.
@@ -188,6 +191,8 @@ pub struct Reader {
 struct Word {
     text: String,
     button: Option<(&'static str, Action)>,
+    /// It takes longer to read.
+    is_long: bool,
     since: Instant,
 }
 
@@ -198,6 +203,8 @@ enum Stage {
         at: Place,
         /// The place left for that one, to return to.
         left: Option<Position>,
+        /// Stops unpacking the file when another book is opened.
+        _file: task::Handle,
     },
     Open(Box<Open>),
     Failed(BookError),
@@ -222,7 +229,11 @@ struct Chapter {
 /// The chapter on one side.
 enum Neighbour {
     Unknown,
-    Opening(BookId),
+    Opening {
+        book: BookId,
+        /// Stops unpacking the file when it is dropped.
+        _file: task::Handle,
+    },
     Open(Box<Chapter>),
     /// There is none, or it cannot be read.
     None,
@@ -251,6 +262,7 @@ impl Reader {
         now: Instant,
     ) -> (Self, Task<Message>) {
         let left = at.is_some() && book.progress.is_under_way();
+        let (task, file) = open_file(&book, choice.mode, Message::Opened);
         let reader = Self {
             choice,
             guess: None,
@@ -261,6 +273,7 @@ impl Reader {
                 since: now,
                 at: at.unwrap_or_else(|| book.progress.start()),
                 left: left.then_some(book.progress.place.position),
+                _file: file,
             },
             whole: Fade::new(false, OPENING),
             size: Size::ZERO,
@@ -284,7 +297,6 @@ impl Reader {
             noting: false,
             book,
         };
-        let task = open_file(&reader.book, choice.mode, Message::Opened);
         (reader, task)
     }
 
@@ -325,6 +337,17 @@ impl Reader {
         matches!(self.stage, Stage::Failed(_))
     }
 
+    /// Whether the file has other contents than when it was opened.
+    pub fn is_outdated(&self, library: &Library) -> bool {
+        let Stage::Open(open) = &self.stage else {
+            return false;
+        };
+        let opened = &open.current.book;
+        library
+            .find(opened.id)
+            .is_some_and(|(series, index)| series.books[index].fingerprint != opened.fingerprint)
+    }
+
     /// Whether a page in the window is still to come.
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
@@ -356,7 +379,8 @@ impl Reader {
 
     /// Fills the window, or goes back beside the shelves.
     pub fn set_whole(&mut self, whole: bool, desk: &Desk<'_>) {
-        if !whole && self.is_whole() {
+        let was_whole = self.is_whole();
+        if !whole && was_whole {
             self.save(desk);
             self.panel = None;
             self.offer = None;
@@ -370,6 +394,9 @@ impl Reader {
             self.touch(desk.now);
             self.pointer_moved = desk.now;
             self.say_what_moved(desk.now);
+            if !was_whole {
+                self.say_what_is_missing(desk.now);
+            }
         }
     }
 
@@ -581,6 +608,7 @@ impl Reader {
         self.word = Some(Word {
             text,
             button,
+            is_long: false,
             since: now,
         });
     }
@@ -978,7 +1006,7 @@ impl Reader {
 
 impl Word {
     fn stays(&self) -> Duration {
-        if self.button.is_some() {
+        if self.button.is_some() || self.is_long {
             BUTTON_STAYS
         } else {
             WORD_STAYS
@@ -1059,15 +1087,18 @@ impl Neighbour {
     }
 }
 
+/// Dropping the handle stops the opening.
 fn open_file(
     book: &Book,
     mode: Option<Mode>,
     message: impl Fn(BookId, Result<OpenBook, BookError>) -> Message + Send + 'static,
-) -> Task<Message> {
+) -> (Task<Message>, task::Handle) {
     let id = book.id;
-    Task::perform(reader::open(book.path.clone(), mode), move |opened| {
+    let opening = Task::perform(reader::open(book.path.clone(), mode), move |opened| {
         message(id, opened)
-    })
+    });
+    let (opening, handle) = opening.abortable();
+    (opening, handle.abort_on_drop())
 }
 
 fn set_view(reading: &mut Reading, view: Size, scale: f32, strip_zoom: Option<f64>) {
@@ -1080,17 +1111,41 @@ fn set_view(reading: &mut Reading, view: Size, scale: f32, strip_zoom: Option<f6
 }
 
 fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
+    let most = if chapter.archive.is_partial() {
+        END_OF_WHAT_IS_LEFT
+    } else {
+        1.0
+    };
     (desk.send)(Command::SavePlace {
         book: chapter.book.id,
         place: chapter.place(reading.position()),
-        share: reading.progress(),
+        share: reading.progress().min(most),
     });
 }
 
+/// At the end of a chapter: "Chapter 13: read", unless its file lost the real
+/// end.
+fn words_at_end(chapter: &Chapter, is_read: bool) -> String {
+    let key = if chapter.archive.is_partial() {
+        "reading_chapter_damaged"
+    } else if is_read {
+        "reading_chapter_read"
+    } else {
+        "reading_chapter_end"
+    };
+    t_with(key, &[("chapter", &wording::name(&chapter.book))])
+}
+
 /// "Chapter 14. Chapter 13 cannot be read." `is_alone` is for a book without a
-/// series.
-fn words_about_next(next: Option<&Book>, left_out: Option<&Book>, is_alone: bool) -> String {
+/// series. After a damaged chapter that nothing follows, there is no end to
+/// speak of.
+fn words_about_next(
+    chapter: &Chapter,
+    (next, left_out): (Option<&Book>, Option<&Book>),
+    is_alone: bool,
+) -> String {
     match (next, left_out) {
+        (None, None) if chapter.archive.is_partial() => String::new(),
         (Some(next), Some(left_out)) => t_with(
             "reading_next_after_gap",
             &[

@@ -173,6 +173,7 @@ fn a_cut_tar_archive_keeps_what_comes_before_the_cut() {
     assert_eq!(names(&archive), ["1.png", "2.png"]);
     assert_eq!(archive.page(0).unwrap(), [1; 5_000]);
     assert_eq!(archive.page(1), Err(PageError::Damaged));
+    assert!(archive.is_partial() && !open_bytes(&bytes).unwrap().is_partial());
 }
 
 #[test]
@@ -201,10 +202,32 @@ fn a_rar_archive_is_unpacked_whatever_its_name() {
     assert_eq!(archive.page(1).unwrap(), vec![7; 200_000]);
     assert_eq!(archive.info().title.as_deref(), Some("T"));
 
+    assert!(!archive.is_partial());
+
     let half = open_bytes(&bytes[..100_000]).unwrap();
     assert_eq!(names(&half), ["Ch 1/10.png"], "cut in its first page");
+    assert!(half.is_partial());
     let end = open_bytes(&bytes[..bytes.len() - 60]).unwrap();
     assert_eq!(end.page(1).unwrap(), vec![7; 200_000]);
+}
+
+/// One byte is enough to lose all the pages that follow.
+#[test]
+fn a_rar_archive_with_a_broken_header_says_that_pages_are_missing() {
+    if !unpack::is_possible() {
+        return;
+    }
+    let names: Vec<String> = (1..=8).map(|number| format!("{number:03}.png")).collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), name.as_bytes()))
+        .collect();
+    let mut bytes = rar(&files);
+    let third = bytes.windows(7).position(|name| name == b"003.png");
+    bytes[third.unwrap()] ^= 0xff;
+    let archive = open_bytes(&bytes).unwrap();
+    assert!(archive.page_count() < 8);
+    assert!(archive.is_partial());
 }
 
 /// In a text of the format mtree, bsdtar would find the names of other files

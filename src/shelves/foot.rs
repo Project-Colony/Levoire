@@ -30,7 +30,12 @@ pub enum Sample {
     Read,
     Unread,
     New,
+    /// With a bookmark.
+    Marked,
     Gone,
+    /// The place of a number that is absent.
+    Absent,
+    Damaged,
 }
 
 #[derive(Debug, Clone)]
@@ -72,24 +77,37 @@ pub fn foot(
 
     // What is not on the shelves needs no explanation.
     let is_there = |is_so: fn(&Book) -> bool| {
-        let mut series = library.series.iter().filter(|series| !series.is_alone());
-        series.any(|series| series.books.iter().any(is_so))
+        let mut books = library.series.iter().flat_map(|series| &series.books);
+        books.any(is_so)
     };
-    let new = is_there(|book| book.is_new).then_some((Sample::New, "legend_new"));
-    let gone = is_there(|book| book.presence == Presence::Missing);
-    let gone = gone.then_some((Sample::Gone, "legend_gone"));
+    let is_gone = |book: &Book| book.presence == Presence::Missing;
     let samples = [
-        Some((Sample::Read, "legend_read")),
-        Some((Sample::Unread, "legend_unread")),
-        new,
-        gone,
+        (true, Sample::Read, "legend_read"),
+        (true, Sample::Unread, "legend_unread"),
+        (is_there(|book| book.is_new), Sample::New, "legend_new"),
+        (
+            is_there(|book| book.is_marked),
+            Sample::Marked,
+            "legend_marked",
+        ),
+        (is_there(is_gone), Sample::Gone, "legend_gone"),
+        (
+            library.series.iter().any(|series| !series.gaps.is_empty()),
+            Sample::Absent,
+            "legend_absent",
+        ),
+        (
+            is_there(Book::is_damaged),
+            Sample::Damaged,
+            "legend_damaged",
+        ),
     ];
-    let samples = samples.into_iter().flatten();
+    let samples = samples.into_iter().filter(|(is_there, ..)| *is_there);
 
     let mut x = left;
     for (kind, words) in [(Kind::Words, t("legend"))]
         .into_iter()
-        .chain(samples.map(|(sample, words)| (Kind::Sample(sample), t(words))))
+        .chain(samples.map(|(_, sample, words)| (Kind::Sample(sample), t(words))))
         .chain([
             (Kind::AddFolder, t("foot_add_folder")),
             (Kind::OpenFile, t("action_pick_file")),

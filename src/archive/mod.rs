@@ -122,6 +122,8 @@ struct Contents {
     info: Option<Entry>,
     /// The archive's own list of files. A cut archive has none.
     index: Option<Arc<ZipArchiveMetadata>>,
+    /// The archive is damaged or was cut, and only these pages came out of it.
+    is_partial: bool,
 }
 
 #[derive(Debug)]
@@ -171,6 +173,12 @@ fn is_one_of(extension: &str, list: &[&str]) -> bool {
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self, BookError> {
+        Self::open_while(path, &|| true)
+    }
+
+    /// Unpacking a large archive takes a while: it stops once `is_wanted` says
+    /// no.
+    pub fn open_while(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
         // Asked before opening: opening a named pipe would wait forever.
         let metadata = fs::metadata(path)?;
         if metadata.is_dir() {
@@ -197,14 +205,15 @@ impl Archive {
                 Self::new(Some(file), contents)
             }
             Container::Packed => {
-                let unpacked = unpack::unpack(&opened)?;
+                let unpacked = unpack::unpack(&opened, is_wanted)?;
                 let file = SharedFile::new(unpacked.file)?;
-                let contents = stored::list(&file)?;
-                // What came out before a cut can still be read.
-                if contents.pages.is_empty()
-                    && let Some(problem) = unpacked.problem
-                {
-                    return Err(problem);
+                let mut contents = stored::list(&file)?;
+                if let Some(problem) = unpacked.problem {
+                    if contents.pages.is_empty() {
+                        return Err(problem);
+                    }
+                    // What came out before the damage can still be read.
+                    contents.is_partial = true;
                 }
                 Self::new(Some(file), contents)
             }
@@ -235,6 +244,11 @@ impl Archive {
 
     pub fn page_count(&self) -> usize {
         self.contents.pages.len()
+    }
+
+    /// Whether the file is damaged and lost pages, besides those that are here.
+    pub fn is_partial(&self) -> bool {
+        self.contents.is_partial
     }
 
     /// The name of a page inside the archive, for a message or the log.
@@ -483,6 +497,7 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
             Err(_) => false,
         };
         if !is_readable {
+            contents.is_partial = true;
             reader.seek(SeekFrom::Start(start + 1))?;
             if !find_header(&mut reader, MAX_SEARCH.saturating_sub(searched))? {
                 break;

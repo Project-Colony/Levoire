@@ -245,7 +245,7 @@ impl Store {
         self.db
             .prepare_cached(&format!(
                 "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, page_size = ?5,
-                    progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
+                    page_name = NULL, progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
                     finished_at = coalesce(finished_at, CASE WHEN ?6 >= 1 THEN ?8 END),
                     finished = finished OR ?6 >= 1 WHERE {TWINS}"
             ))?
@@ -270,6 +270,7 @@ impl Store {
             change
                 .prepare_cached(&format!(
                     "UPDATE books SET page = ?2, offset = ?3, page_checksum = ?4, page_size = ?5,
+                        page_name = CASE WHEN page = ?2 THEN page_name END,
                         progress = ?6, finished = ?7, opened = ?8, put_back = ?9,
                         finished_at = ?10, moved_from = ?11 WHERE {TWINS}"
                 ))?
@@ -418,8 +419,8 @@ fn insert(db: &Connection, found: &Found) -> rusqlite::Result<()> {
 
 /// A book that was never opened gets what the reader did with a copy of it.
 fn follow_twin(db: &Connection, id: BookId) -> rusqlite::Result<()> {
-    const SHARED: &str = "page, offset, page_checksum, page_size, progress, finished, opened,
-        put_back, finished_at, moved_from";
+    const SHARED: &str = "page, offset, page_checksum, page_size, page_name, progress,
+        finished, opened, put_back, finished_at, moved_from";
     db.prepare_cached(&format!(
         "UPDATE books SET ({SHARED}) = (
                 SELECT {SHARED} FROM books
@@ -439,7 +440,7 @@ const SELECT_BOOK: &str = "SELECT id, path, size, fingerprint, missing, added,
     finished_at, moved_from, pages_key,
     EXISTS (SELECT 1 FROM pages WHERE book = books.id),
     EXISTS (SELECT 1 FROM bookmarks WHERE book = books.id),
-    date(finished_at / 1000, 'unixepoch', 'localtime') FROM books";
+    date(finished_at / 1000, 'unixepoch', 'localtime'), is_partial FROM books";
 
 fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
     let facts = match (row.get(6)?, row.get::<_, Option<String>>(7)?) {
@@ -450,6 +451,7 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
             title: row.get(8)?,
             number: row.get(9)?,
             volume: row.get(10)?,
+            is_partial: row.get(27)?,
             cover: row.get(11)?,
             colour: row.get::<_, Option<u32>>(12)?.map(|colour| {
                 let [_, red, green, blue] = colour.to_be_bytes();

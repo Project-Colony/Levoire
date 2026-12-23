@@ -21,9 +21,12 @@ pub fn list(file: &SharedFile) -> Result<Contents, BookError> {
             }
             Err(error) => {
                 tracing::warn!("the archive stops early: {error}");
+                contents.is_partial = true;
                 break;
             }
         };
+        let end = entry.raw_file_position().saturating_add(entry.size());
+        contents.is_partial |= end > file.length();
         // A link or a device is not a page, whatever its name.
         if !entry.header().entry_type().is_file() {
             continue;

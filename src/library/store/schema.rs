@@ -79,4 +79,11 @@ pub const MIGRATIONS: &[&str] = &[
     -- RAR, 7-Zip and TAR archives with the name of a CBZ can be read now.
     UPDATE books SET pages = NULL, problem = NULL WHERE problem IN ('disguised', 'damaged');
 ",
+    "
+    -- The name of the page of a place, while the file does not have this page.
+    ALTER TABLE books ADD COLUMN page_name TEXT;
+    ALTER TABLE bookmarks ADD COLUMN page_name TEXT;
+    -- The file is damaged, and only a part of its pages could be read.
+    ALTER TABLE books ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0;
+",
 ];

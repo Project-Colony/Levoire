@@ -50,8 +50,21 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("state_new", "Nouveau, pas encore lu"),
     ("state_read_on", "Lu, fini le {day}"),
+    ("state_begun", "Commencé"),
     ("state_read_all", "Tous lus"),
     ("state_unread_all", "Aucun lu pour l’instant"),
+    ("volume_new", "{count} nouveaux"),
+    ("volume_new_one", "{count} nouveau"),
+    ("volume_begun", "{count} commencés"),
+    ("volume_begun_one", "{count} commencé"),
+    ("volume_marked", "{count} avec un marque-page"),
+    ("volume_marked_one", "{count} avec un marque-page"),
+    ("volume_gone", "{count} fichiers disparus"),
+    ("volume_gone_one", "{count} fichier disparu"),
+    ("volume_absent", "{count} numéros absents"),
+    ("volume_absent_one", "{count} numéro absent"),
+    ("volume_damaged", "{count} fichiers abîmés"),
+    ("volume_damaged_one", "{count} fichier abîmé"),
     ("date", "{day} {month} {year}"),
     (
         "months",
@@ -70,7 +83,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("legend_read", "déjà lu"),
     ("legend_unread", "pas encore lu"),
     ("legend_new", "vient d’arriver"),
+    ("legend_marked", "avec un marque-page"),
     ("legend_gone", "fichier disparu"),
+    ("legend_absent", "numéro absent"),
+    ("legend_damaged", "fichier abîmé"),
     (
         "examining",
         "Encore {count} livres à ouvrir pour leur couverture",
@@ -133,6 +149,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("found_nothing", "Rien de nouveau."),
     ("found_new", "{count} nouveaux livres."),
     ("found_new_one", "{count} nouveau livre."),
+    ("found_gone", "{count} fichiers ont disparu."),
+    ("found_gone_one", "{count} fichier a disparu."),
     (
         "covers_cleared",
         "Les couvertures sont en train d’être refaites.",
@@ -218,6 +236,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("reading_right_to_left", "Lecture de droite à gauche"),
     ("reading_chapter_read", "{chapter}\u{a0}: lu"),
     ("reading_chapter_end", "{chapter}\u{a0}: la fin"),
+    (
+        "reading_chapter_damaged",
+        "{chapter}\u{a0}: fichier abîmé, la suite manque",
+    ),
     ("reading_next_after_gap", "{next}. {missing} est illisible."),
     (
         "reading_only_gap",
@@ -267,6 +289,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "book_damaged",
         "Ce fichier est abîmé, ou n’est pas vraiment un livre. Essayez de le copier ou de le télécharger à nouveau.",
+    ),
+    (
+        "book_partial",
+        "Ce fichier est abîmé ou incomplet. {count} pages y ont été retrouvées, le reste manque. Essayez de le copier ou de le télécharger à nouveau.",
+    ),
+    (
+        "book_partial_one",
+        "Ce fichier est abîmé ou incomplet. {count} page y a été retrouvée, le reste manque. Essayez de le copier ou de le télécharger à nouveau.",
     ),
     (
         "book_too_large",
@@ -379,7 +409,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_folders", "Dossiers"),
     (
         "preferences_folders_desc",
-        "Un dossier qui contient plusieurs livres devient une série. À la racine du dossier choisi, seuls les livres qui ont les mêmes mots avant leur numéro vont ensemble. Retirer un dossier ne supprime rien, et votre place dans ses livres est gardée.",
+        "Un dossier qui contient plusieurs livres devient une série. À la racine du dossier choisi, seuls les livres de même titre, avec un autre numéro, vont ensemble. Retirer un dossier ne supprime rien, et votre place dans ses livres est gardée.",
     ),
     ("preferences_folder_add", "Ajouter un dossier"),
     ("preferences_folder_remove", "Retirer"),

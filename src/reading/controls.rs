@@ -1,7 +1,7 @@
 //! What comes over the page from its edges, and leaves with the pointer.
 
 use super::draw::{QUIET_WORDS, WORDS, failed_pages, page_view};
-use super::{Action, FIELD, Message, Panel, Reader, Stage, Zoom};
+use super::{Action, FIELD, Message, Panel, Reader, Stage, Zoom, words_about_next, words_at_end};
 use crate::buttons::{self, Shown};
 use crate::i18n::{t, t_with};
 use crate::library::Library;
@@ -123,7 +123,13 @@ fn word_card<'a>(word: &'a super::Word, typo: &Typography) -> Element<'a, Messag
         .button
         .as_ref()
         .map(|(key, action)| buttons::choice(typo, t(key), true, Message::Do(action.clone()), 1.0));
-    container(row![text].push(button).spacing(14).align_y(Center))
+    let content: Element<'a, Message> = if word.is_long {
+        // Beside the words, the button would have no room left.
+        column![text].push(button).spacing(8).into()
+    } else {
+        row![text].push(button).spacing(14).align_y(Center).into()
+    };
+    container(content)
         .padding([8, 14])
         .max_width(560.0 * typo.scale)
         .style(|_| buttons::card(1.0))
@@ -405,15 +411,12 @@ fn offer<'a>(
     };
     let (book, left_out) = library.around(reader.book.id, forward);
     let mut content = column![].spacing(10).align_x(Center);
-    if forward {
-        let read = t_with(
-            "reading_chapter_read",
-            &[("chapter", &wording::name(reader.book()))],
-        );
-        content = content.push(quiet(read));
-        if book.is_none() || left_out.is_some() {
-            let is_alone = reader.is_alone(library);
-            let next = words(super::words_about_next(None, left_out, is_alone));
+    if forward && let Stage::Open(open) = &reader.stage {
+        content = content.push(quiet(words_at_end(&open.current, true)));
+        let is_alone = reader.is_alone(library);
+        let next = words_about_next(&open.current, (None, left_out), is_alone);
+        if (book.is_none() || left_out.is_some()) && !next.is_empty() {
+            let next = words(next);
             content = content.push(if is_in_space {
                 next.size(typo.sz(18)).font(typo.bold).color(WORDS)
             } else {

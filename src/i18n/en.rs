@@ -45,8 +45,21 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("state_missing", "Its file is gone. Your place is kept."),
     ("state_new", "New, not read yet"),
     ("state_read_on", "Read, finished on {day}"),
+    ("state_begun", "Begun"),
     ("state_read_all", "All read"),
     ("state_unread_all", "None read yet"),
+    ("volume_new", "{count} new"),
+    ("volume_new_one", "{count} new"),
+    ("volume_begun", "{count} begun"),
+    ("volume_begun_one", "{count} begun"),
+    ("volume_marked", "{count} with a bookmark"),
+    ("volume_marked_one", "{count} with a bookmark"),
+    ("volume_gone", "{count} files gone"),
+    ("volume_gone_one", "{count} file gone"),
+    ("volume_absent", "{count} numbers absent"),
+    ("volume_absent_one", "{count} number absent"),
+    ("volume_damaged", "{count} damaged files"),
+    ("volume_damaged_one", "{count} damaged file"),
     ("date", "{day} {month} {year}"),
     (
         "months",
@@ -65,7 +78,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("legend_read", "already read"),
     ("legend_unread", "not read yet"),
     ("legend_new", "just arrived"),
+    ("legend_marked", "with a bookmark"),
     ("legend_gone", "file gone"),
+    ("legend_absent", "number absent"),
+    ("legend_damaged", "damaged file"),
     (
         "examining",
         "{count} books still to look at for their cover",
@@ -128,6 +144,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("found_nothing", "Nothing new."),
     ("found_new", "{count} new books."),
     ("found_new_one", "{count} new book."),
+    ("found_gone", "{count} files are gone."),
+    ("found_gone_one", "{count} file is gone."),
     ("covers_cleared", "The covers are being made again."),
     ("resume_nothing", "There is no book to go on with."),
     ("copied", "Copied."),
@@ -208,6 +226,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("reading_chapter_read", "{chapter}: read"),
     ("reading_chapter_end", "{chapter}: the end"),
     (
+        "reading_chapter_damaged",
+        "{chapter}: damaged file, the rest is missing",
+    ),
+    (
         "reading_next_after_gap",
         "{next}. {missing} cannot be read.",
     ),
@@ -259,6 +281,14 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     (
         "book_damaged",
         "This file is damaged, or is not really a book. Try to copy or download it again.",
+    ),
+    (
+        "book_partial",
+        "This file is damaged or incomplete. {count} pages were found in it, and the rest is missing. Try to copy or download it again.",
+    ),
+    (
+        "book_partial_one",
+        "This file is damaged or incomplete. {count} page was found in it, and the rest is missing. Try to copy or download it again.",
     ),
     (
         "book_too_large",
@@ -365,7 +395,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_folders", "Folders"),
     (
         "preferences_folders_desc",
-        "A folder with several books becomes a series. Right in the folder you choose, only books with the same words before their number go together. Removing a folder deletes nothing, and your place in its books is kept.",
+        "A folder with several books becomes a series. Right in the folder you choose, only books with the same title and another number go together. Removing a folder deletes nothing, and your place in its books is kept.",
     ),
     ("preferences_folder_add", "Add a folder"),
     ("preferences_folder_remove", "Remove"),

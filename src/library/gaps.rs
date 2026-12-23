@@ -14,6 +14,8 @@ pub struct Gap {
     pub before: usize,
     /// The numbers that are not there: "13", or "13-15".
     pub numbers: String,
+    /// How many there are.
+    pub count: usize,
 }
 
 /// Looks for the numbers missing between two whole ones that follow each other
@@ -43,6 +45,7 @@ pub fn gaps(books: &[Book]) -> Vec<Gap> {
             let (first, last) = (from + 1, to - 1);
             Some(Gap {
                 before: *before,
+                count: usize::try_from(missing).unwrap_or(usize::MAX),
                 numbers: if first == last {
                     first.to_string()
                 } else {

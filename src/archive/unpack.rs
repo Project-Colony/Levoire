@@ -16,12 +16,14 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How much is read from bsdtar at once.
 const CHUNK: usize = 1 << 20;
 /// How much of what it says is kept.
 const COMPLAINT: u64 = 8 << 10;
+/// How often it is asked whether someone still waits for the book.
+const STILL_WANTED: Duration = Duration::from_millis(100);
 
 struct Limits {
     /// The largest unpacked archive.
@@ -54,10 +56,10 @@ pub fn turn() -> MutexGuard<'static, ()> {
 
 /// Unpacks an archive whose first bytes are those of a RAR or a 7-Zip one. That
 /// very file is given to bsdtar, and not its name: another file could have
-/// taken the name since.
-pub fn unpack(packed: &File) -> Result<Unpacked, BookError> {
+/// taken the name since. It is stopped once `is_wanted` says no.
+pub fn unpack(packed: &File, is_wanted: &dyn Fn() -> bool) -> Result<Unpacked, BookError> {
     let tool = tool().ok_or(BookError::NoTool)?;
-    unpack_with(&tool, packed, &room()?, &LIMITS)
+    unpack_with(&tool, packed, &room()?, &LIMITS, is_wanted)
 }
 
 fn unpack_with(
@@ -65,6 +67,7 @@ fn unpack_with(
     packed: &File,
     room: &Path,
     limits: &Limits,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<Unpacked, BookError> {
     let input = || {
         let mut packed = packed.try_clone()?;
@@ -73,10 +76,10 @@ fn unpack_with(
     };
     // Without a password, it would ask for one in the terminal and wait. Some
     // versions, that of Windows among them, fail on the option itself.
-    let (unpacked, refuses_option) =
-        run(tool, &["--passphrase", "levoire"], input()?, room, limits)?;
+    let run = |options: &[&str]| run(tool, options, input()?, room, limits, is_wanted);
+    let (unpacked, refuses_option) = run(&["--passphrase", "levoire"])?;
     if refuses_option {
-        return Ok(run(tool, &[], input()?, room, limits)?.0);
+        return Ok(run(&[])?.0);
     }
     Ok(unpacked)
 }
@@ -165,6 +168,7 @@ fn run(
     packed: File,
     room: &Path,
     limits: &Limits,
+    is_wanted: &dyn Fn() -> bool,
 ) -> Result<(Unpacked, bool), BookError> {
     fs::create_dir_all(room)?;
     if platform::free_space(room)? < limits.left {
@@ -194,9 +198,14 @@ fn run(
 
     let chunks = output.map(read).ok_or(BookError::Damaged)?;
     let mut size = 0;
+    let mut last_chunk = Instant::now();
     loop {
-        match chunks.recv_timeout(limits.patience) {
+        if !is_wanted() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        match chunks.recv_timeout(STILL_WANTED.min(limits.patience)) {
             Ok(chunk) => {
+                last_chunk = Instant::now();
                 size += chunk.len() as u64;
                 if size > limits.most {
                     return Err(BookError::TooLarge);
@@ -206,6 +215,7 @@ fn run(
                 }
                 file.write_all(&chunk)?;
             }
+            Err(RecvTimeoutError::Timeout) if last_chunk.elapsed() < limits.patience => {}
             Err(RecvTimeoutError::Timeout) => {
                 tracing::warn!("bsdtar gives nothing any more, so it was stopped");
                 return Err(BookError::Damaged);

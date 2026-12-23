@@ -49,6 +49,13 @@ pub struct Spot {
     pub book: BookId,
 }
 
+/// The volumes of a series that are opened, by the books in them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unbound {
+    shelf: Shelf,
+    books: HashSet<BookId>,
+}
+
 /// What is under the pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -100,12 +107,13 @@ pub struct Shelves {
     risen: Vec<(Spot, Fade)>,
     risen_since: Option<Instant>,
     query: Option<String>,
+    /// What the search finds, in the order of the shelves.
+    found: Vec<(Shelf, BookId)>,
     matches: HashSet<BookId>,
     /// The series shown alone.
     opened: Option<PathBuf>,
     starts: HashMap<Shelf, usize>,
-    /// The series one of whose volumes is opened, on a shelf of its own.
-    unbound: Option<Shelf>,
+    unbound: Option<Unbound>,
     covers: Covers,
 }
 
@@ -122,6 +130,7 @@ impl Default for Shelves {
             risen: Vec::new(),
             risen_since: None,
             query: None,
+            found: Vec::new(),
             matches: HashSet::new(),
             opened: None,
             starts: HashMap::new(),
@@ -196,11 +205,10 @@ impl Shelves {
             series.any(|series| series.folder == *folder)
         };
         self.opened = self.opened.take().filter(still_there);
-        if let Some(Shelf::Series(folder)) = &self.unbound
-            && !still_there(folder)
-        {
-            self.unbound = None;
-        }
+        self.unbound = self
+            .unbound
+            .take()
+            .filter(|opened| matches!(&opened.shelf, Shelf::Series(folder) if still_there(folder)));
         self.search_again();
         self.arrange()
     }
@@ -216,14 +224,10 @@ impl Shelves {
 
     /// Lays the books out again, after a change of the text size or the theme.
     pub fn arrange(&mut self) -> Task<Message> {
-        let mut shown = Vec::new();
-        if let Some(query) = &self.query {
-            for (shelf, id) in found(&self.library, query) {
-                if shown.iter().all(|(known, _)| *known != shelf) {
-                    shown.push((shelf, id));
-                }
-            }
-        }
+        // The first one of each shelf.
+        let mut known = HashSet::new();
+        let first = self.found.iter().filter(|(shelf, _)| known.insert(shelf));
+        let mut shown: Vec<(Shelf, BookId)> = first.cloned().collect();
         // The focus of a series can be on a volume, which stays bound.
         let is_followed =
             |focus: &&Spot| self.query.is_some() || !matches!(focus.shelf, Shelf::Series(_));
@@ -278,11 +282,7 @@ impl Shelves {
         self.starts.clear();
         self.query = query;
         self.search_again();
-        if let Some((shelf, book)) = self
-            .query
-            .as_deref()
-            .and_then(|query| found(&self.library, query).into_iter().next())
-        {
+        if let Some((shelf, book)) = self.found.first().cloned() {
             self.opened = None;
             return self.set_focus(Some(Spot { shelf, book }));
         }
@@ -302,10 +302,8 @@ impl Shelves {
 
     fn search_again(&mut self) {
         let query = self.query.as_deref().unwrap_or_default();
-        self.matches = found(&self.library, query)
-            .into_iter()
-            .map(|(_, id)| id)
-            .collect();
+        self.found = found(&self.library, query);
+        self.matches = self.found.iter().map(|(_, id)| *id).collect();
     }
 
     /// Shows one series alone, or all of the shelves again.
@@ -340,24 +338,26 @@ impl Shelves {
         self.unbound.is_some()
     }
 
-    /// Gives a series a whole shelf, on which the volume that starts with this
-    /// book is opened.
+    /// Gives a series shelves of its own, on which the books of the volume at
+    /// this spot stand one by one. Those already opened stay so.
     pub fn open_volume(&mut self, volume: Spot) -> Task<Message> {
-        let Some(run) = self.plan.run(&volume.shelf) else {
+        let Some((_, run, standing)) = self.plan.find(&volume.shelf, volume.book) else {
             return Task::none();
         };
-        let start = run.all.iter().position(|id| *id == volume.book);
-        self.starts
-            .insert(volume.shelf.clone(), start.unwrap_or_default());
-        self.unbound = Some(volume.shelf.clone());
+        let books = run.all[standing.ranks.clone()].iter().copied();
+        let opened = self.unbound.take();
+        let opened = opened.filter(|opened| opened.shelf == volume.shelf);
+        let opened = opened.map(|opened| opened.books).unwrap_or_default();
+        self.unbound = Some(Unbound {
+            shelf: volume.shelf.clone(),
+            books: opened.into_iter().chain(books).collect(),
+        });
         self.set_focus(Some(volume))
     }
 
     /// Binds the volumes again.
     pub fn close_volume(&mut self) -> Task<Message> {
-        if let Some(shelf) = self.unbound.take() {
-            self.starts.remove(&shelf);
-        }
+        self.unbound = None;
         let task = self.arrange();
         self.show_focus();
         task
@@ -510,6 +510,7 @@ impl Shelves {
             return first();
         };
         let run = self.plan.run(&focus.shelf)?;
+        let standing = self.plan.find(&focus.shelf, focus.book);
         // During a search, the arrows go over what was found.
         let stops: Vec<BookId> = run
             .all
@@ -525,10 +526,9 @@ impl Shelves {
         };
         let index = stops.iter().position(|id| *id == focus.book);
         // A volume is passed over at once.
-        let ranks = run
-            .standing(focus.book)
-            .filter(|standing| self.matches.is_empty() && standing.is_volume())
-            .map(|standing| standing.ranks.clone());
+        let ranks = standing
+            .filter(|(.., standing)| self.matches.is_empty() && standing.is_volume())
+            .map(|(.., standing)| standing.ranks.clone());
         let (left, right) = match ranks {
             Some(ranks) => (Some(ranks.start), Some(ranks.end - 1)),
             None => (index, index),

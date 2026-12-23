@@ -28,9 +28,17 @@ impl Desk {
     }
 
     fn run(&self, limits: &Limits) -> Result<Unpacked, BookError> {
+        self.run_while(limits, &|| true)
+    }
+
+    fn run_while(
+        &self,
+        limits: &Limits,
+        is_wanted: &dyn Fn() -> bool,
+    ) -> Result<Unpacked, BookError> {
         let packed = File::open(self.folder.path().join("packed")).unwrap();
         let room = self.folder.path().join("room");
-        unpack_with(&self.tool, &packed, &room, limits)
+        unpack_with(&self.tool, &packed, &room, limits, is_wanted)
     }
 
     fn files_left(&self) -> usize {
@@ -81,6 +89,25 @@ fn a_program_that_says_nothing_is_stopped() {
     let start = Instant::now();
     assert_eq!(desk.run(&SMALL).err(), Some(BookError::Damaged));
     assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+/// The reader went to another book: bsdtar must not go on filling the disk.
+#[test]
+fn a_book_that_nobody_waits_for_is_not_unpacked_to_its_end() {
+    let desk = Desk::new("echo $$ > \"$0.number\"; exec yes");
+    let endless = Limits {
+        most: u64::MAX,
+        patience: Duration::from_secs(60),
+        ..SMALL
+    };
+    let start = Instant::now();
+    let is_wanted = || start.elapsed() < Duration::from_millis(200);
+    assert!(desk.run_while(&endless, &is_wanted).is_err());
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(desk.files_left(), 0);
+    let number = fs::read_to_string(desk.folder.path().join("bsdtar.number")).unwrap();
+    let is_running = Command::new("kill").args(["-0", number.trim()]).output();
+    assert!(!is_running.unwrap().status.success(), "it was stopped");
 }
 
 #[test]

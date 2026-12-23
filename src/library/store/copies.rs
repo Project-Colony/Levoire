@@ -153,14 +153,10 @@ impl Store {
         let Some(database) = &self.path else {
             return Vec::new();
         };
-        let mut copies: Vec<_> = named(
-            database,
-            &[DAILY_NAME, BEFORE_RESTORE_NAME, BEFORE_UPDATE_NAME],
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
-        .collect();
+        let mut copies: Vec<_> = made_here(database)
+            .into_iter()
+            .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+            .collect();
         copies.sort_by(|left, right| right.cmp(left));
         copies
             .iter()
@@ -168,10 +164,11 @@ impl Store {
             .collect()
     }
 
-    /// When the last daily copy was made.
+    /// When Levoire made its last copy, whatever the reason was.
     pub fn last_copy(&self) -> Option<Moment> {
-        let copy = daily(self.path.as_deref()?).ok()?.pop()?;
-        moment_of(&copy)
+        let made = |path: &PathBuf| fs::metadata(path).ok()?.modified().ok();
+        let copies = made_here(self.path.as_deref()?);
+        copies.iter().filter_map(made).max().and_then(Moment::new)
     }
 
     /// Puts a copy in the place of the library, which is itself copied first.
@@ -309,6 +306,12 @@ fn named(database: &Path, starts: &[&str]) -> io::Result<Vec<PathBuf>> {
         .collect();
     copies.sort();
     Ok(copies)
+}
+
+/// All the copies that Levoire made by itself.
+fn made_here(database: &Path) -> Vec<PathBuf> {
+    let starts = [DAILY_NAME, BEFORE_RESTORE_NAME, BEFORE_UPDATE_NAME];
+    named(database, &starts).unwrap_or_default()
 }
 
 /// The daily copies, the oldest first. One dated after today was made with the

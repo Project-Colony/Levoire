@@ -10,7 +10,7 @@ use super::scan::{self, Scan};
 use super::store::{self, CopyFacts, CopyProblem, Store, StoreProblem, StoredBook, look_at};
 use super::watch::Watch;
 use super::{
-    Book, BookId, Bookmark, BookmarkId, Folder, Library, Moment, Place, Progress, SeriesChoice,
+    Book, BookId, Bookmark, BookmarkId, Folder, Library, Outside, Place, Progress, SeriesChoice,
 };
 use crate::NAME;
 use crate::archive::{self, BookError, unpack};
@@ -18,7 +18,8 @@ use crate::picture::PageSize;
 use colony_ui::paths;
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -180,8 +181,11 @@ pub enum Event {
         added: Option<BookmarkId>,
     },
     /// The end of the search asked for with [`Command::Refresh`], with how many
-    /// new books it found.
-    Refreshed(usize),
+    /// books are new and how many files are gone.
+    Refreshed {
+        new: usize,
+        gone: usize,
+    },
     /// The copies of the library that Levoire made, the most recent first.
     Copies(Vec<CopyFacts>),
     CopyFound(Result<CopyFacts, CopyProblem>),
@@ -276,7 +280,6 @@ struct Keeper {
     postponed: HashSet<BookId>,
     /// Those forgotten in this session, which can still come back.
     forgotten: HashSet<BookId>,
-    last_copy: Option<Moment>,
 
     /// Whether the window's library is out of date, and when it was sent.
     outdated: bool,
@@ -309,7 +312,6 @@ impl Keeper {
             examining: HashSet::new(),
             postponed: HashSet::new(),
             forgotten: HashSet::new(),
-            last_copy: store.last_copy(),
             outdated: false,
             sent: None,
             store,
@@ -499,6 +501,8 @@ impl Keeper {
             }
             Command::KeepSizes { book, sizes } => self.store.keep_sizes(book, &sizes),
             Command::ListCopies => {
+                // With the date of the last one.
+                self.outdated = true;
                 self.tell(Event::Copies(self.store.list_copies()));
                 Ok(())
             }
@@ -628,7 +632,10 @@ impl Keeper {
         );
         self.store.apply(&changes)?;
         if std::mem::take(&mut self.refreshing) {
-            self.tell(Event::Refreshed(changes.new.len()));
+            self.tell(Event::Refreshed {
+                new: changes.new.len(),
+                gone: changes.missing.len(),
+            });
         }
         self.postponed.clear();
         self.plan_examinations()
@@ -732,19 +739,41 @@ impl Keeper {
     // What the window gets.
 
     fn library(&self) -> rusqlite::Result<Library> {
+        let (books, choices) = (self.store.books()?, self.store.choices()?);
+        let outside = self.last_outside(&books, &choices);
         Ok(Library {
-            series: arrange(
-                self.store.books()?,
-                &self.folders,
-                &self.store.choices()?,
-                |book| self.cover(book),
-            ),
+            series: arrange(books, &self.folders, &choices, |book| self.cover(book)),
             folders: self.folders.clone(),
             searching: self.search.is_some(),
             to_examine: self.to_examine.len() + self.examining.len(),
             unreadable: self.unreadable.clone(),
             others: self.others.clone(),
-            last_copy: self.last_copy.clone(),
+            last_copy: self.store.last_copy(),
+            outside,
+        })
+    }
+
+    /// The last book read among those that are in none of the folders, as one
+    /// opened from the file manager is. Its file has to be there.
+    fn last_outside(
+        &self,
+        books: &[StoredBook],
+        choices: &HashMap<PathBuf, SeriesChoice>,
+    ) -> Option<Outside> {
+        let is_inside = |book: &StoredBook| {
+            let mut folders = self.folders.iter();
+            folders.any(|folder| book.path.starts_with(&folder.path))
+        };
+        let mut read: Vec<&StoredBook> = books
+            .iter()
+            .filter(|book| book.progress.is_under_way() && !book.progress.put_back)
+            .filter(|book| !matches!(book.facts, Some(Err(_))) && !is_inside(book))
+            .collect();
+        read.sort_by_key(|book| Reverse(book.progress.opened));
+        let last = read.into_iter().find(|book| book.path.exists())?.clone();
+        Some(Outside {
+            choice: choice_apart(choices, &last.path),
+            book: alone(last.clone(), self.cover(&last)),
         })
     }
 
@@ -788,13 +817,7 @@ impl Keeper {
             });
             return Ok(());
         };
-        let choices = self.store.choices()?;
-        // Version 0.1.0 kept them for the folder.
-        let choice = choices
-            .get(&path)
-            .or_else(|| choices.get(path.parent()?))
-            .copied()
-            .unwrap_or_default();
+        let choice = choice_apart(&self.store.choices()?, &path);
         let cover = self.cover(&stored);
         let book = alone(stored, cover);
         self.tell(Event::Opened {
@@ -803,6 +826,13 @@ impl Keeper {
         });
         Ok(())
     }
+}
+
+/// What was chosen for a book apart from the library. Version 0.1.0 kept it for
+/// its folder.
+fn choice_apart(choices: &HashMap<PathBuf, SeriesChoice>, book: &Path) -> SeriesChoice {
+    let choice = choices.get(book).or_else(|| choices.get(book.parent()?));
+    choice.copied().unwrap_or_default()
 }
 
 /// Whether a folder is there with something in it. The place where a disk is

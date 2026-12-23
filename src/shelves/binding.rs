@@ -22,8 +22,13 @@ pub struct Item {
 pub enum Kind {
     Read,
     Unread,
-    /// Something to see: a new chapter, one that is gone, one with a bookmark,
-    /// the place of one that is absent. A volume stops there.
+    /// Just arrived. The new ones are bound together, and never with others
+    /// while there is room.
+    New,
+    /// Their files are gone. They are bound together too.
+    Gone,
+    /// Something to see: one with a bookmark, the place of one that is absent. A
+    /// volume stops there.
     Apart,
 }
 
@@ -63,10 +68,9 @@ pub struct Bound {
 }
 
 /// Cuts a run into the parts that stand in it. All the items are single when
-/// they fit. Otherwise those from `shown.start` on show first, up to its end,
-/// then those around. A place too narrow for a volume on each side only has the
-/// first one of them.
-pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
+/// they fit. Otherwise `shown` is, and as many as possible around it. A place too
+/// narrow for a volume on each side only has that one.
+pub fn bind(items: &[Item], shown: usize, place: &Place) -> Bound {
     let single = |index: usize| items[index].width + place.gap;
     if (0..items.len()).map(single).sum::<f32>() <= place.room + place.gap + 0.5 {
         return Bound {
@@ -75,7 +79,7 @@ pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
         };
     }
 
-    let mut start = shown.start.min(items.len() - 1);
+    let mut start = shown.min(items.len() - 1);
     let mut end = start + 1;
     // Three things have to fit: this item, and a volume on each side of it.
     let for_volumes = (place.room - items[start].width) / 2.0 - place.gap;
@@ -104,7 +108,7 @@ pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
     };
     // The first chapters are only bound when they do not fit with the next one.
     let all_before: f32 = (0..start).map(single).sum();
-    if shown.end == end && end < items.len() {
+    if end < items.len() {
         let window = all_before + after + single(end);
         if fits(0, end + 1, window) {
             before = all_before;
@@ -115,7 +119,7 @@ pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
     loop {
         let to_the_right = end < items.len() && fits(start, end + 1, before + after + single(end));
         let to_the_left = start > 0 && fits(start - 1, end, before + after + single(start - 1));
-        let wants_right = end < shown.end || before * (1.0 - BEFORE) > after * BEFORE;
+        let wants_right = before * (1.0 - BEFORE) > after * BEFORE;
         if to_the_right && (wants_right || !to_the_left) {
             after += single(end);
             end += 1;
@@ -128,14 +132,12 @@ pub fn bind(items: &[Item], shown: Range<usize>, place: &Place) -> Bound {
     }
 
     let (left, right) = sides(start, end);
-    let mut parts = merged(cut(items, 0..start, place), left, place, false);
+    let mut parts = merged(items, cut(items, 0..start, place), left, place);
     parts.extend(singles(items, start..end));
-    parts.extend(merged(
-        cut(items, end..items.len(), place),
-        right,
-        place,
-        true,
-    ));
+    // The furthest first, as on the other side.
+    let mut after = cut(items, end..items.len(), place);
+    after.reverse();
+    parts.extend(merged(items, after, right, place).into_iter().rev());
     Bound {
         parts,
         window: start..end,
@@ -207,34 +209,96 @@ fn cut(items: &[Item], side: Range<usize>, place: &Place) -> Vec<Part> {
     parts
 }
 
-/// Joins the parts that are the furthest from the window until the side fits,
-/// whatever stood out there. `furthest_last` is for the side after the window.
-fn merged(mut parts: Vec<Part>, room: f32, place: &Place, furthest_last: bool) -> Vec<Part> {
-    let mut left: f32 = parts.iter().map(|part| part.width + place.gap).sum();
-    if left <= room + 0.5 {
+/// What a volume made of several parts would take and hide.
+#[derive(Clone, Copy, Default)]
+struct Joined {
+    items: usize,
+    /// The width of its parts while they stand apart.
+    apart: f32,
+    /// The new chapters in it, then all that is to be seen.
+    hidden: (usize, usize),
+}
+
+impl Joined {
+    fn of(items: &[Item], part: &Part, place: &Place) -> Self {
+        let items = &items[part.items.clone()];
+        let count = |is_so: fn(Kind) -> bool| items.iter().filter(|item| is_so(item.kind)).count();
+        Self {
+            items: items.len(),
+            apart: part.width + place.gap,
+            hidden: (
+                count(|kind| kind == Kind::New),
+                count(|kind| !matches!(kind, Kind::Read | Kind::Unread)),
+            ),
+        }
+    }
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            items: self.items + other.items,
+            apart: self.apart + other.apart,
+            hidden: (
+                self.hidden.0 + other.hidden.0,
+                self.hidden.1 + other.hidden.1,
+            ),
+        }
+    }
+
+    fn without(self, other: Self) -> Self {
+        Self {
+            items: self.items - other.items,
+            apart: self.apart - other.apart,
+            hidden: (
+                self.hidden.0 - other.hidden.0,
+                self.hidden.1 - other.hidden.1,
+            ),
+        }
+    }
+}
+
+/// Joins some parts that follow each other into one volume, until the side fits.
+/// They are those with the least to see, and the furthest from the window among
+/// them. `parts` starts with the furthest one.
+fn merged(items: &[Item], mut parts: Vec<Part>, room: f32, place: &Place) -> Vec<Part> {
+    let each: Vec<Joined> = parts
+        .iter()
+        .map(|part| Joined::of(items, part, place))
+        .collect();
+    let whole: f32 = each.iter().map(|part| part.apart).sum();
+    if whole <= room + 0.5 {
         return parts;
     }
-    if furthest_last {
-        parts.reverse();
-    }
-    // From the furthest on: how many go together.
-    let mut joined = parts[0].items.clone();
-    let mut count = 1;
-    left -= parts[0].width + place.gap;
-    while count < parts.len() && left + place.volume_width(joined.len()) + place.gap > room + 0.5 {
-        let next = &parts[count];
-        left -= next.width + place.gap;
-        joined = joined.start.min(next.items.start)..joined.end.max(next.items.end);
-        count += 1;
-    }
-    let volume = Part {
-        width: place.volume_width(joined.len()),
-        items: joined,
+    let fits = |joined: Joined| {
+        whole - joined.apart + place.volume_width(joined.items) + place.gap <= room + 0.5
     };
-    parts.splice(..count, [volume]);
-    if furthest_last {
-        parts.reverse();
+
+    let mut best: Option<(Joined, Range<usize>)> = None;
+    let (mut joined, mut end) = (Joined::default(), 0);
+    for start in 0..parts.len() {
+        while end < parts.len() && (end == start || !fits(joined)) {
+            joined = joined.with(each[end]);
+            end += 1;
+        }
+        if !fits(joined) {
+            break;
+        }
+        let hides_less = |(best, _): &(Joined, _)| joined.hidden < best.hidden;
+        if best.as_ref().is_none_or(hides_less) {
+            best = Some((joined, start..end));
+        }
+        joined = joined.without(each[start]);
     }
+
+    // Everything, when even that is too wide.
+    let range = best.map_or(0..parts.len(), |(_, range)| range);
+    let first = parts[range.clone()].iter().map(|part| part.items.start);
+    let last = parts[range.clone()].iter().map(|part| part.items.end);
+    let items = first.min().unwrap_or(0)..last.max().unwrap_or(0);
+    let volume = Part {
+        width: place.volume_width(items.len()),
+        items,
+    };
+    parts.splice(range, [volume]);
     parts
 }
 
@@ -280,7 +344,7 @@ mod tests {
 
     fn check(items: &[Item], at: usize, room: f32) -> Vec<Range<usize>> {
         let place = place(room);
-        let Bound { parts, window } = bind(items, at..at + 1, &place);
+        let Bound { parts, window } = bind(items, at, &place);
         assert!(window.contains(&at));
         let mut next = 0;
         for part in &parts {
@@ -299,7 +363,7 @@ mod tests {
     fn a_run_that_fits_is_not_bound() {
         let parts = check(&chapters(15, 11), 11, 15.0 * 22.0);
         assert_eq!(parts.len(), 15);
-        assert!(bind(&[], 0..1, &place(100.0)).parts.is_empty());
+        assert!(bind(&[], 0, &place(100.0)).parts.is_empty());
     }
 
     #[test]
@@ -341,7 +405,7 @@ mod tests {
     fn as_many_books_as_possible_stand_alone() {
         let items = chapters(1_000, 500);
         let place = place(725.0);
-        let parts = bind(&items, 500..501, &place).parts;
+        let parts = bind(&items, 500, &place).parts;
         assert!(total(&parts, &place) > 725.0 - 2.0 * SPINE);
     }
 
@@ -357,32 +421,55 @@ mod tests {
 
     /// Each second chapter has a bookmark: they cannot all show.
     #[test]
-    fn too_much_to_see_is_bound_from_the_far_end() {
+    fn too_much_to_see_is_bound_all_the_same() {
         let mut items = chapters(400, 200);
         for item in items.iter_mut().step_by(2) {
             item.kind = Kind::Apart;
         }
         for room in [106.0, 380.0, 1_800.0] {
             let parts = check(&items, 200, room);
-            assert!(parts[0].len() > 1);
-            assert!(parts[parts.len() - 1].len() > 1);
+            let volumes = parts.iter().filter(|part| part.len() > 1).count();
+            assert_eq!(volumes, 2, "one on each side");
         }
     }
 
+    /// 62 chapters read, and 8 that came while the 63rd was being read.
     #[test]
-    fn a_volume_that_is_opened_shows_from_its_first_book() {
-        let items = chapters(80, 70);
-        let place = place(1_000.0);
-        let Bound { parts, window } = bind(&items, 0..60, &place);
-        assert_eq!((parts[0].items.clone(), window.start), (0..1, 0));
-        let shown = ranges(&parts).iter().filter(|part| part.len() == 1).count();
-        assert!(shown > 35, "{shown}");
-        assert!(total(&parts, &place) <= 1_001.0);
+    fn new_chapters_are_bound_together_and_not_with_the_others() {
+        let mut items = chapters(78, 62);
+        for item in &mut items[70..] {
+            item.kind = Kind::New;
+        }
+        let parts = check(&items, 62, 520.0);
+        let (first, last) = (parts[0].clone(), parts[parts.len() - 1].clone());
+        assert!(first.len() > 3 && first.end < 62, "{parts:?}");
+        assert!(last.start >= 70 && last.end == 78, "{parts:?}");
+
+        // The same for files that are gone.
+        for item in &mut items[39..62] {
+            item.kind = Kind::Gone;
+        }
+        let parts = check(&items, 62, 520.0);
+        assert_eq!(parts[0], 0..39);
+        assert!(parts[1].start == 39 && parts[1].len() > 3, "{parts:?}");
+    }
+
+    /// The new chapter is at the far end, and what is between hides less.
+    #[test]
+    fn what_is_new_is_the_last_thing_to_be_hidden() {
+        let mut items = chapters(120, 60);
+        for index in [66, 75, 80, 90, 100, 110] {
+            items[index].kind = Kind::Apart;
+        }
+        items[119].kind = Kind::New;
+        let parts = check(&items, 60, 420.0);
+        assert!(parts.contains(&(119..120)), "{parts:?}");
+        assert!(parts.iter().any(|part| part.len() > 10 && part.start > 60));
     }
 
     #[test]
     fn a_place_for_one_book_has_one_book() {
-        let parts = bind(&chapters(80, 40), 40..41, &place(10.0)).parts;
+        let parts = bind(&chapters(80, 40), 40, &place(10.0)).parts;
         assert_eq!((parts.len(), parts[0].items.start), (1, 40));
     }
 }

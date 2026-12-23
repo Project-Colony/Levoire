@@ -7,7 +7,7 @@ use crate::archive::{self, BookError, PageKey};
 use crate::library::BookId;
 use crate::library::examine::Examined;
 use crate::picture::PageSize;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 
 /// The size in bytes of a page, and its dimensions once they were read.
@@ -33,7 +33,8 @@ impl Store {
         let written = change
             .prepare_cached(
                 "UPDATE books SET pages = ?3, problem = ?4, title = ?5, number = ?6, volume = ?7,
-                    cover = ?8, colour = ?9, pages_key = coalesce(?10, pages_key)
+                    cover = ?8, colour = ?9, pages_key = coalesce(?10, pages_key),
+                    is_partial = ?11
                     WHERE id = ?1 AND fingerprint = ?2",
             )?
             .execute(params![
@@ -47,6 +48,7 @@ impl Store {
                 facts.is_some_and(|facts| facts.cover),
                 colour,
                 examined.map(|examined| archive::pages_key(&examined.pages)),
+                facts.is_some_and(|facts| facts.is_partial),
             ])?;
         if written > 0
             && let Some(examined) = examined
@@ -143,73 +145,112 @@ fn replace_pages(db: &Connection, id: BookId, pages: &[PageKey]) -> rusqlite::Re
     move_places(db, id, &before, pages)
 }
 
+/// The page of a place or of a bookmark, as it was saved.
+struct Kept {
+    page: usize,
+    checksum: Option<u32>,
+    size: Option<u64>,
+    /// Set while the file does not have that page.
+    name: Option<String>,
+}
+
+impl Kept {
+    /// Reads it from the first columns of a row.
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            page: row.get(0)?,
+            checksum: row.get(1)?,
+            size: row.get(2)?,
+            name: row.get(3)?,
+        })
+    }
+
+    /// The page in the table of the file as it was before. Version 0.1.0 had no
+    /// such table, and a page that was already gone is not in it.
+    fn known<'a>(&self, before: &'a [PageKey]) -> Option<&'a PageKey> {
+        before.get(self.page).filter(|page| {
+            let is_named = self.name.as_ref().is_none_or(|name| *name == page.name);
+            is_named && (self.checksum.is_none() || self.checksum == page.checksum)
+        })
+    }
+}
+
+/// Moves the places to where their page is now. One whose page is gone keeps its
+/// number and its name: a folder that is copied slowly, or a file that is
+/// replaced, can have the page again.
 fn move_places(
     db: &Connection,
     id: BookId,
     before: &[PageKey],
     pages: &[PageKey],
 ) -> rusqlite::Result<()> {
-    type Kept = (usize, Option<u32>, Option<u64>);
-    let find = |(page, checksum, size): Kept| {
-        // What version 0.1.0 saved has no size, and no table to look in.
-        let kept = before
-            .get(page)
-            .filter(|before| checksum.is_none() || before.checksum == checksum);
-        new_place(kept, (checksum, size), page, pages)
-    };
-    let kept = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
-
-    let place: Option<Kept> = db
+    let place = db
         .prepare_cached(
-            "SELECT page, page_checksum, page_size FROM books WHERE id = ?1 AND opened IS NOT NULL",
+            "SELECT page, page_checksum, page_size, page_name FROM books
+                WHERE id = ?1 AND opened IS NOT NULL",
         )?
-        .query_row([id.0], kept)
+        .query_row([id.0], Kept::from_row)
         .optional()?;
-    if let Some(place) = place
-        && let page = find(place)
-        && page != place.0
-    {
-        db.prepare_cached(
-            "UPDATE books SET page = ?2, moved_from = coalesce(moved_from, ?3) WHERE id = ?1",
-        )?
-        .execute(params![id.0, page, place.0])?;
+    if let Some(kept) = place {
+        let known = kept.known(before);
+        match new_place(known, &kept, pages) {
+            Some(page) => db
+                .prepare_cached(
+                    "UPDATE books SET page = ?2, page_name = NULL, moved_from =
+                        CASE WHEN page = ?2 THEN moved_from ELSE coalesce(moved_from, page) END
+                        WHERE id = ?1",
+                )?
+                .execute(params![id.0, page])?,
+            None => db
+                .prepare_cached(
+                    "UPDATE books SET page_name = coalesce(?2, page_name) WHERE id = ?1",
+                )?
+                .execute(params![id.0, known.map(|page| &page.name)])?,
+        };
     }
+
     let bookmarks = db
-        .prepare_cached("SELECT page, page_checksum, page_size, id FROM bookmarks WHERE book = ?1")?
-        .query_map([id.0], |row| Ok((kept(row)?, row.get(3)?)))?
+        .prepare_cached(
+            "SELECT page, page_checksum, page_size, page_name, id FROM bookmarks WHERE book = ?1",
+        )?
+        .query_map([id.0], |row| Ok((Kept::from_row(row)?, row.get(4)?)))?
         .collect::<rusqlite::Result<Vec<(Kept, i64)>>>()?;
-    for (place, bookmark) in bookmarks {
-        db.prepare_cached("UPDATE bookmarks SET page = ?2 WHERE id = ?1")?
-            .execute(params![bookmark, find(place)])?;
+    for (kept, bookmark) in bookmarks {
+        let known = kept.known(before);
+        match new_place(known, &kept, pages) {
+            Some(page) => db
+                .prepare_cached("UPDATE bookmarks SET page = ?2, page_name = NULL WHERE id = ?1")?
+                .execute(params![bookmark, page])?,
+            None => db
+                .prepare_cached(
+                    "UPDATE bookmarks SET page_name = coalesce(?2, page_name) WHERE id = ?1",
+                )?
+                .execute(params![bookmark, known.map(|page| &page.name)])?,
+        };
     }
     Ok(())
 }
 
 /// Where a page is in the new version of a book: the one with the same contents,
-/// with the same name when there are several, and the nearest one then. One that
-/// is gone leaves its number, or the last page of a book that became shorter.
-fn new_place(
-    before: Option<&PageKey>,
-    (checksum, size): (Option<u32>, Option<u64>),
-    number: usize,
-    pages: &[PageKey],
-) -> usize {
-    let is_same = |page: &PageKey| match (before, checksum) {
+/// with the same name when there are several, and the nearest one then. `None`
+/// when it is gone.
+fn new_place(before: Option<&PageKey>, kept: &Kept, pages: &[PageKey]) -> Option<usize> {
+    let name = before.map(|before| &before.name).or(kept.name.as_ref());
+    let is_same = |page: &PageKey| match (before, kept.checksum) {
         (Some(before), _) => Mark::from(before) == Mark::from(page),
         (None, Some(checksum)) => {
-            page.checksum == Some(checksum) && size.is_none_or(|size| size == page.size)
+            page.checksum == Some(checksum) && kept.size.is_none_or(|size| size == page.size)
         }
-        (None, None) => false,
+        (None, None) => {
+            page.checksum.is_none() && name == Some(&page.name) && kept.size == Some(page.size)
+        }
     };
     let same = pages.iter().enumerate().filter(|(_, page)| is_same(page));
     let nearest = same.min_by_key(|(found, page)| {
-        let other_name = before.is_none_or(|before| before.name != page.name);
-        (other_name, found.abs_diff(number))
+        let other_name = name.is_some_and(|name| *name != page.name);
+        (other_name, found.abs_diff(kept.page))
     });
-    match nearest {
-        Some((found, _)) => found,
-        None => number.min(pages.len().saturating_sub(1)),
-    }
+    nearest.map(|(found, _)| found)
 }
 
 #[cfg(test)]
@@ -225,36 +266,40 @@ mod tests {
         names.iter().map(page).collect()
     }
 
+    fn kept(page: usize, checksum: Option<u32>, size: Option<u64>) -> Kept {
+        Kept {
+            page,
+            checksum,
+            size,
+            name: None,
+        }
+    }
+
     /// Where the third page goes when the pages become `after`.
-    fn moved(after: &[(&str, u32)]) -> usize {
+    fn moved(after: &[(&str, u32)]) -> Option<usize> {
         let before = pages(&[("1", 10), ("2", 20), ("3", 30), ("4", 40)]);
-        new_place(Some(&before[2]), (Some(30), Some(100)), 2, &pages(after))
+        let kept = kept(2, Some(30), Some(100));
+        new_place(kept.known(&before), &kept, &pages(after))
     }
 
     #[test]
     fn a_page_is_followed_wherever_it_goes() {
         let same = [("1", 10), ("2", 20), ("3", 30), ("4", 40)];
-        assert_eq!(moved(&same), 2);
+        assert_eq!(moved(&same), Some(2));
         let added = [("0", 5), ("1", 10), ("2", 20), ("3", 30), ("4", 40)];
-        assert_eq!(moved(&added), 3);
-        assert_eq!(moved(&[("2", 20), ("3", 30)]), 1, "one removed");
+        assert_eq!(moved(&added), Some(3));
+        assert_eq!(moved(&[("2", 20), ("3", 30)]), Some(1), "one removed");
         let renamed = [("a", 30), ("b", 40), ("c", 10), ("d", 20)];
-        assert_eq!(moved(&renamed), 0);
+        assert_eq!(moved(&renamed), Some(0));
+        assert_eq!(moved(&[("1", 1), ("2", 2), ("3", 3)]), None, "gone");
     }
 
     #[test]
     fn the_name_decides_between_equal_pages() {
         let blank = [("1", 30), ("2", 30), ("x", 30), ("3", 30), ("5", 30)];
-        assert_eq!(moved(&blank), 3);
+        assert_eq!(moved(&blank), Some(3));
         let other_names = [("a", 30), ("b", 1), ("c", 2), ("d", 30), ("e", 30)];
-        assert_eq!(moved(&other_names), 3, "the nearest");
-    }
-
-    #[test]
-    fn a_page_that_is_gone_leaves_its_number() {
-        assert_eq!(moved(&[("1", 1), ("2", 2), ("3", 3), ("4", 4)]), 2);
-        assert_eq!(moved(&[("1", 1), ("2", 2)]), 1, "a shorter book");
-        assert_eq!(moved(&[]), 0);
+        assert_eq!(moved(&other_names), Some(3), "the nearest");
     }
 
     /// In a folder there is no checksum.
@@ -265,18 +310,28 @@ mod tests {
             checksum: None,
             size,
         };
-        let before = page("2.jpg", 200);
-        let find = |pages: &[PageKey]| new_place(Some(&before), (None, Some(200)), 1, pages);
+        let before = [page("1.jpg", 1), page("2.jpg", 200)];
+        let mut kept = kept(1, None, Some(200));
+        let find = |kept: &Kept, before: &[PageKey], after: &[PageKey]| {
+            new_place(kept.known(before), kept, after)
+        };
         let after = [page("0.jpg", 1), page("1.jpg", 200), page("2.jpg", 200)];
-        assert_eq!(find(&after), 2);
+        assert_eq!(find(&kept, &before, &after), Some(2));
         let edited = [page("0.jpg", 1), page("1.jpg", 9), page("2.jpg", 300)];
-        assert_eq!(find(&edited), 1);
+        assert_eq!(find(&kept, &before, &edited), None);
+
+        // Its name is kept once it is gone: the page now at its number is another
+        // one.
+        kept.name = Some("2.jpg".into());
+        assert_eq!(find(&kept, &edited, &edited), None);
+        assert_eq!(find(&kept, &edited, &after), Some(2));
+        assert_eq!(find(&kept, &before[..1], &before), Some(1));
     }
 
     #[test]
     fn a_place_saved_by_the_first_version_is_followed_without_a_table() {
         let after = pages(&[("0", 5), ("1", 10), ("2", 20), ("3", 30)]);
-        assert_eq!(new_place(None, (Some(30), None), 2, &after), 3);
-        assert_eq!(new_place(None, (None, None), 2, &after), 2);
+        assert_eq!(new_place(None, &kept(2, Some(30), None), &after), Some(3));
+        assert_eq!(new_place(None, &kept(2, None, None), &after), None);
     }
 }

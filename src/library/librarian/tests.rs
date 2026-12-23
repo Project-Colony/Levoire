@@ -486,15 +486,19 @@ fn a_folder_reached_through_a_link_finds_the_places_of_its_books() {
 }
 
 #[test]
-fn a_search_asked_for_says_how_many_books_are_new() {
+fn a_search_asked_for_says_how_many_books_came_and_went() {
     let desk = Desk::new();
+    let old = [desk.add("a/1.cbz", 1), desk.add("a/2.cbz", 2)];
     desk.use_books();
     desk.settled();
-    desk.add("a/1.cbz", 1);
+    desk.add("a/3.cbz", 3);
+    for path in old {
+        fs::remove_file(path).unwrap();
+    }
     desk.librarian.send(Command::Refresh);
-    let new = desk.wait(|event| match event {
-        Event::Refreshed(new) => Some(new),
+    let found = desk.wait(|event| match event {
+        Event::Refreshed { new, gone } => Some((new, gone)),
         _ => None,
     });
-    assert_eq!(new, 1);
+    assert_eq!(found, (1, 2));
 }

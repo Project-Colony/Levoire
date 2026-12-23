@@ -1,6 +1,7 @@
 //! The number written on a spine, found in the file names of a series.
 
 use super::natural::fold;
+use std::collections::{HashMap, HashSet};
 
 /// The place of a book in its series.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,14 @@ impl Found<'_> {
                 .iter()
                 .any(|suffix| self.after.starts_with(&fold(suffix)))
     }
+
+    /// The year of "(2003)", which many files give after the title.
+    fn is_year(&self, name: &str) -> bool {
+        let is_in_brackets =
+            name[..self.start].ends_with(['(', '[']) && self.after.starts_with([')', ']']);
+        let year = self.value.parse().unwrap_or(0);
+        is_in_brackets && (1_900..2_100).contains(&year)
+    }
 }
 
 /// The words before a number, and those after it.
@@ -111,52 +120,144 @@ pub fn tidy(value: &str) -> String {
 }
 
 /// What the name of a book says of the ones it goes with.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Family {
-    /// The words before its number, folded. Empty when the name is hardly more
-    /// than a number.
+    /// The words that name the series, folded. Empty when the name is hardly
+    /// more than a number.
     pub key: String,
     /// The same as they are written.
     pub words: String,
     pub is_numbered: bool,
 }
 
+/// A name cut at one of its numbers.
+struct Cut<'a> {
+    family: Family,
+    value: &'a str,
+    /// A word says what the number counts.
+    is_marked: bool,
+}
+
 /// Books in one folder can have nothing to do with each other. Those with the
-/// same words before their number are a series.
-pub fn family(name: &str) -> Family {
-    let name = without_team(name);
-    let folded = fold(name);
-    let found = find_numbers(&folded);
+/// same words around a number that changes are a series. Gives one family for
+/// each name, in the same order.
+pub fn families(names: &[&str]) -> Vec<Family> {
+    let names: Vec<(&str, String)> = names
+        .iter()
+        .map(|name| {
+            let name = without_team(name);
+            (name, fold(name))
+        })
+        .collect();
+    let cuts: Vec<Vec<Cut>> = names
+        .iter()
+        .map(|(name, folded)| cuts(name, folded))
+        .collect();
+    let mut values: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for cut in cuts.iter().flatten() {
+        let family = values.entry(&cut.family.key).or_default();
+        family.insert(cut.value);
+    }
+
+    names
+        .iter()
+        .zip(&cuts)
+        .map(|((name, folded), cuts)| {
+            // "20th Century Boys 01" has two numbers: the last one that changes
+            // while the words before it stay is that of the book.
+            let changes = |cut: &&Cut| values[cut.family.key.as_str()].len() > 1;
+            let marked = cuts.iter().find(|cut| cut.is_marked);
+            let chosen = marked.or_else(|| cuts.iter().rfind(changes));
+            match chosen.or(cuts.first()) {
+                Some(cut) => cut.family.clone(),
+                None => Family {
+                    key: trimmed(folded).to_string(),
+                    words: trimmed(name).to_string(),
+                    is_numbered: false,
+                },
+            }
+        })
+        .collect()
+}
+
+/// The numbers of a name that can be the one of the book, with the words that
+/// name its series then.
+fn cuts<'a>(name: &str, folded: &'a str) -> Vec<Cut<'a>> {
+    let found = find_numbers(folded);
     let marked = found
         .iter()
         .find(|number| number.is_marked(CHAPTER) || number.is_marked(VOLUME));
-    let end = match (marked, found.first()) {
-        // A mark after the number is not in front of it.
-        (Some(number), _) if number.word_is_mark() => Some(number.word_start),
-        (Some(number), _) => Some(number.start),
-        (None, Some(number)) => {
-            // "01" and "01 - Title" are numbers, "2001 Nights" is a title.
-            let is_title = trimmed(&folded[..number.start]).is_empty()
-                && number.after.starts_with(char::is_alphanumeric);
-            (!is_title).then_some(number.start)
-        }
-        (None, None) => None,
-    };
-    let before = end.map_or(folded.as_str(), |end| &folded[..end]);
-    // Folding changes how many bytes a letter takes.
-    let written = name
-        .char_indices()
-        .map(|(start, letter)| &name[..start + letter.len_utf8()])
-        .find(|start| fold(start).len() >= before.len())
-        .unwrap_or(name);
-    Family {
-        key: trimmed(before).to_string(),
-        words: if before.is_empty() {
-            String::new()
+    if let Some(number) = marked {
+        let end = if number.word_is_mark() {
+            number.word_start
         } else {
-            trimmed(written).to_string()
+            // A mark after the number is not in front of it.
+            number.start
+        };
+        return around(name, folded, number, end, true)
+            .into_iter()
+            .collect();
+    }
+    found
+        .iter()
+        .filter(|number| !number.is_year(folded))
+        .flat_map(|number| around(name, folded, number, number.start, false))
+        .collect()
+}
+
+/// The words before `end` name the series, or else those after the number, as
+/// in "001 - Solo Leveling".
+fn around<'a>(
+    name: &str,
+    folded: &str,
+    number: &Found<'a>,
+    end: usize,
+    is_marked: bool,
+) -> Vec<Cut<'a>> {
+    let cut = |key: &str, words: &str| Cut {
+        family: Family {
+            key: key.to_string(),
+            words: words.to_string(),
+            is_numbered: true,
         },
-        is_numbered: end.is_some(),
+        value: number.value,
+        is_marked,
+    };
+    let key = without_open_bracket(trimmed(&folded[..end]));
+    if !key.is_empty() {
+        let written = written_until(name, end);
+        return vec![cut(key, without_open_bracket(trimmed(written)))];
+    }
+    // "01 - Title" is a number, "2001 Nights" is a title.
+    if !is_marked && number.after.starts_with(char::is_alphanumeric) {
+        return Vec::new();
+    }
+    let after = trimmed(number.after);
+    if after.is_empty() {
+        return vec![cut("", "")];
+    }
+    let start = written_until(name, folded.len() - number.after.len()).len();
+    vec![cut("", ""), cut(after, trimmed(&name[start..]))]
+}
+
+/// The start of a name that is this long once folded, which changes how many
+/// bytes a letter takes.
+fn written_until(name: &str, folded: usize) -> &str {
+    if folded == 0 {
+        return "";
+    }
+    name.char_indices()
+        .map(|(start, letter)| &name[..start + letter.len_utf8()])
+        .find(|start| fold(start).len() >= folded)
+        .unwrap_or(name)
+}
+
+/// "Tower of God" in "Tower of God [S2", cut inside its brackets.
+fn without_open_bracket(words: &str) -> &str {
+    let open = words.rfind(['[', '(']);
+    match open {
+        Some(open) if !words[open..].contains([']', ')']) => trimmed(&words[..open]),
+        _ => words,
     }
 }
 
@@ -312,6 +413,7 @@ mod tests {
 
     #[test]
     fn the_words_before_the_number_name_the_series() {
+        let family = |name| families(&[name]).remove(0);
         let words = |name| {
             let family = family(name);
             assert_eq!(family.key, fold(&family.words), "{name}");
@@ -322,7 +424,7 @@ mod tests {
             ("Les Élèves - Tome 3", "Les Élèves"),
             ("[Équipe] Les Élèves v03 [2019]", "Les Élèves"),
             ("Area 51 T1", "Area 51"),
-            ("Blade 2099 01", "Blade"),
+            ("Naruto 12 (2003)", "Naruto"),
             ("나 혼자만 레벨업 제12화", "나 혼자만 레벨업 제"),
             ("Yotsuba! #04", "Yotsuba!"),
             ("012", ""),
@@ -331,11 +433,52 @@ mod tests {
         ] {
             assert_eq!(words(name).as_deref(), Some(series), "{name}");
         }
-        for alone in ["Akira", "2001 Nights", "[Équipe]", "Été"] {
+        for alone in ["Akira", "2001 Nights", "[Équipe]", "Été", "Dune (1984)"] {
             assert_eq!(words(alone), None, "{alone}");
         }
         assert_eq!(family("Été").words, "Été");
         assert_eq!(family("AKIRA").key, family("Akira 2").key);
+    }
+
+    #[test]
+    fn a_number_in_the_title_is_not_the_one_that_changes() {
+        let words = |names: &[&str]| -> Vec<String> {
+            let families = families(names).into_iter();
+            families.map(|family| family.words).collect()
+        };
+        for (names, series) in [
+            (
+                &["20th Century Boys 01", "20th Century Boys 02"][..],
+                &["20th Century Boys"; 2][..],
+            ),
+            (&["7 Seeds - 01", "7 Seeds - 02"], &["7 Seeds"; 2]),
+            (
+                &["Area 88 01", "Area 88 02", "Area 51 01", "Area 51 02"],
+                &["Area 88", "Area 88", "Area 51", "Area 51"],
+            ),
+            (
+                &["Mob Psycho 100 01", "Mob Psycho 100 02"],
+                &["Mob Psycho 100"; 2],
+            ),
+            (
+                &["Tower [S2] 001", "Tower [S2] 002", "Tower [S3] 001"],
+                &["Tower [S2]", "Tower [S2]", "Tower"],
+            ),
+            (&["Tower [S1]", "Tower [S2]"], &["Tower"; 2]),
+            (
+                &[
+                    "001 - Solo Lévelling",
+                    "002 - Solo Lévelling",
+                    "001 - Autre",
+                ],
+                &["Solo Lévelling", "Solo Lévelling", ""],
+            ),
+            (&["01", "02 - Le départ", "03 - Fin"], &[""; 3]),
+            (&["One 1 - Les 3 amis", "One 2 - Les 3 amis"], &["One"; 2]),
+            (&["Naruto 1 (2003)", "Naruto 2 (2004)"], &["Naruto"; 2]),
+        ] {
+            assert_eq!(words(names), series, "{names:?}");
+        }
     }
 
     #[test]

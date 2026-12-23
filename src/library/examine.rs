@@ -25,6 +25,8 @@ const TRIED_PAGES: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     pub pages: usize,
+    /// The file is damaged, and lost some of its pages.
+    pub is_partial: bool,
     pub title: Option<String>,
     pub number: Option<String>,
     pub volume: Option<String>,
@@ -64,6 +66,7 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
     Ok(Examined {
         facts: Facts {
             pages: archive.page_count(),
+            is_partial: archive.is_partial(),
             title: info.title,
             number: info.number,
             volume: info.volume,

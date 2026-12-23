@@ -59,6 +59,14 @@ pub struct Library {
     pub others: BTreeMap<&'static str, usize>,
     /// When the last copy of the library was made by itself.
     pub last_copy: Option<Moment>,
+    pub outside: Option<Outside>,
+}
+
+/// The last book read outside of the chosen folders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outside {
+    pub book: Book,
+    pub choice: SeriesChoice,
 }
 
 /// A folder chosen by the user.
@@ -114,6 +122,8 @@ pub enum Presence {
 pub struct Book {
     pub id: BookId,
     pub path: PathBuf,
+    /// Another one means that the file has other contents.
+    pub fingerprint: u32,
     /// From `ComicInfo.xml`, or the name of the file.
     pub title: String,
     pub number: Option<Number>,
@@ -121,6 +131,8 @@ pub struct Book {
     pub pages: Option<usize>,
     /// Why it cannot be read, when it cannot.
     pub problem: Option<BookError>,
+    /// Its file is damaged, and lost some of its pages.
+    pub is_partial: bool,
     /// A book that is not here stays on its shelf, with all that is known of
     /// it, until its file is back or the user forgets it.
     pub presence: Presence,
@@ -185,6 +197,13 @@ pub struct Bookmark {
     pub created: i64,
 }
 
+impl Book {
+    /// Whether its file cannot be read, or not whole.
+    pub fn is_damaged(&self) -> bool {
+        self.problem.is_some() || self.is_partial
+    }
+}
+
 impl Progress {
     /// A book marked as read by hand.
     pub fn read() -> Self {
@@ -192,6 +211,15 @@ impl Progress {
             share: 1.0,
             finished: true,
             ..Self::default()
+        }
+    }
+
+    /// The same, and it stays the last book of its series that was opened: the
+    /// next one is the one to go on with.
+    pub fn marked_read(self) -> Self {
+        Self {
+            opened: self.opened,
+            ..Self::read()
         }
     }
 
@@ -276,6 +304,35 @@ impl Library {
     /// the last book opened, or the next one not read yet when that one is
     /// finished.
     pub fn reading(&self) -> Vec<&Book> {
+        let reading = self.reading_since().into_iter();
+        reading.map(|(_, book)| book).collect()
+    }
+
+    /// The first of these books that can be opened now.
+    pub fn last_read(&self) -> Option<&Book> {
+        self.last_read_since().map(|(_, book)| book)
+    }
+
+    /// The book to go on with when nothing else is asked for: this one, or the
+    /// last one read outside of the folders when that was later.
+    pub fn to_resume(&self) -> Option<(&Book, SeriesChoice)> {
+        let inside = self.last_read_since();
+        let since = inside.map(|(opened, _)| opened);
+        let outside = self.outside.as_ref();
+        if let Some(outside) = outside.filter(|outside| outside.book.progress.opened > since) {
+            return Some((&outside.book, outside.choice));
+        }
+        let (_, book) = inside?;
+        Some((book, self.find(book.id)?.0.choice))
+    }
+
+    fn last_read_since(&self) -> Option<(i64, &Book)> {
+        let mut reading = self.reading_since().into_iter();
+        reading.find(|(_, book)| book.presence == Presence::Here && book.problem.is_none())
+    }
+
+    /// The books to go on with, and when their series was last read.
+    fn reading_since(&self) -> Vec<(i64, &Book)> {
         let mut reading: Vec<(i64, &Book)> = self
             .series
             .iter()
@@ -295,12 +352,12 @@ impl Library {
             })
             .collect();
         reading.sort_by_key(|(opened, _)| Reverse(*opened));
-        reading.into_iter().map(|(_, book)| book).collect()
+        reading
     }
 
     /// The books whose title, or the name of their series, holds every word of
-    /// `query`, whatever the accents and capitals.
-    pub fn search(&self, query: &str) -> Vec<&Book> {
+    /// `query`, whatever the accents and capitals. Each comes with its series.
+    pub fn search(&self, query: &str) -> Vec<(&Series, &Book)> {
         let query = natural::fold(query);
         let words: Vec<&str> = query.split_whitespace().collect();
         if words.is_empty() {
@@ -311,13 +368,14 @@ impl Library {
             .flat_map(|series| {
                 let name = natural::fold(&series.name);
                 let words = &words;
-                series.books.iter().filter(move |book| {
+                let found = series.books.iter().filter(move |book| {
                     let title = natural::fold(&book.title);
                     let file = natural::fold(&file_stem(&book.path));
                     words.iter().all(|word| {
                         name.contains(word) || title.contains(word) || file.contains(word)
                     })
-                })
+                });
+                found.map(move |book| (series, book))
             })
             .collect()
     }
@@ -365,6 +423,7 @@ pub mod tests {
         StoredBook {
             facts: Some(Ok(Facts {
                 pages: 10,
+                is_partial: false,
                 title: title.map(String::from),
                 number: Some(number.into()),
                 volume: None,
@@ -530,7 +589,8 @@ pub mod tests {
             stored(3, "/l/Eleven/Ch 1.cbz"),
         ]);
         let search = |query: &str| -> Vec<i64> {
-            library.search(query).iter().map(|book| book.id.0).collect()
+            let found = library.search(query).into_iter();
+            found.map(|(_, book)| book.id.0).collect()
         };
         assert_eq!(search("ELEVE"), [3, 1, 2]);
         assert_eq!(search("eleves 2"), [2]);
@@ -759,6 +819,49 @@ pub mod tests {
             .map(|book| book.id.0)
             .collect();
         assert_eq!(new, [3]);
+    }
+
+    #[test]
+    fn series_with_a_number_in_their_name_stay_apart_in_a_chosen_folder() {
+        let names = [
+            "20th Century Boys 01",
+            "20th Century Boys 02",
+            "20th Century Boys 03",
+            "7 Seeds - 01",
+            "7 Seeds - 02",
+            "Area 51 01",
+            "Area 88 01",
+            "Area 88 02",
+            "Tower of God [S2] 001",
+            "Tower of God [S2] 002",
+            "001 - Solo Leveling",
+            "002 - Solo Leveling",
+            "001 - Autre",
+        ];
+        let books = names.iter().enumerate();
+        let books = books.map(|(id, name)| stored(id as i64, &format!("/l/{name}.cbz")));
+        let library = library(books.collect());
+        let series: Vec<String> = library
+            .series
+            .iter()
+            .map(|series| {
+                let numbers = series.books.iter().filter_map(|book| book.number.as_ref());
+                let numbers: Vec<&str> = numbers.map(|number| number.value.as_str()).collect();
+                format!("{} {}", series.name, numbers.join(","))
+            })
+            .collect();
+        assert_eq!(
+            series,
+            [
+                "001 - Autre ",
+                "7 Seeds 1,2",
+                "20th Century Boys 1,2,3",
+                "Area 51 01 ",
+                "Area 88 1,2",
+                "Solo Leveling 1,2",
+                "Tower of God [S2] 1,2",
+            ]
+        );
     }
 
     #[test]

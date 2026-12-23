@@ -1,7 +1,8 @@
 //! Opening the book, the chapters around it and their pages.
 
 use super::{
-    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, open_file, save_place, set_view,
+    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Word, open_file, save_place,
+    set_view,
 };
 use crate::archive::BookError;
 use crate::i18n::{t, t_with};
@@ -9,6 +10,7 @@ use crate::library::{Book, BookId, Command, Library};
 use crate::reader::{
     self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Position, Reading, Which,
 };
+use crate::wording;
 use iced::time::Instant;
 use iced::{Size, Task};
 use std::sync::mpsc;
@@ -71,6 +73,9 @@ impl Reader {
             after: Neighbour::Unknown,
             pages: Pages::default(),
         }));
+        if self.is_whole() {
+            self.say_what_is_missing(desk.now);
+        }
         (desk.send)(Command::ListBookmarks(self.book.id));
         Task::batch([sizes, self.load()])
     }
@@ -104,6 +109,28 @@ impl Reader {
             let text = t_with("reading_moved", &[("was", &page(was)), ("is", &page(is))]);
             self.say(text, None, now);
         }
+    }
+
+    /// The file is damaged, and what can be read of it is not the whole book.
+    pub(super) fn say_what_is_missing(&mut self, now: Instant) {
+        let Stage::Open(open) = &self.stage else {
+            return;
+        };
+        if !open.current.archive.is_partial() {
+            return;
+        }
+        let text = wording::damage(open.current.archive.page_count());
+        // What is said already stays under it, with its button.
+        let said = self.word.take();
+        self.word = Some(Word {
+            text: match &said {
+                Some(said) => format!("{text}\n{}", said.text),
+                None => text,
+            },
+            button: said.and_then(|said| said.button),
+            is_long: true,
+            since: now,
+        });
     }
 
     pub(super) fn start_chapter(
@@ -168,10 +195,14 @@ impl Reader {
                 *neighbour = Neighbour::None;
                 return Task::none();
             };
-            *neighbour = Neighbour::Opening(book.id);
-            open_file(book, mode, move |id, opened| {
+            let (task, file) = open_file(book, mode, move |id, opened| {
                 Message::NeighbourOpened(which, id, opened)
-            })
+            });
+            *neighbour = Neighbour::Opening {
+                book: book.id,
+                _file: file,
+            };
+            task
         };
         let mut tasks = Vec::new();
         if near_end {
@@ -214,7 +245,7 @@ impl Reader {
             _ => &mut open.after,
         };
         // Another chapter can be the current one since.
-        if !matches!(neighbour, Neighbour::Opening(expected) if *expected == id) {
+        if !matches!(neighbour, Neighbour::Opening { book, .. } if *book == id) {
             return Task::none();
         }
         match started {
@@ -255,6 +286,9 @@ impl Reader {
         self.book = open.current.book.clone();
         self.bookmarks.clear();
         self.noting = false;
+        if crossed == Crossed::Next {
+            self.say_what_is_missing(desk.now);
+        }
         (desk.send)(Command::ListBookmarks(self.book.id));
     }
 }

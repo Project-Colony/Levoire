@@ -5,10 +5,12 @@ fn book(id: i64, name: &str) -> Book {
     Book {
         id: BookId::for_tests(id),
         path: format!("/l/{name}.cbz").into(),
+        fingerprint: 1,
         title: name.rsplit('/').next().unwrap().to_string(),
         number: None,
         pages: Some(20),
         problem: None,
+        is_partial: false,
         presence: Presence::Here,
         cover: None,
         colour: None,
@@ -168,26 +170,42 @@ fn every_book_of_a_series_is_on_the_shelf_at_any_width() {
     }
 }
 
+/// "It opens across the width", as every book of the volume does.
 #[test]
-fn an_opened_volume_has_a_whole_shelf() {
-    let library = library(vec![series("A", 1, 80, 70), alone(200)]);
+fn an_opened_volume_shows_all_its_books_on_shelves_of_their_own() {
+    let mut library = library(vec![series("A", 1, 80, 70), alone(200)]);
+    library.series[0].books[79].is_new = true;
     let shelf = Shelf::Series("/l/A".into());
-    let starts = HashMap::from([(shelf.clone(), 0)]);
-    let room = Room {
-        size: Size::new(1_160.0, 700.0),
-        header: 72.0,
-        typo: Typography::current(),
-        opened: None,
-        starts: &starts,
-        unbound: Some(&shelf),
-        shown: &[],
-    };
-    let plan = Plan::new(&library, &room);
-    let run = plan.run(&shelf).unwrap();
-    assert_eq!(run.visible.start, 0);
-    assert!(run.visible.len() > 30, "{:?}", run.visible);
-    let row = plan.rows.iter().find(|row| row.runs[0].shelf == shelf);
-    assert_eq!(row.unwrap().runs.len(), 1);
+    let run = |plan: &Plan| plan.run(&shelf).unwrap().books[0].clone();
+    for width in [200.0, 782.0, 1_160.0, 3_840.0] {
+        let closed = plan(&library, (width, 700.0));
+        let first = run(&closed);
+        assert!(first.is_volume() || width != 782.0, "{width}");
+        let books = &library.series[0].books[first.ranks];
+        let opened = Unbound {
+            shelf: shelf.clone(),
+            books: books.iter().map(|book| book.id).collect(),
+        };
+        let room = Room {
+            size: Size::new(width, 700.0),
+            header: 72.0,
+            typo: Typography::current(),
+            opened: None,
+            starts: &HashMap::new(),
+            unbound: Some(&opened),
+            shown: &[],
+        };
+        let plan = Plan::new(&library, &room);
+        let rows = plan.rows.iter().filter(|row| row.runs[0].shelf == shelf);
+        let rows: Vec<&Row> = rows.collect();
+        assert!(rows.iter().all(|row| row.runs.len() == 1), "on its own");
+        for id in &opened.books {
+            let (.., standing) = plan.find(&shelf, *id).unwrap();
+            assert!(!standing.is_volume(), "{id:?} in {width}");
+        }
+        assert!(!rows[0].runs[0].label.is_empty() || width < 300.0);
+        assert!(rows[1..].iter().all(|row| row.runs[0].label.is_empty()));
+    }
 }
 
 #[test]
@@ -196,6 +214,7 @@ fn an_absent_chapter_leaves_its_place_empty() {
     library.series[0].gaps = vec![crate::library::Gap {
         before: 5,
         numbers: "5-6".into(),
+        count: 2,
     }];
     let shelf = Shelf::Series("/l/A".into());
     for opened in [None, Some("/l/A")] {
@@ -223,6 +242,35 @@ fn a_new_a_marked_and_a_lost_chapter_stand_out_of_the_volumes() {
         let standing = run.books.iter().find(|book| book.ranks.contains(&index));
         assert!(!standing.unwrap().is_volume(), "{index}");
     }
+}
+
+/// A volume says which of its chapters are lost, and where.
+#[test]
+fn a_volume_shows_the_chapters_it_does_not_have() {
+    let mut library = library(vec![series("A", 1, 80, 70)]);
+    let books = &mut library.series[0].books;
+    for index in [10, 11, 30] {
+        books[index].presence = Presence::Missing;
+        books[index + 1].is_marked = true;
+    }
+    library.series[0].gaps = vec![crate::library::Gap {
+        before: 20,
+        numbers: "20-22".into(),
+        count: 3,
+    }];
+    let plan = plan(&library, (260.0, 700.0));
+    let run = plan.run(&Shelf::Series("/l/A".into())).unwrap();
+    let volume = &run.books[0];
+    assert!(volume.ranks.start <= 10 && volume.ranks.end > 31);
+    let lost: Vec<Lost> = volume.holes.iter().map(|hole| hole.what).collect();
+    assert_eq!(lost, [Lost::Gone, Lost::Absent, Lost::Gone]);
+    assert_eq!(volume.absent, 3);
+    let places: Vec<f32> = volume
+        .holes
+        .iter()
+        .flat_map(|hole| [hole.across.start, hole.across.end])
+        .collect();
+    assert!(places.is_sorted() && places[5] <= 1.0, "{places:?}");
 }
 
 #[test]

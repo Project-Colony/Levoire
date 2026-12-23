@@ -169,6 +169,13 @@ fn the_pages_of_a_cut_archive_are_found_again() {
     assert_eq!(archive.page(1), Err(PageError::Damaged), "the cut one");
     assert_eq!(archive.page(2).unwrap(), vec![10; 5_000]);
     assert_eq!(archive.info().title.as_deref(), Some("T"));
+    assert!(archive.is_partial());
+
+    // Cut in its index, after the last page: nothing is missing.
+    let index = whole.windows(4).position(|window| window == b"PK\x01\x02");
+    let archive = open_bytes(&whole[..index.unwrap() + 10]).unwrap();
+    assert_eq!((archive.page_count(), archive.is_partial()), (3, false));
+    assert!(!open_bytes(&whole).unwrap().is_partial());
 }
 
 #[test]

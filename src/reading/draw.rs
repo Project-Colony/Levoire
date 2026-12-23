@@ -4,8 +4,8 @@
 //! The page is alone in the dark, whatever the theme: a white one around a
 //! drawing is tiring. The line and the ribbons follow the theme.
 
-use super::{Action, Drag, Message, Open, Reader, Stage, Zoom, words_about_next};
-use crate::i18n::{t, t_with};
+use super::{Action, Drag, Message, Open, Reader, Stage, Zoom, words_about_next, words_at_end};
+use crate::i18n::t;
 use crate::library::Library;
 use crate::picture::PageError;
 use crate::reader::{Direction, Mode, PageState, Reading, Which};
@@ -207,17 +207,10 @@ impl PageView<'_> {
             let known = self.library.find(chapter.book.id);
             let is_read = reading.is_some_and(Reading::is_finished)
                 || known.is_some_and(|(series, index)| series.books[index].progress.finished);
-            let read = t_with(
-                if is_read {
-                    "reading_chapter_read"
-                } else {
-                    "reading_chapter_end"
-                },
-                &[("chapter", &wording::name(&chapter.book))],
-            );
-            let (next, left_out) = self.reader.following(band.under, self.library);
+            let read = words_at_end(chapter, is_read);
+            let following = self.reader.following(band.under, self.library);
             let is_alone = self.reader.is_alone(self.library);
-            let next_words = words_about_next(next, left_out, is_alone);
+            let next_words = words_about_next(chapter, following, is_alone);
             let middle = Point::new(bounds.center_x(), bounds.y + band.y + band.height / 2.0);
             let (small, large) = (self.typo.sz(13), self.typo.sz(18));
             let width = (bounds.width - 40.0).max(60.0);

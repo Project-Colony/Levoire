@@ -623,10 +623,16 @@ impl App {
                 }
                 self.with_reader(|reader, _| reader.set_bookmarks(book, bookmarks, added))
             }
-            LibraryEvent::Refreshed(new) => {
-                let words = match new {
-                    0 => t("found_nothing").to_string(),
-                    new => wording::counted("found_new", new),
+            LibraryEvent::Refreshed { new, gone } => {
+                let found = [("found_new", new), ("found_gone", gone)];
+                let found = found.into_iter().filter(|(_, count)| *count > 0);
+                let words: Vec<String> = found
+                    .map(|(key, count)| wording::counted(key, count))
+                    .collect();
+                let words = if words.is_empty() {
+                    t("found_nothing").to_string()
+                } else {
+                    words.join(" ")
                 };
                 self.say(words, false);
                 Task::none()
@@ -660,9 +666,9 @@ impl App {
         if !self.resume || !self.knows_library {
             return Task::none();
         }
-        if let Some(book) = self.last_read().cloned() {
+        let last = self.library().to_resume();
+        if let Some((book, choice)) = last.map(|(book, choice)| (book.clone(), choice)) {
             self.resume = false;
-            let choice = self.choice_of(book.id);
             return self.open(book, choice, None);
         }
         // Its file can still be found.
@@ -671,12 +677,6 @@ impl App {
             self.say(t("resume_nothing").to_string(), false);
         }
         Task::none()
-    }
-
-    /// The book to go on with, among those that can be opened.
-    fn last_read(&self) -> Option<&Book> {
-        let mut books = self.library().reading().into_iter();
-        books.find(|book| book.presence == Presence::Here && book.problem.is_none())
     }
 
     fn offer_open_with(&mut self, offered: bool) {
@@ -746,8 +746,10 @@ impl App {
         if self.is_reading() || self.size.width < WIDE {
             return Task::none();
         }
-        let last = self.last_read();
-        let shown = self.reader.as_ref().map(|reader| reader.book().id);
+        let last = self.library().last_read();
+        let shown = self.reader.as_ref();
+        let shown = shown.filter(|reader| !reader.is_outdated(self.library()));
+        let shown = shown.map(|reader| reader.book().id);
         if last.map(|book| book.id) == shown {
             return Task::none();
         }
@@ -846,8 +848,10 @@ impl App {
             self.reader = None;
         }
         // Nothing of a book that failed, or that was read without a trace, can
-        // stay beside the shelves.
-        let beside = if is_secret || self.reader.as_ref().is_some_and(Reader::has_failed) {
+        // stay beside the shelves, nor a file that was replaced since.
+        let is_stale =
+            |reader: &Reader| reader.has_failed() || reader.is_outdated(self.shelves.library());
+        let beside = if is_secret || self.reader.as_ref().is_some_and(is_stale) {
             self.fill_beside()
         } else {
             Task::none()
@@ -964,25 +968,24 @@ impl App {
             SheetAction::Secretly => return self.open_as(book, choice, None, true),
             SheetAction::At(place) => return self.open_at(book, choice, place),
             SheetAction::Read(read) => {
-                let progress = if read {
-                    Progress::read()
+                let (mark, key): (fn(Progress) -> Progress, _) = if read {
+                    (Progress::marked_read, "marked_read")
                 } else {
-                    Progress::default()
+                    (|_| Progress::default(), "marked_unread")
                 };
-                let key = if read { "marked_read" } else { "marked_unread" };
-                self.mark(&[id], progress, wording::counted(key, 1));
+                self.mark(&[id], mark, wording::counted(key, 1));
             }
             SheetAction::AllBefore => {
                 let books = self.library().unread_before(id);
                 let words = wording::counted("marked_read", books.len());
-                self.mark(&books, Progress::read(), words);
+                self.mark(&books, Progress::marked_read, words);
             }
             SheetAction::PutBack => {
-                let progress = Progress {
+                let put_back = |progress| Progress {
                     put_back: true,
-                    ..book.progress
+                    ..progress
                 };
-                self.mark(&[id], progress, t_with("put_back", &[("book", &name)]));
+                self.mark(&[id], put_back, t_with("put_back", &[("book", &name)]));
             }
             SheetAction::Forget => self.forget(vec![id]),
             SheetAction::ForgetSeries => self.forget(all),
@@ -1010,17 +1013,18 @@ impl App {
         self.done(Undo::Forgotten(books), words);
     }
 
-    /// Gives a progress to books, and remembers the one they had.
-    fn mark(&mut self, books: &[BookId], progress: Progress, words: String) {
+    /// Changes the progress of books, and remembers the one they had.
+    fn mark(&mut self, books: &[BookId], change: fn(Progress) -> Progress, words: String) {
         let library = self.library();
         let given: Vec<Given> = books
             .iter()
             .filter_map(|id| {
                 let (series, index) = library.find(*id)?;
+                let before = series.books[index].progress;
                 Some(Given {
                     book: *id,
-                    before: series.books[index].progress,
-                    after: progress,
+                    before,
+                    after: change(before),
                 })
             })
             .collect();

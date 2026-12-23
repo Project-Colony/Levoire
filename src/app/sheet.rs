@@ -79,7 +79,11 @@ impl Sheet {
         .spacing(5)
         .width(Fill);
         if let Some(pages) = book.pages {
-            facts = facts.push(quiet(wording::counted("count_pages", pages)));
+            facts = facts.push(if book.is_partial {
+                quiet(wording::damage(pages)).color(Palette::WARNING())
+            } else {
+                quiet(wording::counted("count_pages", pages))
+            });
         }
         facts = facts.push(quiet(book.path.display().to_string()));
         if !book.copies.is_empty() {
@@ -121,10 +125,11 @@ impl Sheet {
         }
 
         let mut actions: Vec<(String, SheetAction)> = Vec::new();
-        if progress.finished {
-            actions.push((t("action_mark_unread").into(), SheetAction::Read(false)));
-        } else {
+        if !progress.finished {
             actions.push((t("action_mark_read").into(), SheetAction::Read(true)));
+        }
+        if progress.finished || progress.opened.is_some() {
+            actions.push((t("action_mark_unread").into(), SheetAction::Read(false)));
         }
         let before = library.unread_before(book.id).len();
         if before > 0 {

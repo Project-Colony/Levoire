@@ -156,14 +156,16 @@ impl Reader {
         self.moved = None;
         self.guess = None;
         self.is_new = book.progress.opened.is_none();
+        let (task, file) = open_file(&book, self.choice.mode, Message::Opened);
         self.stage = Stage::Opening {
             since: now,
             at: at.unwrap_or_else(|| book.progress.start()),
             left: None,
+            _file: file,
         };
         self.book = book;
         self.touch(now);
-        open_file(&self.book, self.choice.mode, Message::Opened)
+        task
     }
 
     pub(super) fn jump(&mut self, position: Position, desk: &Desk<'_>) -> Task<Message> {

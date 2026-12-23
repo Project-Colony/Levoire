@@ -900,6 +900,11 @@ fn truth_pictures() {
     bench.key(Named::Enter);
     bench.settle();
     bench.picture("85-volume-opened");
+    bench.resize(Size::new(1_160.0, 1_000.0));
+    bench.settle();
+    bench.picture("85-volume-opened-high");
+    bench.resize(DRAWING);
+    bench.settle();
     bench.key(Named::Escape);
     let _ = bench.app.shelves.set_focus(None);
     bench.settle();
@@ -922,6 +927,129 @@ fn truth_pictures() {
     sheet_pictures(&mut bench);
     secret_pictures(&mut bench);
     copy_pictures(&mut bench);
+    drop(bench);
+
+    lost_pictures();
+}
+
+#[test]
+#[ignore = "draws pictures to look at, and compares nothing"]
+fn pictures_of_what_is_lost() {
+    lost_pictures();
+}
+
+/// A series that has just received eight chapters, then lost many files, and a
+/// file that is damaged.
+fn lost_pictures() {
+    let mut bench = Bench::new(DRAWING, true);
+    let mut books = Shelfmaker::new(&mut bench);
+    for chapter in (1..=70).filter(|chapter| *chapter != 12) {
+        books.book(&format!("Série A/Ch {chapter}.cbz"), 1, VIOLET);
+    }
+    for volume in 1..=12 {
+        books.book(&format!("Le Long Hiver/Tome {volume}.cbz"), 2, 0);
+    }
+    books.finish();
+    let mut reading = Shelfmaker::new(&mut bench);
+    for chapter in (1..63).filter(|chapter| *chapter != 12) {
+        reading.under_way(&format!("Série A/Ch {chapter}.cbz"), 1.0, 200);
+    }
+    reading.now += 1;
+    reading.under_way("Série A/Ch 63.cbz", 0.45, 0);
+    reading.finish();
+    let mut maker = Shelfmaker::new(&mut bench);
+    for chapter in 71..=78 {
+        maker.book(&format!("Série A/Ch {chapter}.cbz"), 1, VIOLET);
+    }
+    maker.finish();
+    bench.send(Message::DismissNotice);
+    bench.settle();
+    bench.picture("95-many-new");
+
+    let focus = |bench: &mut Bench, name: &str| {
+        let id = bench.book_id(name);
+        let shelf = plan_shelf(bench, id);
+        let _ = bench.app.shelves.set_focus(Some(Spot { shelf, book: id }));
+        bench.settle();
+    };
+    focus(&mut bench, "Série A/Ch 78.cbz");
+    bench.picture("95-many-new-card");
+
+    let folder = bench.books().join("Série A");
+    for chapter in 40..63 {
+        fs::remove_file(folder.join(format!("Ch {chapter}.cbz"))).unwrap();
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    let _ = bench.app.shelves.set_focus(None);
+    bench.picture("96-many-gone");
+    focus(&mut bench, "Série A/Ch 45.cbz");
+    bench.picture("96-many-gone-card");
+    let marked = bench.book_id("Série A/Ch 5.cbz");
+    bench.app.send(Command::AddBookmark {
+        book: marked,
+        place: Place::default(),
+        note: String::new(),
+    });
+    bench.settle();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    let _ = bench.app.shelves.set_focus(None);
+    for (name, width, height) in [
+        ("97-lost-240x400", 240.0, 400.0),
+        ("97-lost-420x700", 420.0, 700.0),
+        ("97-lost-1920x1080", 1_920.0, 1_080.0),
+    ] {
+        bench.resize(Size::new(width, height));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.resize(Size::new(420.0, 700.0));
+    bench.settle();
+    focus(&mut bench, "Série A/Ch 5.cbz");
+    bench.picture("97-lost-card");
+    bench.theme("stellar_blade", "kaya");
+    bench.picture("97-lost-card-dark");
+    bench.theme("stellar_blade", "enya");
+    bench.resize(DRAWING);
+    bench.settle();
+
+    let path = bench.books().join("Le Long Hiver/Tome 5.cbz");
+    let mut book = Cbz::new();
+    for page in 0..8 {
+        book = book.file(&format!("{page:03}.jpg"), cover(page, 0.1 * page as f32));
+    }
+    let whole = book.bytes();
+    fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    focus(&mut bench, "Tome 5.cbz");
+    bench.picture("98-damaged-card");
+    bench.app.sheet = Some(Sheet::new(bench.book_id("Tome 5.cbz")));
+    bench.picture("98-damaged-sheet");
+    bench.app.sheet = None;
+    bench.open("Tome 5.cbz");
+    bench.picture("98-damaged-opened");
+    for _ in 0..9 {
+        bench.key(Named::ArrowRight);
+        bench.settle();
+        if bench.app.reader.as_ref().unwrap().offered().is_some() {
+            break;
+        }
+    }
+    bench.picture("98-damaged-end");
+    bench.type_text("l");
+    bench.settle();
+    bench.key(Named::End);
+    bench.settle();
+    bench.picture("98-damaged-end-of-strip");
+}
+
+fn plan_shelf(bench: &Bench, book: BookId) -> shelves::Shelf {
+    let (series, _) = bench.app.library().find(book).unwrap();
+    shelves::Shelf::Series(series.folder.clone())
 }
 
 fn sheet_pictures(bench: &mut Bench) {

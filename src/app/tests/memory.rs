@@ -67,6 +67,15 @@ fn a_volume_opens_with_enter_and_closes_with_escape() {
     bench.key(Named::Enter);
     bench.settle();
     assert!(!bench.app.is_reading() && bench.app.shelves.is_unbound());
+    let books = &bench.app.library().series[0].books;
+    let is_bound = |book: &Book| {
+        let spot = Spot {
+            shelf: focus.shelf.clone(),
+            book: book.id,
+        };
+        bench.app.shelves.volume_at(&spot).is_some()
+    };
+    assert!(!books[..40].iter().any(is_bound), "each one shows");
     let first = bench.book("Ch 1.cbz").id;
     let opened = bench.app.shelves.focus().cloned().unwrap();
     assert_eq!(opened.book, first);
@@ -113,6 +122,52 @@ fn going_on_opens_the_last_book_at_its_page() {
     bench.send(Message::Request(Request::Resume));
     bench.settle();
     assert_eq!(bench.reading(), "Tome 2");
+}
+
+/// "Open with" and `levoire FILE` open books that are in none of the folders.
+#[test]
+fn going_on_opens_a_book_from_outside_of_the_folders_when_it_was_the_last_one() {
+    let mut bench = volumes();
+    bench.read("Tome 1.cbz", 0.2, 1);
+    let outside = bench.folder.path().join("Dehors.cbz");
+    pages(&[1, 2, 3, 4, 5, 6]).save(&outside);
+    bench.send(Message::Request(Request::Open(outside.clone())));
+    bench.settle();
+    for _ in 0..3 {
+        bench.key(Named::ArrowRight);
+        bench.settle();
+    }
+    let page = bench.page_shown();
+    assert!(page > 0);
+    let resumed = |bench: &mut Bench| {
+        bench.app.resume = true;
+        bench.settle();
+        (bench.reading().to_string(), bench.page_shown())
+    };
+    let mut bench = bench.restart();
+    assert_eq!(resumed(&mut bench), ("Dehors".into(), page));
+    // The shelves are for the books of the folders.
+    bench.key(Named::Escape);
+    bench.settle();
+    assert_eq!(bench.app.library().last_read().unwrap().title, "Tome 1");
+
+    // Without its file, the one before is the last.
+    fs::remove_file(&outside).unwrap();
+    let mut bench = bench.restart();
+    assert_eq!(resumed(&mut bench), ("Tome 1".into(), 1));
+}
+
+#[test]
+fn going_on_opens_a_book_from_outside_when_the_folders_have_none() {
+    let mut bench = volumes();
+    let outside = bench.folder.path().join("Dehors.cbz");
+    pages(&[1, 2, 3, 4, 5, 6]).save(&outside);
+    bench.send(Message::Request(Request::Open(outside)));
+    bench.settle();
+    let mut bench = bench.restart();
+    bench.app.resume = true;
+    bench.settle();
+    assert_eq!(bench.reading(), "Dehors");
 }
 
 #[test]
@@ -214,6 +269,120 @@ fn a_file_that_changed_opens_at_the_same_page_and_says_its_new_number() {
     assert!(!bench.says(&words));
 }
 
+/// A folder is extracted again, or copied slowly over itself: it lacks pages for
+/// a moment, and nothing tells that they will come back.
+#[test]
+fn a_place_waits_for_the_pages_of_a_folder_to_be_back() {
+    let mut bench = volumes();
+    let folder = bench.books().join("B/Tome 3");
+    fs::create_dir_all(&folder).unwrap();
+    let write = |number: u32| {
+        let page = picture(300, 400 + number, ImageFormat::Png);
+        fs::write(folder.join(format!("{number:03}.png")), page).unwrap();
+    };
+    (1..=9).for_each(write);
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.act_on("Tome 3", SheetAction::Open);
+    for _ in 0..6 {
+        bench.key(Named::ArrowRight);
+        bench.settle();
+    }
+    bench.press(Key::Character("d".into()), keyboard::Modifiers::COMMAND);
+    bench.settle();
+    for _ in 0..2 {
+        bench.key(Named::Escape);
+        bench.settle();
+    }
+    let mark = |bench: &mut Bench| bench.bookmarks("Tome 3")[0].place.position.page;
+    assert_eq!((bench.place("Tome 3"), mark(&mut bench)), (6, 6));
+
+    for number in 5..=9 {
+        fs::remove_file(folder.join(format!("{number:03}.png"))).unwrap();
+    }
+    let mut bench = bench.restart();
+    bench.settle();
+    assert_eq!(bench.book("Tome 3").pages, Some(4));
+    // The book beside the shelves shows what there is.
+    let beside = bench.app.reader.as_ref().unwrap();
+    assert_eq!(beside.position().unwrap().page, 3);
+
+    (5..=9).for_each(write);
+    let mut bench = bench.restart();
+    bench.settle();
+    assert_eq!((bench.place("Tome 3"), mark(&mut bench)), (6, 6));
+    bench.act_on("Tome 3", SheetAction::Open);
+    assert_eq!(bench.page_shown(), 6);
+    let words = t_with("reading_moved", &[("was", "7"), ("is", "7")]);
+    assert!(!bench.says(&words));
+}
+
+#[test]
+fn a_damaged_file_says_what_is_missing_and_is_never_finished_by_itself() {
+    let mut bench = volumes();
+    let whole = pages(&[1, 2, 3, 4, 5, 6, 7, 8]).bytes();
+    let path = bench.books().join("B/Tome 1.cbz");
+    fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    let book = bench.book("Tome 1.cbz");
+    let count = book.pages.unwrap();
+    assert!(book.is_partial && count < 8, "{count}");
+
+    bench.act_on("Tome 1.cbz", SheetAction::Open);
+    assert!(bench.says(&wording::damage(count)));
+    for _ in 0..count {
+        bench.key(Named::ArrowRight);
+        bench.settle();
+    }
+    assert_eq!(bench.reading(), "Tome 1");
+    let name = wording::name(&book);
+    let end = t_with("reading_chapter_damaged", &[("chapter", &name)]);
+    assert!(bench.says(&end));
+    assert!(!bench.says(&t_with("reading_chapter_read", &[("chapter", &name)])));
+    bench.key(Named::Escape);
+    bench.key(Named::Escape);
+    bench.settle();
+    let progress = bench.book("Tome 1.cbz").progress;
+    assert!(!progress.finished && progress.is_under_way());
+
+    // The whole file takes its place, and the reading goes on.
+    fs::write(&path, &whole).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    let book = bench.book("Tome 1.cbz");
+    assert_eq!((book.is_partial, book.pages), (false, Some(8)));
+    bench.act_on("Tome 1.cbz", SheetAction::Open);
+    assert_eq!(bench.page_shown(), count - 1);
+    bench.key(Named::End);
+    bench.settle();
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    assert!(bench.book("Tome 1.cbz").progress.finished);
+}
+
+#[test]
+fn a_book_marked_as_read_gives_its_place_to_the_next_one() {
+    let mut bench = volumes();
+    bench.read("Tome 1.cbz", 0.9, 7);
+    let reading = |bench: &Bench| -> Vec<String> {
+        let reading = bench.app.library().reading().into_iter();
+        reading.map(|book| book.title.clone()).collect()
+    };
+    bench.act_on("Tome 1.cbz", SheetAction::Read(true));
+    assert_eq!(reading(&bench), ["Tome 2"]);
+
+    bench.press(Key::Character("z".into()), keyboard::Modifiers::COMMAND);
+    bench.settle();
+    assert_eq!(
+        (reading(&bench), bench.place("Tome 1.cbz")),
+        (vec!["Tome 1".into()], 7)
+    );
+    // One that is under way can go back to the start at once.
+    bench.act_on("Tome 1.cbz", SheetAction::Read(false));
+    assert_eq!(bench.book("Tome 1.cbz").progress, Progress::default());
+}
+
 #[test]
 fn the_pages_of_a_book_are_measured_once() {
     let mut bench = volumes();
@@ -294,6 +463,7 @@ fn a_copy_is_shown_before_it_takes_the_place_of_the_library() {
         panic!("{:?}", bench.app.copies);
     };
     assert_eq!(copies.len(), 1, "the one of today");
+    assert!(bench.app.library().last_copy.is_some());
     bench.send(Message::Copies(CopiesMessage::Picked(Some(copy))));
     bench.settle();
     let Copies::Chosen(facts) = &bench.app.copies else {

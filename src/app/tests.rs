@@ -5,6 +5,7 @@ mod memory;
 
 use super::*;
 use crate::archive::tests::Cbz;
+use crate::library::Bookmark;
 use crate::picture::tests::page as picture;
 use ::image::ImageFormat;
 use iced::advanced::image::Renderer as _;
@@ -682,13 +683,17 @@ impl Bench {
         self.book(name).progress.place.position.page
     }
 
-    fn bookmarks(&mut self, name: &str) -> Vec<String> {
+    fn bookmarks(&mut self, name: &str) -> Vec<Bookmark> {
         let id = self.book(name).id;
         self.app.sheet = Some(Sheet::new(id));
         self.app.send(Command::ListBookmarks(id));
         self.settle();
-        let sheet = self.app.sheet.take().unwrap();
-        sheet.bookmarks.into_iter().map(|mark| mark.note).collect()
+        self.app.sheet.take().unwrap().bookmarks
+    }
+
+    fn notes(&mut self, name: &str) -> Vec<String> {
+        let marks = self.bookmarks(name).into_iter();
+        marks.map(|mark| mark.note).collect()
     }
 }
 
@@ -756,8 +761,8 @@ fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
     bench.send(Message::Reading(reading::Message::Typed("new note".into())));
     bench.send(Message::Reading(reading::Message::Submit));
     bench.settle();
-    assert_eq!(bench.bookmarks("Ch 1.cbz"), ["new note"]);
-    assert_eq!(bench.bookmarks("Ch 2.cbz"), ["old note"]);
+    assert_eq!(bench.notes("Ch 1.cbz"), ["new note"]);
+    assert_eq!(bench.notes("Ch 2.cbz"), ["old note"]);
 }
 
 #[test]
@@ -775,7 +780,7 @@ fn a_bookmark_taken_away_can_come_back() {
     let button = bench.ui().find("Annuler").unwrap();
     bench.click(button.visible_bounds().unwrap().center());
     bench.settle();
-    assert_eq!(bench.bookmarks("Tome 1.cbz"), ["the bridge"]);
+    assert_eq!(bench.notes("Tome 1.cbz"), ["the bridge"]);
 }
 
 #[test]

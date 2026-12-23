@@ -80,6 +80,33 @@ pub fn count_read(books: &[Book]) -> String {
     }
 }
 
+/// What else there is to know of books bound together: "6 new, 15 files gone".
+/// `absent` is how many numbers are not there. `None` when all is well.
+pub fn volume_facts(books: &[Book], absent: usize) -> Option<String> {
+    let count = |is_so: fn(&Book) -> bool| books.iter().filter(|book| is_so(book)).count();
+    let facts: Vec<String> = [
+        ("volume_new", count(|book| book.is_new)),
+        ("volume_begun", count(|book| book.progress.is_under_way())),
+        ("volume_marked", count(|book| book.is_marked)),
+        (
+            "volume_gone",
+            count(|book| book.presence == Presence::Missing),
+        ),
+        ("volume_absent", absent),
+        ("volume_damaged", count(Book::is_damaged)),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(key, count)| counted(key, count))
+    .collect();
+    (!facts.is_empty()).then(|| facts.join(", "))
+}
+
+/// For a damaged file that lost some of its pages, with how many are left.
+pub fn damage(pages: usize) -> String {
+    counted("book_partial", pages)
+}
+
 /// "yesterday at 21:04", for the middle of a sentence.
 pub fn moment(moment: &Moment) -> String {
     let time = ("time", moment.time.as_str());
@@ -163,6 +190,10 @@ pub fn state(book: &Book) -> String {
         (Presence::Here, None) => {}
     }
     let progress = &book.progress;
+    if progress.is_under_way() && book.is_partial {
+        // Of how many pages is not known.
+        return t("state_begun").to_string();
+    }
     if progress.is_under_way() {
         return t_with("state_reading", &[("percent", &percent(progress.share))]);
     }
@@ -359,6 +390,14 @@ mod tests {
             "unreadable_places",
             "copies_of_file",
             "found_new",
+            "found_gone",
+            "volume_new",
+            "volume_begun",
+            "volume_marked",
+            "volume_gone",
+            "volume_absent",
+            "volume_damaged",
+            "book_partial",
             "action_forget_series",
             "copy_books",
             "copy_series",

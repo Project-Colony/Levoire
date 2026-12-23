@@ -8,6 +8,8 @@ use iced::futures::Stream;
 use iced::futures::channel::mpsc;
 use image::RgbaImage;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
@@ -59,12 +61,23 @@ impl OpenBook {
     }
 }
 
+/// Set when nobody waits for a book any more.
+struct Leaving(Arc<AtomicBool>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Opens a book and reads its description. `mode` is the one chosen or guessed
 /// before for this series. Without it, the pages are looked at, which takes a
-/// moment longer.
+/// moment longer. Dropping the future stops the unpacking of an archive.
 pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<OpenBook, BookError> {
+    let left = Arc::new(AtomicBool::new(false));
+    let _leaving = Leaving(left.clone());
     tokio::task::spawn_blocking(move || {
-        let archive = Archive::open(&path)?;
+        let archive = Archive::open_while(&path, &|| !left.load(Ordering::Relaxed))?;
         let info = archive.info();
         let mode = mode.unwrap_or_else(|| match info.direction {
             // Only a manga is read from right to left.
