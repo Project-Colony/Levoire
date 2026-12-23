@@ -137,6 +137,8 @@ progress.
 
 ![A page of a novel, with the names of its chapters beside the line](assets/screenshots/novel.png)
 
+![A page of a PDF, with the places that a search found on the page and beside the line](assets/screenshots/document.png)
+
 A damaged page shows a message in its place and the others can still be read. When
 an archive is cut or broken, Levoire reads the pages it finds, says that the rest
 is missing, and does not count the book as read by itself.
