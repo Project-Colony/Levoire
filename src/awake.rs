@@ -82,6 +82,8 @@ mod session {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::{BufRead, BufReader, stdin};
+        use std::process::{Child, Command, Stdio};
         use std::sync::mpsc::{Sender, channel};
 
         /// Answers like the service of a desktop.
@@ -135,6 +137,81 @@ mod session {
             assert_eq!(next(), format!("held by {}", crate::NAME));
             drop(awake);
             assert_eq!(next(), "released 42");
+        }
+
+        /// Ends the program with the test.
+        struct Running(Child);
+
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// The way through a real bus, which is one of the test: this same test
+        /// is started again as the program whose session it is.
+        #[test]
+        fn the_service_is_found_on_the_bus_of_the_session() {
+            const NAME: &str = "the_service_is_found_on_the_bus_of_the_session";
+            const INSIDE: &str = "LEVOIRE_TEST_INSIDE_A_SESSION";
+            if std::env::var_os(INSIDE).is_some() {
+                drop(zbus::block_on(ask()).unwrap());
+                // Until the other end has heard it.
+                let _ = stdin().read_line(&mut String::new());
+                return;
+            }
+            let folder = tempfile::tempdir().unwrap();
+            let config = folder.path().join("bus.conf");
+            let rules = format!(
+                "<busconfig><type>session</type><listen>unix:dir={}</listen>
+                <policy context='default'><allow send_destination='*' eavesdrop='true'/>
+                <allow eavesdrop='true'/><allow own='*'/></policy>
+                </busconfig>",
+                folder.path().display()
+            );
+            std::fs::write(&config, rules).unwrap();
+            let bus = Command::new("dbus-daemon")
+                .args(["--nofork", "--nopidfile", "--print-address"])
+                .arg(format!("--config-file={}", config.display()))
+                .stdout(Stdio::piped())
+                .spawn();
+            let Ok(mut bus) = bus.map(Running) else {
+                eprintln!("not tried: dbus-daemon is not installed");
+                return;
+            };
+            let mut address = String::new();
+            let mut said = BufReader::new(bus.0.stdout.take().unwrap());
+            said.read_line(&mut address).unwrap();
+            let address = address.trim();
+
+            let (said, heard) = channel();
+            let _desktop = zbus::block_on(async {
+                zbus::connection::Builder::address(address)?
+                    .method_timeout(Duration::from_secs(10))
+                    .serve_at("/org/freedesktop/ScreenSaver", Desktop(said))?
+                    .name("org.freedesktop.ScreenSaver")?
+                    .build()
+                    .await
+            })
+            .unwrap();
+            let path = format!("{}::{NAME}", module_path!());
+            let path = path.split_once("::").unwrap().1;
+            let mut program = Running(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", path, "--nocapture"])
+                    .env("DBUS_SESSION_BUS_ADDRESS", address)
+                    .env(INSIDE, "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let next = || heard.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(next(), format!("held by {}", crate::NAME));
+            assert_eq!(next(), "released 42");
+            drop(program.0.stdin.take());
+            assert!(program.0.wait().unwrap().success());
         }
 
         /// Nothing answers at the other end.
