@@ -1161,7 +1161,7 @@ impl Reading {
     /// The space above a book smaller than the window, which is in the middle of
     /// it unless something follows.
     fn unused(&self) -> f64 {
-        if self.band > 0.0 || self.goes_on {
+        if self.mode == Mode::Strip && (self.band > 0.0 || self.goes_on) {
             return 0.0;
         }
         ((self.view.1 - self.length()) / 2.0).max(0.0)

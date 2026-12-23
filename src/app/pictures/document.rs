@@ -244,4 +244,32 @@ fn pictures_of_documents() {
     bench.open("Piège.pdf");
     bench.settle();
     bench.picture("323-file-left-alone");
+    bench.key(Named::Escape);
+    bench.settle();
+
+    // Other windows and other colours.
+    bench.write_document("Les marées.pdf", &report());
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.theme("stellar_blade", "tachy");
+    bench.open("Les marées.pdf");
+    bench.command("f");
+    bench.typed("heure");
+    bench.late();
+    bench.picture("330-document-dark");
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.resize(Size::new(420.0, 760.0));
+    bench.settle();
+    bench.tap("c");
+    bench.picture("331-document-narrow-contents");
+    bench.key(Named::Escape);
+    bench.command("f");
+    bench.typed("heure");
+    bench.settle();
+    bench.picture("332-document-narrow-find");
+    bench.key(Named::Escape);
+    bench.press(Key::Named(Named::Tab), Modifiers::empty());
+    bench.settle();
+    bench.picture("333-document-narrow-controls");
 }
