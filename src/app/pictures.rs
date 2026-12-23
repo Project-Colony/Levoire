@@ -375,7 +375,7 @@ fn empty_pictures() {
     let mut bench = Bench::new(DRAWING, true);
     bench.app.knows_library = false;
     bench.picture("23-searching");
-    for name in ["a.epub", "b.epub", "c.pdf"] {
+    for name in ["a.epub", "b.epub", "c.mobi"] {
         fs::write(bench.books().join(name), "x").unwrap();
     }
     bench.send(Message::Refresh);
@@ -701,7 +701,7 @@ fn long_name_pictures(bench: &mut Bench) {
     let mut folders = bench.app.prefs.folders.clone();
     let away = "/run/media/tester/Disque Externe 4 To/Lectures/BD et manhwa";
     folders.push(away.into());
-    fs::write(bench.books().join("a.pdf"), "x").unwrap();
+    fs::write(bench.books().join("a.mobi"), "x").unwrap();
     fs::write(bench.books().join("b.epub"), "x").unwrap();
     bench.app.send(Command::SetFolders(folders));
     bench.settle();

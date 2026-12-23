@@ -178,6 +178,10 @@ fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, 
         match cover_of(archive, page, None) {
             Ok(cover) => return Ok(Some(cover)),
             Err(PageError::Unreadable(reason)) => return Err(BookError::Unreadable(reason)),
+            Err(PageError::Dangerous) => {
+                tracing::warn!("no cover: page {} is dangerous", archive.page_name(page));
+                break;
+            }
             Err(error) => {
                 tracing::info!("no cover from {}: {error:?}", archive.page_name(page));
             }

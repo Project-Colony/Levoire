@@ -127,11 +127,11 @@ fn the_books_of_a_folder_appear_then_their_covers() {
     desk.add("a/10.cbz", 2);
     desk.add("a/9.cbz", 1);
     fs::write(desk.books().join("broken.cbz"), "not an archive").unwrap();
-    fs::write(desk.books().join("other.pdf"), "").unwrap();
+    fs::write(desk.books().join("other.mobi"), "").unwrap();
     desk.use_books();
 
     let library = desk.settled();
-    assert_eq!(library.others, BTreeMap::from([("pdf", 1)]));
+    assert_eq!(library.others, BTreeMap::from([("mobi", 1)]));
     assert_eq!(paths(&library), ["a/9.cbz", "a/10.cbz", "books/broken.cbz"]);
     let folder = &library.folders[0];
     assert!(folder.available && folder.watched);
@@ -322,7 +322,7 @@ fn a_file_outside_the_library_keeps_its_place_too() {
         Err(BookError::Missing)
     );
     assert_eq!(
-        desk.open(PathBuf::from("a.pdf")),
+        desk.open(PathBuf::from("a.mobi")),
         Err(BookError::NotSupported)
     );
 }

@@ -5,6 +5,7 @@
 use super::pages::Picture;
 use crate::archive::Archive;
 use crate::library::{SMALL_PAGES, write_to_cache};
+use crate::pdf::Pdf;
 use crate::picture::{Margins, Shown};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{self, UnboundedSender};
@@ -132,6 +133,9 @@ impl Plan {
                     return None;
                 }
                 thread::sleep(TURN);
+            }
+            if archive.pdf().is_some_and(Pdf::is_fragile) {
+                break;
             }
             let Ok(small) = archive.page_picture(*page, WIDTH) else {
                 continue;

@@ -2,15 +2,16 @@
 
 # Levoire
 
-**Reader for comics, manhwa and novels, with a library drawn as shelves.**
+**Reader for comics, manhwa, novels and PDF files, with a library drawn as shelves.**
 
 </div>
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macOS-lightgrey)](#installation)
 
-Levoire reads the CBZ, CBR, CB7, CBT and EPUB files of the folders you choose,
-and folders of pictures, and leaves them where they are. What you are reading faces
+Levoire reads the CBZ, CBR, CB7, CBT, EPUB and PDF files of the folders you choose,
+and folders of pictures, and leaves them where they are. PDF works on Linux only
+for now. What you are reading faces
 you on the first shelf, with a ribbon at your place. Under it, each series is a
 row of numbered spines, in a full colour once read and a pale one before. An
 open book leaves nothing on the screen but the page and a thin line for the
@@ -22,7 +23,8 @@ progress.
 > the reading and the window, and run on Linux and Windows. Nobody has used
 > Levoire on a real desktop yet, and the code for macOS has only been
 > type-checked. CBR, CB7 and EPUB were tried with small files made for the tests,
-> not with those of a real library. PDF is planned, and not read yet.
+> not with those of a real library. PDF was tried with 78 documents that come with
+> Linux packages, 1,114 pages in all.
 
 ## What it does
 
@@ -107,6 +109,23 @@ progress.
   is long. Novels in one folder stand together under its name. Those that name the
   same series in their description, or have the same title with another number, are
   a series. An EPUB with nothing but pictures opens as a comic.
+- A PDF is read page by page or as one long strip, in the same view as a comic. It
+  starts as a strip, or page by page when most of its pages are wider than long, as
+  slides are. Each page is drawn again at every zoom, so it stays sharp. `C` opens the
+  table of contents, whose chapters are also marks on the line at the edge.
+- `Ctrl+F` searches in a PDF too, and gives the places as it finds them. A word cut at
+  the end of a line is found whole. When the pages are scans without words, Levoire
+  says so.
+- With the pointer on a link inside the PDF, the place it goes to shows in a small
+  window. `N` goes from link to link, and Enter follows one. As in a novel, a link, a
+  search or the contents leave your place where you were reading.
+- When the open PDF is written again, by LaTeX or Typst for example, the new version
+  takes its place once the file has not changed for half a second. You stay at the
+  same line of the same page, and the old pages show until then.
+- A PDF with a password asks for it each time. Levoire does not write the password,
+  nor any picture of the pages, on the disk.
+- Each PDF has a spine of its own, under the name of its folder. Those with the same
+  name and another number are a series.
 - "Read without a trace" opens a book and writes nothing about it.
 - A bookmark marks the exact line and can have a short note.
 - Everything can be done without a mouse. `F1` lists the keys.
@@ -125,10 +144,20 @@ Files are read with limits: 8 GB and 20,000 entries for an archive, 4 GB once a
 CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. The text of a
 novel can have 20 MB and 200,000 paragraphs for a chapter, 64 MB in all, and take
 256 MB of memory. An archive with a password, or a novel locked by its shop, is
-not opened. From the style sheets of a novel, Levoire takes what is bold, in
+not opened.
+
+A PDF can have 2 GB and 20,000 pages. Another process draws it. This process gets the
+open file and nothing else. The system gives it 2 GB of memory besides the size of the
+file, and Levoire gives it 20 seconds for a page. A page that takes more shows a message,
+and the others can still be read. After 3 such ends in a minute, Levoire leaves the file
+alone, and does not open it again by itself until the file changes. Windows and macOS
+have no such limit in Levoire yet, which is why PDF is not read there. Forms cannot be
+filled in, and Levoire never writes in a PDF.
+
+From the style sheets of a novel, Levoire takes what is bold, in
 italics, centred, raised or hidden. A table is written row by row, and SVG
-drawings are replaced by their description. The text cannot be selected, because
-iced 0.14 has no way to do it.
+drawings are replaced by their description. The text of a novel or a PDF cannot be
+selected, because iced 0.14 has no way to do it.
 
 `levoire resume` opens the last book at your place, also when it is not in one of
 your folders. On Linux, Preferences, General shows the line that gives this
@@ -229,6 +258,7 @@ network code and connects to no server.
 | Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
 | Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes, the 40 letters after your place in a novel and the sentence of each bookmark, small pictures of the covers you chose and of the images you skip. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
 | A book you forget | deleted when Levoire closes | its line in the library, its bookmarks and its cover. With the last book of a series go the cover you chose for it and the images you skipped. The copies made before still have them |
+| A PDF you open | in memory, while it is open | the whole file, in the process that draws it, and the password if you typed one. A PDF with a password has no cover and no small pictures in the cache |
 | A CBR or CB7 you open | on this computer, while it is open | its pages go to a file without a name in the cache folder, which the system deletes when the book or the program closes |
 | The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book, and one with all the pages of each of the last 200 chapters you read. Preferences, Library clears them |
 | Log | stored on this computer | `levoire.log` in the data folder: the version, how many books each search found, then warnings and errors from the program and its graphics libraries. They can hold the paths of your folders and books, and the names of the pages inside. Each launch starts the file over |

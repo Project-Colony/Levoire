@@ -295,7 +295,8 @@ fn only_the_formats_levoire_reads_are_books() {
     assert!(is_book(Path::new("a/b.cbz")));
     assert!(is_book(Path::new("B.CBZ")));
     assert!(is_book(Path::new("a.cbr")) && is_book(Path::new("a.Cb7")));
-    for other in ["a.pdf", "a.zip", "cbz", ".cbz"] {
+    assert_eq!(is_book(Path::new("a.pdf")), cfg!(target_os = "linux"));
+    for other in ["a.mobi", "a.zip", "cbz", ".cbz"] {
         assert!(!is_book(Path::new(other)), "{other}");
     }
 }

@@ -668,6 +668,7 @@ impl Reader {
             self.find = None;
             self.link = None;
             self.peek = None;
+            self.type_password(String::new());
             self.controls_held = false;
             self.controls.turn(false, desk.now);
         }
@@ -702,7 +703,13 @@ impl Reader {
             open.chapters
                 .update_all(|reading| set_view(reading, view, scale, zoom));
         }
-        Task::batch([self.arrange_novel(), self.load()])
+        // The field for the password only shows once the book is in its place.
+        let field = if settles {
+            self.ask_password()
+        } else {
+            Task::none()
+        };
+        Task::batch([self.arrange_novel(), self.load(), field])
     }
 
     fn view_size(&self) -> Size {
@@ -1171,15 +1178,14 @@ impl Reader {
                 }
                 Task::batch([self.open_neighbours(desk.library), self.load()])
             }
-            Message::Decoded(page) if page.error() == Some(&PageError::Refused) => {
-                if let Stage::Open(open) = &self.stage
+            Message::Decoded(page) => {
+                if page.error() == Some(&PageError::Refused)
+                    && let Stage::Open(open) = &self.stage
                     && page.is_of(&open.current.archive)
                 {
                     self.refuse(desk);
+                    return Task::none();
                 }
-                Task::none()
-            }
-            Message::Decoded(page) => {
                 let handles: Vec<_> = page
                     .picture()
                     .map(|picture| {

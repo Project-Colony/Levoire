@@ -1,5 +1,6 @@
 //! How the books are named and described in the window.
 
+use crate::archive::PDF_EXTENSION;
 use crate::i18n::{t, t_with};
 use crate::library::{Book, Kind, Library, Moment, Presence, Series};
 use colony_ui::Typography;
@@ -351,7 +352,15 @@ pub fn other_formats(library: &Library) -> Option<String> {
         .keys()
         .map(|name| name.to_uppercase())
         .collect();
-    (others > 0).then(|| counted("other_formats", others).replace("{formats}", &names.join(", ")))
+    let words = || {
+        let words = counted("other_formats", others).replace("{formats}", &names.join(", "));
+        if library.others.contains_key(PDF_EXTENSION) {
+            format!("{words} {}", t("other_formats_pdf"))
+        } else {
+            words
+        }
+    };
+    (others > 0).then(words)
 }
 
 #[cfg(test)]

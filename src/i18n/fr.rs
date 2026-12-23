@@ -106,6 +106,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("foot_add_folder", "Ajouter un dossier"),
     (
+        "other_formats_pdf",
+        "Les PDF marchent sous Linux pour l’instant.",
+    ),
+    (
         "other_formats",
         "Vos dossiers contiennent {count} fichiers d’un autre format ({formats}).",
     ),

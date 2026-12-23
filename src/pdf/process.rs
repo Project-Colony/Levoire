@@ -205,6 +205,12 @@ impl Pdf {
         }
     }
 
+    /// Whether a page of it ended the process. What can wait is not done then: only
+    /// the pages that the reader looks at can have the whole file refused.
+    pub fn is_fragile(&self) -> bool {
+        !self.0.state().deaths.is_empty()
+    }
+
     /// Tries again the pages that ended the process: the reader asks for it.
     pub fn forgive(&self) {
         let mut state = self.0.state();

@@ -47,6 +47,10 @@ impl Pdf {
         match self.0 {}
     }
 
+    pub fn is_fragile(&self) -> bool {
+        match self.0 {}
+    }
+
     pub fn forgive(&self) {
         match self.0 {}
     }

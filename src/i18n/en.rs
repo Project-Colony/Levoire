@@ -99,6 +99,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "“{folder}” left the shelves. Its files and your place in them are kept.",
     ),
     ("foot_add_folder", "Add a folder"),
+    ("other_formats_pdf", "PDF works on Linux for now."),
     (
         "other_formats",
         "Your folders have {count} files in another format ({formats}).",

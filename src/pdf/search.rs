@@ -60,6 +60,9 @@ impl Words {
         if let Some(text) = kept().pages.get(&page) {
             return text.clone();
         }
+        if self.pdf.is_fragile() {
+            return Arc::default();
+        }
         let text = self.pdf.words(page).unwrap_or_else(|error| {
             tracing::info!("the words of page {} are not read: {error:?}", page + 1);
             Text::default()

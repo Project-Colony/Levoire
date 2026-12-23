@@ -20,9 +20,9 @@ const DEEPEST: usize = 32;
 /// What people also keep with their comics. It is counted, to say why these
 /// files are not on the shelves.
 const OTHER_FORMATS: &[&str] = if cfg!(target_os = "linux") {
-    &[]
+    &["azw3", "djvu", "mobi"]
 } else {
-    &[archive::PDF_EXTENSION]
+    &["azw3", "djvu", "mobi", archive::PDF_EXTENSION]
 };
 
 /// A book on the disk.
@@ -749,7 +749,7 @@ mod tests {
             "2.CBZ",
             ".Trash-1000/3.cbz",
             ".4.cbz",
-            "5.pdf",
+            "5.mobi",
             "6.epub",
             "folder.cbz/7.cbz",
         ] {
@@ -768,7 +768,7 @@ mod tests {
             ]
         );
         assert!(scan.unreadable.is_empty());
-        assert_eq!(scan.others, BTreeMap::from([("pdf", 1)]));
+        assert_eq!(scan.others, BTreeMap::from([("mobi", 1)]));
     }
 
     #[cfg(unix)]
