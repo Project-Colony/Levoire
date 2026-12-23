@@ -147,6 +147,13 @@ pub fn bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'
 pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> {
     let find = reader.novel().and_then(OpenNovel::find);
     let query = find.map_or("", |find| find.query.as_str());
+    // Beside the buttons, or above them in a window without the room for both.
+    let beside = reader.size.width - 210.0 * typo.scale;
+    let width = if beside > 110.0 * typo.scale {
+        beside.min(230.0 * typo.scale)
+    } else {
+        (reader.size.width - 90.0).max(60.0)
+    };
     let field = text_input(t("novel_find_hint"), query)
         .id(FIELD)
         .on_input(Message::Typed)
@@ -154,7 +161,7 @@ pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Messa
         .size(typo.sz(13))
         .font(typo.regular)
         .padding([7, 10])
-        .width((230.0 * typo.scale).min(reader.size.width - 90.0).max(60.0))
+        .width(width)
         .style(buttons::field_style);
     let state = find.map(|find| find.state()).unwrap_or_default();
     let state = text(state)
