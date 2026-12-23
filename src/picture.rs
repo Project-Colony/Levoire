@@ -80,6 +80,14 @@ pub struct Shown {
     pub margins: Margins,
 }
 
+impl Shown {
+    /// Whether one empty band is the whole page.
+    pub fn is_of_one_colour(&self) -> bool {
+        let first = self.bands.first();
+        first.is_some_and(|band| band.start == 0.0 && band.end == 1.0)
+    }
+}
+
 /// Decodes a page and reduces it to `width` pixels. A page already narrower
 /// keeps its size: enlarging it here would only cost memory.
 pub fn decode(bytes: &[u8], width: u32) -> Result<RgbaImage, PageError> {

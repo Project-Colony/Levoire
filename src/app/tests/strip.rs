@@ -52,6 +52,45 @@ impl Bench {
         place(self.position()) - place(position)
     }
 
+    fn wheel(&mut self, notches: f32) {
+        self.point(Point::new(500.0, 200.0), [wheel(notches)]);
+        self.settle();
+    }
+
+    /// Reads a little of a book at a place, and closes it.
+    fn leave_at(&mut self, name: &str, page: usize, offset: f64) -> Progress {
+        self.act_on(name, SheetAction::Open);
+        self.do_now(Action::GoTo(Position { page, offset }));
+        self.settle();
+        self.close_it();
+        let progress = self.book(name).progress;
+        assert!(progress.is_under_way() && progress.place.position.page == page);
+        progress
+    }
+
+    fn close_it(&mut self) {
+        // The first one can take away what is offered at the end of a chapter.
+        for _ in 0..2 {
+            if self.reader().is_whole() {
+                self.key(Named::Escape);
+                self.settle();
+            }
+        }
+        assert!(!self.reader().is_whole());
+    }
+
+    /// How many lines a table of the library has.
+    fn rows(&self, table: &str) -> i64 {
+        let database = self.folder.path().join("data/library.db");
+        let database = rusqlite::Connection::open(database).unwrap();
+        let count = format!("SELECT count(*) FROM {table}");
+        database.query_row(&count, [], |row| row.get(0)).unwrap()
+    }
+
+    fn words(&self, key: &str) -> bool {
+        self.ui().find(t(key)).is_ok()
+    }
+
     fn read_to_the_end(&mut self, title: &str) {
         for _ in 0..60 {
             if self.reading() != title {
@@ -451,6 +490,376 @@ fn a_look_at_a_detail_changes_neither_the_place_nor_the_size() {
         bench.key(Named::Escape);
         bench.settle();
         assert_eq!(bench.book("Ch 1.cbz").progress.place.position, before);
+    }
+}
+
+/// The key is still held when the page moves: the move wins, whatever chapter it
+/// ends in, and letting the key go changes nothing.
+#[test]
+fn a_move_ends_the_look_at_a_detail_and_stays_in_its_own_book() {
+    // Over the end of a chapter and back over its start.
+    let mut bench = chapters(3);
+    bench.open_first();
+    for (page, offset, key, title) in [
+        (2, 0.9, Named::Space, "Ch 2"),
+        (0, 0.0, Named::PageUp, "Ch 1"),
+    ] {
+        bench.do_now(Action::GoTo(Position { page, offset }));
+        bench.settle();
+        bench.press_down(letter("z"));
+        bench.settle();
+        for _ in 0..6 {
+            bench.key(key);
+            bench.settle();
+            if bench.reading() == title {
+                break;
+            }
+        }
+        assert_eq!(bench.reading(), title);
+        let place = bench.position();
+        bench.let_go(letter("z"));
+        bench.settle();
+        assert_eq!((bench.reading(), bench.position()), (title, place));
+    }
+    bench.close_it();
+    let read = |name: &str| bench.book(name).progress.finished;
+    assert!(read("Ch 1.cbz") && !read("Ch 2.cbz"));
+}
+
+#[test]
+fn a_page_turned_back_during_the_look_goes_to_the_book_before() {
+    let mut bench = volumes();
+    let was = bench.leave_at("Tome 1.cbz", 4, 0.0);
+    bench.act_on("Tome 2.cbz", SheetAction::Open);
+    bench.press_down(letter("z"));
+    bench.settle();
+    bench.key(Named::ArrowLeft);
+    bench.settle();
+    bench.let_go(letter("z"));
+    bench.settle();
+    assert_eq!((bench.reading(), bench.page_shown()), ("Tome 1", 8));
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    assert_eq!((bench.reading(), bench.page_shown()), ("Tome 2", 0));
+    bench.close_it();
+    assert_eq!(bench.book("Tome 1.cbz").progress.place, was.place);
+    assert!(!bench.book("Tome 1.cbz").progress.finished);
+}
+
+#[test]
+fn a_jump_and_a_click_end_the_look_too() {
+    let mut bench = volumes();
+    bench.open_first();
+    bench.press_down(letter("z"));
+    bench.settle();
+    bench.key(Named::End);
+    bench.let_go(letter("z"));
+    bench.settle();
+    assert_eq!(bench.page_shown(), 8);
+    bench.key(Named::Home);
+    let side = Point::new(WINDOW.width - 100.0, 300.0);
+    bench.point(side, []);
+    bench.press_down(letter("z"));
+    bench.settle();
+    bench.click(side);
+    bench.let_go(letter("z"));
+    bench.settle();
+    assert_eq!(bench.page_shown(), 1);
+}
+
+#[test]
+fn a_look_over_the_start_of_a_chapter_changes_nothing_of_the_one_before() {
+    let mut bench = chapters(3);
+    let was = bench.leave_at("Ch 1.cbz", 1, 0.2);
+    bench.act_on("Ch 2.cbz", SheetAction::Open);
+    bench.wheel(1.0);
+    assert_eq!(bench.reading(), "Ch 1");
+    assert!(bench.words("reading_return"));
+    assert!(!bench.reader().has_proposal(), "only after reading");
+    // Long enough to save the place.
+    bench.send(Message::Tick(Instant::now() + Duration::from_secs(9)));
+    bench.wheel(-1.0);
+    bench.wheel(-1.0);
+    assert_eq!(bench.reading(), "Ch 2");
+    assert_eq!(bench.book("Ch 1.cbz").progress, was);
+
+    // Further up, it is a place like another. Leaving by the end gives it back.
+    bench.wheel(9.0);
+    bench.wheel(9.0);
+    bench.send(Message::Tick(Instant::now() + Duration::from_secs(9)));
+    bench.settle();
+    assert_eq!(bench.reading(), "Ch 1");
+    let there = bench.book("Ch 1.cbz").progress;
+    assert!(there.place != was.place && !there.finished);
+    for _ in 0..9 {
+        if bench.reading() != "Ch 1" {
+            break;
+        }
+        bench.wheel(-9.0);
+    }
+    assert_eq!(bench.book("Ch 1.cbz").progress, was);
+
+    // One step back goes to it, and the reading goes on from there to the end.
+    bench.key(Named::Home);
+    bench.settle();
+    bench.wheel(1.0);
+    for _ in 0..2 {
+        bench.key(Named::Backspace);
+        bench.settle();
+    }
+    assert_eq!(
+        (bench.reading(), bench.position()),
+        ("Ch 1", was.place.position)
+    );
+    bench.read_to_the_end("Ch 1");
+    bench.settle();
+    assert!(bench.book("Ch 1.cbz").progress.finished);
+}
+
+#[test]
+fn a_chapter_never_opened_is_not_read_after_a_look_from_the_next_one() {
+    let mut bench = chapters(3);
+    bench.act_on("Ch 2.cbz", SheetAction::Open);
+    for notches in [4.0, -9.0] {
+        bench.wheel(notches);
+        bench.send(Message::Tick(Instant::now() + Duration::from_secs(9)));
+    }
+    bench.settle();
+    assert_eq!(bench.reading(), "Ch 2");
+    assert_eq!(bench.book("Ch 1.cbz").progress, Progress::default());
+    // Read from its start, it is.
+    for _ in 0..30 {
+        bench.wheel(9.0);
+        if bench.reading() == "Ch 1" && bench.position() == Position::default() {
+            break;
+        }
+    }
+    assert_eq!(bench.position(), Position::default());
+    bench.read_to_the_end("Ch 1");
+    bench.settle();
+    assert!(bench.book("Ch 1.cbz").progress.finished);
+}
+
+/// Page by page, there is a page of words between the two.
+#[test]
+fn a_page_turned_back_into_the_book_before_does_not_finish_it() {
+    let mut bench = volumes();
+    bench.act_on("Tome 2.cbz", SheetAction::Open);
+    for key in [Named::ArrowLeft, Named::ArrowLeft, Named::ArrowRight] {
+        bench.key(key);
+        bench.settle();
+        assert_eq!(bench.reading(), "Tome 1");
+    }
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    assert_eq!(bench.reading(), "Tome 2");
+    bench.close_it();
+    assert_eq!(bench.book("Tome 1.cbz").progress, Progress::default());
+}
+
+#[test]
+fn going_on_into_a_chapter_already_started_keeps_the_place_in_it() {
+    let mut bench = chapters(3);
+    let was = bench.leave_at("Ch 2.cbz", 2, 0.2);
+    bench.act_on("Ch 1.cbz", SheetAction::Open);
+    bench.read_to_the_end("Ch 1");
+    bench.settle();
+    assert_eq!((bench.reading(), bench.page_shown()), ("Ch 2", 0));
+    let words = t_with("reading_place_left", &[("page", "3")]);
+    assert!(bench.ui().find(words.as_str()).is_ok());
+    let button = bench.ui().find(t("reading_return")).unwrap();
+    // Closed at once, the place is where it was, on the shelf and beside it.
+    bench.close_it();
+    assert_eq!(bench.book("Ch 2.cbz").progress, was);
+    assert_eq!(bench.position(), was.place.position);
+
+    // The button goes there. Reading for a screen makes a new place.
+    bench.act_on("Ch 1.cbz", SheetAction::Open);
+    bench.key(Named::End);
+    bench.wheel(-4.0);
+    assert_eq!(bench.reading(), "Ch 2");
+    bench.click(button.visible_bounds().unwrap().center());
+    bench.settle();
+    assert_eq!(bench.position(), was.place.position);
+    bench.act_on("Ch 1.cbz", SheetAction::Open);
+    bench.key(Named::End);
+    bench.wheel(-4.0);
+    bench.wheel(-9.0);
+    let read = bench.position();
+    bench.close_it();
+    assert_eq!(bench.reader().book().title, "Ch 2");
+    assert_eq!(bench.book("Ch 2.cbz").progress.place.position, read);
+}
+
+#[test]
+fn a_page_of_one_colour_is_never_offered() {
+    let mut bench = Bench::new(WINDOW, true);
+    for chapter in 1..=5 {
+        let path = bench.books().join(format!("A/Ch {chapter}.cbz"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let blank = |shade| {
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::from(RgbImage::from_pixel(80, 300, Rgb([shade; 3])))
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let mut book = Cbz::new()
+            .file("0.png", jpeg(chapter, (80, 400)))
+            .file("1.png", blank(255))
+            .file("2.png", jpeg(chapter + 100, (80, 400)))
+            .file("3.png", blank(0));
+        if chapter < 5 {
+            book = book.file("4.png", jpeg(250, (80, 60)));
+        }
+        book.save(&path);
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.open_first();
+    bench.key(Named::End);
+    bench.settle();
+    let offer = t_with("repeat_offer", &[("count", "4 chapitres")]);
+    assert!(bench.ui().find(offer.as_str()).is_ok());
+}
+
+#[test]
+fn a_page_skipped_by_mistake_comes_back_with_the_button() {
+    let mut bench = with_notices();
+    bench.open_first();
+    bench.key(Named::End);
+    bench.settle();
+    bench.do_now(Action::DecideRepeat(true));
+    bench.settle();
+    assert_eq!(bench.app.library().series[0].skipped.len(), 1);
+    let undo = bench.ui().find(t("undo")).unwrap();
+    bench.click(undo.visible_bounds().unwrap().center());
+    bench.settle();
+    assert_eq!(bench.app.library().series[0].skipped, []);
+}
+
+#[test]
+fn letting_go_of_another_key_does_not_stop_the_one_that_moves() {
+    let mut bench = chapters(1);
+    bench.open_first();
+    bench.press_down(Key::Named(Named::ArrowDown));
+    bench.press_down(Key::Named(Named::Space));
+    std::thread::sleep(Duration::from_millis(300));
+    bench.let_go(Key::Named(Named::ArrowDown));
+    assert!(bench.reader().is_held());
+    bench.let_go(Key::Named(Named::Space));
+    assert!(!bench.reader().is_held());
+}
+
+#[test]
+fn a_bookmark_on_the_second_of_two_pages_is_here() {
+    let mut bench = volumes();
+    bench.open_first();
+    bench.do_now(Action::GoTo(Position {
+        page: 2,
+        offset: 0.0,
+    }));
+    bench.settle();
+    let command = keyboard::Modifiers::COMMAND;
+    bench.press(letter("d"), command);
+    bench.settle();
+    bench.send(Message::Reading(reading::Message::Submit));
+    assert_eq!(bench.rows("bookmarks"), 1);
+    bench.press(letter("t"), keyboard::Modifiers::empty());
+    bench.key(Named::Home);
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    assert_eq!(bench.page_shown(), 1, "beside the bookmark");
+    bench.press(letter("d"), command);
+    bench.settle();
+    assert_eq!(bench.rows("bookmarks"), 0);
+}
+
+/// Such archives exist: white pages by the thousand, all the same file.
+#[test]
+fn thousands_of_pages_that_are_the_same_keep_nothing_from_being_saved() {
+    let mut bench = Bench::new(WINDOW, true);
+    let same = picture(4, 6, ImageFormat::Png);
+    for chapter in 1..=3 {
+        let path = bench.books().join(format!("A/Ch {chapter}.cbz"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut book = Cbz::new().file("0000.png", jpeg(chapter, (40, 60)));
+        for page in 1..3_000 {
+            book = book.file(&format!("{page:04}.png"), same.clone());
+        }
+        book.save(&path);
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.act_on("Ch 2.cbz", SheetAction::Open);
+    bench.do_now(Action::SetMode(Mode::Page));
+    bench.do_now(Action::GoTo(Position {
+        page: 1_500,
+        offset: 0.0,
+    }));
+    let start = Instant::now();
+    let mut bench = bench.restart();
+    assert!(start.elapsed() < Duration::from_secs(3), "it gave up");
+    bench.settle();
+    let place = bench.book("Ch 2.cbz").progress.place;
+    assert_eq!(place.position.page, 1_500);
+}
+
+#[test]
+fn nothing_is_left_of_the_pictures_of_a_series_that_is_forgotten() {
+    let mut bench = with_notices();
+    // Right in the chosen folder, the series has no folder of its own.
+    for chapter in 1..=2 {
+        bench.add(&format!("Autre {chapter}.cbz"), 3, (300, 420));
+    }
+    // A folder that is empty would be the place of a disk that is not there.
+    bench.add("Seul/Seul.cbz", 3, (300, 420));
+    bench.send(Message::Refresh);
+    bench.settle();
+    for name in ["Ch 1.cbz", "Autre 1.cbz"] {
+        bench.act_on(name, SheetAction::Open);
+        bench.do_now(Action::UseAsCover);
+        bench.settle();
+        bench.key(Named::End);
+        bench.settle();
+        bench.do_now(Action::DecideRepeat(true));
+        bench.close_it();
+    }
+    let chosen = |bench: &Bench| {
+        let covers = fs::read_dir(bench.folder.path().join("covers")).unwrap();
+        let names = covers.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.starts_with("chosen")).count()
+    };
+    let rows = Bench::rows;
+    assert_eq!((chosen(&bench), rows(&bench, "covers")), (2, 2));
+    assert_eq!(rows(&bench, "repeats"), 1);
+
+    fs::remove_dir_all(bench.books().join("A")).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.act_on("Ch 1.cbz", SheetAction::ForgetSeries);
+    let mut bench = bench.restart();
+    bench.settle();
+    assert_eq!((chosen(&bench), rows(&bench, "covers")), (1, 1));
+    assert_eq!(rows(&bench, "repeats"), 0);
+    assert_eq!(rows(&bench, "books"), 3, "nor of the chapters never opened");
+
+    // One of two books: the series still has its cover. Then the other.
+    for (name, left) in [("Autre 1.cbz", 1), ("Autre 2.cbz", 0)] {
+        if name == "Autre 2.cbz" {
+            bench.act_on(name, SheetAction::Open);
+            bench.close_it();
+        }
+        fs::remove_file(bench.books().join(name)).unwrap();
+        bench.send(Message::Refresh);
+        bench.settle();
+        bench.act_on(name, SheetAction::Forget);
+        bench = bench.restart();
+        bench.settle();
+        assert_eq!(
+            (chosen(&bench), rows(&bench, "covers")),
+            (left, left as i64)
+        );
     }
 }
 

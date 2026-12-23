@@ -444,3 +444,45 @@ fn chapters_scrolled_at_any_speed_are_read_and_those_jumped_over_are_not() {
     chapters.rest();
     assert!(!chapters.current().is_read());
 }
+
+/// The reader of a chapter had stopped on its page 3 of 6, or never opened it, and
+/// comes back up into it from the next one.
+#[test]
+fn a_chapter_entered_by_its_end_is_read_only_from_where_the_reading_stopped() {
+    let there = Position {
+        page: 2,
+        offset: 0.5,
+    };
+    // How far up before going down again, and whether that reads it.
+    for (place, up, is_read) in [
+        (there, 1_000.0, false),
+        (there, 3_300.0, false),
+        (there, 3_700.0, true),
+        (Position::default(), 5_000.0, false),
+        (Position::default(), 6_300.0, true),
+    ] {
+        let mut chapters = three([6, 2, 1]);
+        assert_eq!(chapters.scroll_by(-1.0).1, Some(Crossed::Previous));
+        chapters.come_in_by_the_end(place);
+        // The top of the window is now at the end of the space under the strip.
+        let mut left = up;
+        while left > 0.0 {
+            chapters.scroll_by(-f32::min(left, 700.0));
+            left -= 700.0;
+        }
+        chapters.rest();
+        while chapters.scroll_by(700.0).1.is_none() {}
+        let before = chapters.get(Which::Before).unwrap();
+        assert_eq!(before.is_read(), is_read, "{place:?}, {up} higher");
+        assert_eq!(before.is_seen_from_the_end(), !is_read);
+    }
+
+    // Chosen by the reader, a place is one to go on from.
+    let mut chapters = three([6, 2, 1]);
+    chapters.scroll_by(-1.0);
+    chapters.come_in_by_the_end(there);
+    chapters.read_from_here();
+    chapters.scroll_by(-500.0);
+    while chapters.scroll_by(700.0).1.is_none() {}
+    assert!(chapters.get(Which::Before).unwrap().is_read());
+}

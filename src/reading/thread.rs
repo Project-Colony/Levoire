@@ -431,6 +431,7 @@ impl PageView<'_> {
                 at: reading.at_share(share),
                 enlarged: enlarged as f32,
                 opacity: rail.wide,
+                scale: self.reader.scale,
             };
             picture.draw(renderer, cell.shrink(1.0));
         }
@@ -512,6 +513,7 @@ impl PageView<'_> {
                     at: position,
                     enlarged: 1.0,
                     opacity: 1.0,
+                    scale: self.reader.scale,
                 }
                 .draw(renderer, picture.shrink(5.0));
             }
@@ -532,6 +534,8 @@ struct SmallPicture<'a> {
     at: Position,
     enlarged: f32,
     opacity: f32,
+    /// Real pixels in a logical one.
+    scale: f32,
 }
 
 impl SmallPicture<'_> {
@@ -559,13 +563,26 @@ impl SmallPicture<'_> {
         let width = bounds.width * self.enlarged;
         let x = bounds.center_x() - width / 2.0;
         let height = |page: usize| width * self.reading.page_ratio(page) as f32;
+        // Joined pages share an edge on a whole pixel, or what is behind shows.
+        let whole = |y: f32| (y * self.scale).round() / self.scale;
         let mut page = self.at.page;
         let mut top = bounds.y - self.at.offset.min(1.0) as f32 * height(page);
         while page < self.reading.page_count() && top < bounds.y + bounds.height {
             if !self.reading.is_skipped(page) {
-                let place = Rectangle::new(Point::new(x, top), Size::new(width, height(page)));
+                let end = top + height(page);
+                // Without a graphics card, iced puts an enlarged picture up to one
+                // of its own pixels too high: each covers the end of the last one.
+                let small = self.chapter.small_pages.get(&page);
+                let above = small.map_or(0.0, |small| width / small.width as f32);
+                let start = whole(top) - above;
+                let place = Rectangle {
+                    x,
+                    y: start,
+                    width,
+                    height: whole(end) - start,
+                };
                 self.one(renderer, page, place, bounds);
-                top += height(page);
+                top = end;
             }
             page += 1;
         }

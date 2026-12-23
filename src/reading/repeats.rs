@@ -1,7 +1,7 @@
 //! The pages that come back in the chapters of a series, such as the notice of a
 //! team: offered once at the end of a chapter, then skipped or left alone.
 
-use super::{Chapter, Desk, Message, Reader, Stage};
+use super::{Action, Chapter, Desk, Message, Reader, Stage};
 use crate::archive::Archive;
 use crate::i18n::t;
 use crate::library::{BookId, Command, Library, Repeat, Repeats, Skipped};
@@ -10,11 +10,15 @@ use crate::reader::{Chapters, Which};
 use iced::Task;
 use iced::advanced::image::Handle;
 use image::codecs::jpeg::JpegEncoder;
+use std::path::PathBuf;
 
 /// The width of the picture that is kept to recognise a page.
 const WIDTH: u32 = 160;
 /// Of a long page, the start is enough.
 const HIGHEST: u32 = 240;
+/// How many pages are looked at to find one to offer. Most of the time it is the
+/// first.
+const TRIES: usize = 12;
 /// The offer leaves when the reader is this far from the end, in screens.
 const STAYS: f64 = 1.0;
 
@@ -28,7 +32,19 @@ pub struct Proposal {
 }
 
 /// A small picture of a page, as pixels and as a JPEG.
-pub type Small = (Handle, Vec<u8>);
+type Small = (Handle, Vec<u8>);
+
+/// What looking at the pages that come back gives.
+#[derive(Debug, Clone, Default)]
+pub struct Search {
+    /// Those of one colour, or that cannot be read: there is nothing to offer.
+    left_out: Vec<Repeat>,
+    found: Option<(Repeat, Small)>,
+}
+
+fn key(repeat: &Repeat) -> (u32, u64) {
+    (repeat.checksum, repeat.size)
+}
 
 impl Reader {
     /// Asks which pages of a book the others of its series have.
@@ -104,35 +120,35 @@ impl Reader {
         {
             self.proposal = None;
         }
-        if self.is_secret || self.proposal.is_some() || !reading.is_at_end() {
+        // Someone who only looks at the end from the next chapter is not asked.
+        let is_over = reading.is_at_end() && !reading.is_seen_from_the_end();
+        if self.is_secret || self.proposal.is_some() || !is_over {
             return Task::none();
         }
-        let key = |repeat: &Repeat| (repeat.checksum, repeat.size);
-        let mut found = open.current.repeats.found.iter();
-        let Some(repeat) = found.find(|repeat| !self.proposed.contains(&key(repeat))) else {
-            return Task::none();
-        };
+        let found = open.current.repeats.found.iter().copied();
+        let found = found.filter(|repeat| !self.proposed.contains(&key(repeat)));
+        let found: Vec<Repeat> = found.take(TRIES).collect();
         // One for each chapter: a second one would ask twice in a row.
-        if open.current.has_proposed {
+        if found.is_empty() || open.current.has_proposed {
             return Task::none();
         }
-        let (repeat, archive) = (*repeat, open.current.archive.clone());
-        self.proposed.push(key(&repeat));
-        let book = open.current.book.id;
+        let (book, archive) = (open.current.book.id, open.current.archive.clone());
         if let Stage::Open(open) = &mut self.stage {
             open.current.has_proposed = true;
         }
-        Task::perform(small(archive, repeat.page), move |small| {
-            Message::Proposed(book, repeat, small)
+        Task::perform(search(archive, found), move |search| {
+            Message::Proposed(book, search)
         })
     }
 
-    pub(super) fn proposed(&mut self, book: BookId, repeat: Repeat, small: Option<Small>) {
+    pub(super) fn proposed(&mut self, book: BookId, search: Search) {
+        self.proposed.extend(search.left_out.iter().map(key));
         let is_open = matches!(&self.stage, Stage::Open(open)
         if [Which::Current, Which::Before].into_iter().any(|which| {
             open.chapter(which).is_some_and(|chapter| chapter.book.id == book)
         }));
-        if let Some((picture, jpeg)) = small.filter(|_| is_open) {
+        if let Some((repeat, (picture, jpeg))) = search.found.filter(|_| is_open) {
+            self.proposed.push(key(&repeat));
             self.proposal = Some(Proposal {
                 repeat,
                 picture,
@@ -149,19 +165,34 @@ impl Reader {
         let Some((series, _)) = desk.library.find(proposal.book) else {
             return;
         };
+        let folder = series.folder.clone();
+        let page = Skipped {
+            checksum: proposal.repeat.checksum,
+            size: proposal.repeat.size,
+            picture: proposal.jpeg,
+        };
         (desk.send)(Command::DecideRepeat {
-            folder: series.folder.clone(),
-            page: Skipped {
-                checksum: proposal.repeat.checksum,
-                size: proposal.repeat.size,
-                picture: proposal.jpeg,
-            },
+            folder: folder.clone(),
+            page: page.clone(),
             skips,
         });
         self.look_again(desk);
         if skips {
-            self.say(t("repeat_skipped").to_string(), None, desk.now);
+            let back = Action::ShowRepeat(folder, page);
+            let text = t("repeat_skipped").to_string();
+            self.say(text, Some(("undo", back)), desk.now);
         }
+    }
+
+    /// Shows a page again in the whole series. It is not offered any more.
+    pub(super) fn show_repeat(&mut self, folder: PathBuf, page: Skipped, desk: &Desk<'_>) {
+        (desk.send)(Command::DecideRepeat {
+            folder,
+            page,
+            skips: false,
+        });
+        self.look_again(desk);
+        self.say(t("sheet_shown_again").to_string(), None, desk.now);
     }
 
     /// Makes what is on the screen the cover of the series.
@@ -192,7 +223,7 @@ impl Reader {
     }
 }
 
-fn folder_of(library: &Library, chapter: &Chapter) -> std::path::PathBuf {
+fn folder_of(library: &Library, chapter: &Chapter) -> PathBuf {
     let series = library.find(chapter.book.id).map(|(series, _)| series);
     series.map_or_else(|| chapter.book.path.clone(), |series| series.folder.clone())
 }
@@ -209,18 +240,39 @@ fn skip(chapters: &mut Chapters, which: Which, pages: &[usize]) {
     chapters.update(which, |reading| reading.set_skipped(pages));
 }
 
-async fn small(archive: Archive, page: usize) -> Option<Small> {
-    let make = move || {
-        let bytes = archive.page(page).ok()?;
-        let page = picture::decode(&bytes, WIDTH).ok()?;
-        let (width, height) = (page.width(), page.height().min(HIGHEST));
-        let start = image::imageops::crop_imm(&page, 0, 0, width, height).to_image();
-        let mut jpeg = Vec::new();
-        let rgb = image::DynamicImage::from(start.clone()).into_rgb8();
-        JpegEncoder::new_with_quality(&mut jpeg, 80)
-            .encode_image(&rgb)
-            .ok()?;
-        Some((Handle::from_rgba(width, height, start.into_raw()), jpeg))
+/// The first of these pages that has something to see.
+async fn search(archive: Archive, pages: Vec<Repeat>) -> Search {
+    let look = move || {
+        let mut search = Search::default();
+        for repeat in pages {
+            if let Some(small) = small(&archive, repeat.page) {
+                search.found = Some((repeat, small));
+                break;
+            }
+            search.left_out.push(repeat);
+        }
+        search
     };
-    tokio::task::spawn_blocking(make).await.ok()?
+    tokio::task::spawn_blocking(look).await.unwrap_or_default()
+}
+
+/// `None` for a page of one colour: a strip cut every so many pixels has some,
+/// and nobody wants to be asked about them.
+fn small(archive: &Archive, page: usize) -> Option<Small> {
+    let bytes = archive.page(page).ok()?;
+    let size = picture::size(&bytes).ok()?;
+    let width = WIDTH.min(size.width);
+    let start = |height: u32| 0..height.min(HIGHEST);
+    let page = picture::show(&bytes, width, size.height, start).ok()?;
+    if page.is_of_one_colour() {
+        return None;
+    }
+    let (width, height) = page.pixels.dimensions();
+    let mut jpeg = Vec::new();
+    let rgb = image::DynamicImage::from(page.pixels.clone()).into_rgb8();
+    JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&rgb)
+        .ok()?;
+    let picture = Handle::from_rgba(width, height, page.pixels.into_raw());
+    Some((picture, jpeg))
 }

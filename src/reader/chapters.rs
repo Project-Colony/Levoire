@@ -194,6 +194,17 @@ impl Chapters {
         self.current.go_on();
     }
 
+    /// The current chapter was entered by its end. The reading of it stopped at
+    /// `place`: until the reader is back there, going down again reads nothing.
+    pub fn come_in_by_the_end(&mut self, place: Position) {
+        self.current.come_in_by_the_end(place);
+    }
+
+    /// The reader chose this place: the reading goes on from here.
+    pub fn read_from_here(&mut self) {
+        self.current.read_from_here();
+    }
+
     /// Nothing moved for a moment.
     pub fn rest(&mut self) {
         self.current.rest();
@@ -232,7 +243,7 @@ impl Chapters {
             return false;
         };
         let mut read = std::mem::replace(&mut self.current, after);
-        // Whatever the speed: nobody goes on without the end.
+        // Whatever the speed.
         read.finish();
         self.before = Some(read);
         self.number += 1;
@@ -455,7 +466,10 @@ impl Chapters {
     /// Goes back to the usual size, at a place given by [`Chapters::magnify`].
     pub fn end_magnify(&mut self, stop: Stop) {
         self.set_magnified(1.0);
-        self.return_to(stop);
+        // A move ends the look before it goes to another chapter.
+        if stop.chapter == self.number {
+            self.return_to(stop);
+        }
     }
 
     fn set_magnified(&mut self, times: f64) {

@@ -136,6 +136,7 @@ impl Bench {
     /// The same with a shorter silence, when only pages are to come.
     pub fn settle_for(&mut self, silence: usize) {
         let mut quiet = 0;
+        let start = Instant::now();
         self.wait_for_librarian();
         while quiet < silence {
             match self.actions.recv_timeout(Duration::from_millis(50)) {
@@ -152,6 +153,15 @@ impl Bench {
                         || library.searching
                         || library.to_examine > 0
                         || self.app.is_moving();
+                    assert!(
+                        start.elapsed() < Duration::from_secs(120),
+                        "it never ends: {:?}",
+                        (
+                            reader.map(|reader| (reader.is_loading(), reader.is_opening())),
+                            (library.searching, library.to_examine),
+                            self.app.is_moving()
+                        )
+                    );
                     if quiet == 0 {
                         self.wait_for_librarian();
                     }

@@ -91,18 +91,11 @@ impl App {
     /// Ends what lasts as long as a key is held.
     fn key_released(&mut self, key: &Key, physical: Physical) -> Task<Message> {
         let is_loupe = key.to_latin(physical).is_some_and(is_z);
-        let is_move = matches!(
-            key,
-            Key::Named(
-                Named::Space
-                    | Named::PageDown
-                    | Named::PageUp
-                    | Named::ArrowDown
-                    | Named::ArrowUp
-                    | Named::ArrowLeft
-                    | Named::ArrowRight
-            )
-        );
+        // Another key can have taken over since this one went down.
+        let is_move = self.moving_key.as_ref() == Some(key);
+        if is_move {
+            self.moving_key = None;
+        }
         self.with_reader(|reader, desk| {
             if is_loupe {
                 reader.act(Action::Loupe(false), desk)
@@ -257,6 +250,9 @@ impl App {
                 return Task::none();
             }
             return self.reading_message(crate::reading::Message::Do(action));
+        }
+        if action.is_move() {
+            self.moving_key = Some(press.key.clone());
         }
         self.reading_message(crate::reading::Message::Key(action))
     }

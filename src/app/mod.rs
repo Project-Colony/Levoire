@@ -80,6 +80,8 @@ pub struct App {
     hidden_trouble: Option<String>,
     /// A button has the keyboard, and not the books.
     is_on_button: bool,
+    /// The key that moves the page now, or did last.
+    moving_key: Option<iced::keyboard::Key>,
     /// What can be taken back, the last one at the end.
     undo: Vec<Undo>,
     /// The book opened elsewhere than at its place, and where.
@@ -169,6 +171,7 @@ impl App {
             hidden_trouble: None,
             is_on_button: false,
             undo: Vec::new(),
+            moving_key: None,
             left_place: None,
             copies: Copies::Closed,
             resume: false,

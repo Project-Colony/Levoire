@@ -52,6 +52,11 @@ impl History {
         Some(to)
     }
 
+    /// Whether there is a place to go to.
+    pub fn can_go(&self, back: bool) -> bool {
+        !(if back { &self.back } else { &self.ahead }).is_empty()
+    }
+
     /// The last place left, to show it.
     pub fn last(&self) -> Option<&Spot> {
         self.back.last()

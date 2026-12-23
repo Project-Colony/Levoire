@@ -29,6 +29,8 @@ const SHIFT: &str = "\u{f0ec}";
 const MARGINS: &str = "\u{f125}";
 const PLAY: &str = "\u{f04b}";
 const COVER: &str = "\u{f03e}";
+const RETURN: &str = "\u{f0e2}";
+const FORWARD: &str = "\u{f01e}";
 
 /// The open book with what is over it.
 pub fn view<'a>(
@@ -87,7 +89,7 @@ pub fn view<'a>(
     let mut messages = column![].spacing(8).align_x(Center);
     let mut margin = margin;
     if let Some(word) = &reader.word {
-        messages = messages.push(word_card(word, &typo));
+        messages = messages.push(word_card(word, reader.size.width, &typo));
     }
     if let Some(panel) = &reader.panel {
         messages = messages.push(self::panel(reader, panel, &typo));
@@ -139,21 +141,29 @@ fn retry<'a>(typo: &Typography) -> Element<'a, Message> {
     buttons::primary(typo, t("reading_retry"), Message::Do(Action::Retry))
 }
 
-fn word_card<'a>(word: &'a super::Word, typo: &Typography) -> Element<'a, Message> {
+fn word_card<'a>(word: &'a super::Word, window: f32, typo: &Typography) -> Element<'a, Message> {
+    let widest = 560.0 * typo.scale;
+    // Beside long words, the button would have no room left.
+    let is_long = word.button.as_ref().is_some_and(|(key, _)| {
+        let lines = word.text.lines();
+        let widths = lines.map(|line| wording::width(line, typo.sz(13), typo.regular));
+        let words = widths.fold(0.0, f32::max);
+        let button = wording::width(t(key), typo.sz(12), typo.regular) + 20.0;
+        words + button + 14.0 + 28.0 > widest.min(window - 32.0)
+    });
     let text = text(&word.text).size(typo.sz(13)).font(typo.regular);
     let button = word
         .button
         .as_ref()
         .map(|(key, action)| buttons::choice(typo, t(key), true, Message::Do(action.clone()), 1.0));
-    let content: Element<'a, Message> = if word.is_long {
-        // Beside the words, the button would have no room left.
+    let content: Element<'a, Message> = if is_long {
         column![text].push(button).spacing(8).into()
     } else {
         row![text].push(button).spacing(14).align_y(Center).into()
     };
     container(content)
         .padding([8, 14])
-        .max_width(560.0 * typo.scale)
+        .max_width(widest)
         .style(|_| buttons::card(1.0))
         .into()
 }
@@ -191,14 +201,19 @@ fn top_bar<'a>(
         .find(fits)
         .unwrap_or_else(|| wording::fitted(&name, typo.sz(13), typo.bold, room));
     let title = text(title).size(typo.sz(13)).font(typo.bold);
-    let chapter = |forward, glyph, name: &'static str| {
+    let chapter = |forward, glyph, name, key| {
         let next = reader.next_to(reader.book.id, library, forward);
         let is_there = next.book.is_some();
         let go = Message::Do(Action::Chapter(forward));
-        is_there.then(|| buttons::glyph(typo, glyph, t(name), false, go, shown))
+        is_there.then(|| buttons::glyph(typo, glyph, with_key(name, t(key)), false, go, shown))
     };
     let bar = row![back]
-        .push(chapter(false, PREVIOUS, "control_previous"))
+        .push(chapter(
+            false,
+            PREVIOUS,
+            "control_previous",
+            "key_chapter_before",
+        ))
         .push(title)
         .push(reader.is_secret().then(|| {
             text(t("secret_reading"))
@@ -206,7 +221,7 @@ fn top_bar<'a>(
                 .font(typo.regular)
                 .color(Palette::TEXT_MUTED().scale_alpha(shown))
         }))
-        .push(chapter(true, NEXT, "control_next"))
+        .push(chapter(true, NEXT, "control_next", "key_chapter_after"))
         .push(space().width(6))
         .spacing(10)
         .align_y(Center);
@@ -219,21 +234,28 @@ fn top_bar<'a>(
     .into()
 }
 
+/// The name of a button with the key that does the same: "Two pages (T)".
+fn with_key(name: &str, key: &str) -> String {
+    format!("{} ({key})", t(name))
+}
+
 fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'a, Message> {
     let Some(reading) = reader.reading() else {
         return space().into();
     };
     let does = Message::Do;
-    let choice =
-        |label, selected, action| buttons::choice(typo, t(label), selected, does(action), shown);
+    let choice = |label, selected, action, key| {
+        let button = buttons::choice(typo, t(label), selected, does(action), shown);
+        buttons::named(typo, button, t_with("control_press", &[("key", key)]))
+    };
     let glyph = |glyph, name, selected, action| {
-        buttons::glyph(typo, glyph, t(name), selected, does(action), shown)
+        buttons::glyph(typo, glyph, name, selected, does(action), shown)
     };
     let is_page = reading.mode() == Mode::Page;
 
     let mode = row![
-        choice("control_pages", is_page, Action::SetMode(Mode::Page)),
-        choice("control_strip", !is_page, Action::SetMode(Mode::Strip)),
+        choice("control_pages", is_page, Action::SetMode(Mode::Page), "L"),
+        choice("control_strip", !is_page, Action::SetMode(Mode::Strip), "L"),
     ]
     .spacing(2);
     let whole = if is_page {
@@ -242,31 +264,47 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         "control_column"
     };
     let fit = row![
-        choice(whole, reading.fit() == Fit::Page, Action::SetFit(Fit::Page)),
+        choice(
+            whole,
+            reading.fit() == Fit::Page,
+            Action::SetFit(Fit::Page),
+            "W"
+        ),
         choice(
             "control_width",
             reading.fit() == Fit::Width,
-            Action::SetFit(Fit::Width)
+            Action::SetFit(Fit::Width),
+            "W"
         ),
     ]
     .spacing(2);
     let percent = format!("{:.0} %", reading.zoom() * 100.0);
+    let usual = does(Action::Zoom(Zoom::Usual));
+    let usual_name = with_key("control_usual", "Ctrl+0");
     let zoom = row![
-        glyph(LESS, "control_smaller", false, Action::Zoom(Zoom::Out)),
-        buttons::choice(
-            typo,
-            &percent,
+        glyph(
+            LESS,
+            with_key("control_smaller", "Ctrl+-"),
             false,
-            does(Action::Zoom(Zoom::Usual)),
-            shown
+            Action::Zoom(Zoom::Out)
         ),
-        glyph(MORE, "control_larger", false, Action::Zoom(Zoom::In)),
+        buttons::named(
+            typo,
+            buttons::choice(typo, &percent, false, usual, shown),
+            format!("{usual_name}\n{}", t("control_loupe")),
+        ),
+        glyph(
+            MORE,
+            with_key("control_larger", "Ctrl++"),
+            false,
+            Action::Zoom(Zoom::In)
+        ),
     ]
     .spacing(2)
     .align_y(Center);
     let toward = |label, direction| {
         let is_chosen = reading.direction() == direction;
-        choice(label, is_chosen, Action::SetDirection(direction))
+        choice(label, is_chosen, Action::SetDirection(direction), "D")
     };
     let direction = is_page.then(|| {
         row![
@@ -280,20 +318,23 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         let two = reader.choice.pairs;
         let shift = glyph(
             SHIFT,
-            "control_shift",
+            with_key("control_shift", "P"),
             reader.book.is_shifted,
             Action::ShiftPairs,
         );
-        row![glyph(TWO_PAGES, "control_two", two, Action::TogglePairs)]
+        let name = with_key("control_two", "T");
+        row![glyph(TWO_PAGES, name, two, Action::TogglePairs)]
             .push((two && reading.has_pairs()).then_some(shift))
             .push(glyph(
                 MARGINS,
-                "control_margins",
+                with_key("control_margins", "M"),
                 reader.choice.margins,
                 Action::ToggleMargins,
             ))
     } else {
-        row![glyph(PLAY, "control_steady", false, Action::Steady)]
+        let name = with_key("control_steady", "A");
+        let name = format!("{name}\n{}", t("control_glide"));
+        row![glyph(PLAY, name, false, Action::Steady)]
     };
     let numbers = buttons::choice(
         typo,
@@ -302,24 +343,39 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         does(Action::Show(Panel::GoTo(String::new()))),
         shown,
     );
+    // Only once there is somewhere to go.
+    let way = |back, drawing, name, key| {
+        let name = with_key(name, t(key));
+        let can_go = reader.history.can_go(back);
+        can_go.then(|| glyph(drawing, name, false, Action::Return(back)))
+    };
+    let ways = row![]
+        .push(way(true, RETURN, "control_return", "key_backspace"))
+        .push(way(false, FORWARD, "control_forward", "key_forward"));
     let last = row![
-        numbers,
+        buttons::named(typo, numbers, with_key("control_go_to", "G")),
+        ways,
         glyph(
             BOOKMARK,
-            "control_bookmark",
+            with_key("control_bookmark", "Ctrl+D"),
             reader.bookmark_here().is_some(),
             Action::ToggleBookmark
         ),
         glyph(
             LIST,
-            "control_bookmarks",
+            with_key("control_bookmarks", "B"),
             reader.panel == Some(Panel::Bookmarks),
             Action::Show(Panel::Bookmarks)
         ),
-        glyph(COVER, "control_cover", false, Action::UseAsCover),
+        glyph(
+            COVER,
+            t("control_cover").to_string(),
+            false,
+            Action::UseAsCover
+        ),
         glyph(
             WHOLE_SCREEN,
-            "control_fullscreen",
+            with_key("control_fullscreen", "F"),
             false,
             Action::Fullscreen
         ),

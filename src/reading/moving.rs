@@ -2,7 +2,7 @@
 
 use super::history::Spot;
 use super::{Action, Desk, Drag, Loupe, Message, Reader, Stage, open_file, thread};
-use crate::i18n::{t, t_with};
+use crate::i18n::t;
 use crate::library::{Book, Place};
 use crate::reader::{Crossed, Mode, Position, Reading, Step, Stride, Which};
 use iced::mouse::ScrollDelta;
@@ -46,6 +46,7 @@ impl Reader {
         if let Some(crossed) = crossed {
             self.crossed(crossed, desk);
         }
+        self.see_whether_it_is_read_here();
         if moved {
             self.offer = None;
             self.beyond = None;
@@ -146,7 +147,7 @@ impl Reader {
                 let is_past_end = matches!(&self.stage, Stage::Open(open)
                     if open.chapters.is_past_end());
                 let task = self.after_move(true, crossed, desk);
-                if is_past_end {
+                if is_past_end && crossed.is_none() {
                     // The end of the book is a moment to keep.
                     self.word = None;
                     self.save(desk);
@@ -200,16 +201,20 @@ impl Reader {
         {
             self.history.leave(here);
         }
-        // Turning a page back into a chapter shows its end, where the reading
-        // stopped.
-        let at = (self.offer == Some(false)).then(|| Place {
+        // Turning a page back into a chapter shows its end.
+        let by_the_end = self.offer == Some(false);
+        let at = by_the_end.then(|| Place {
             position: Position {
                 page: book.pages.unwrap_or(1).saturating_sub(1),
                 offset: 1.0,
             },
             ..Place::default()
         });
-        self.open_other(book.clone(), at, desk.now)
+        let task = self.open_other(book.clone(), at, desk.now);
+        if let Stage::Opening { is_by_the_end, .. } = &mut self.stage {
+            *is_by_the_end = by_the_end;
+        }
+        task
     }
 
     /// Shows another book in the same place of the window: where the reader left
@@ -238,6 +243,7 @@ impl Reader {
         self.stage = Stage::Opening {
             since: now,
             at: at.unwrap_or_else(|| book.progress.start()),
+            is_by_the_end: false,
             left: None,
             _file: file,
         };
@@ -258,6 +264,8 @@ impl Reader {
     }
 
     pub(super) fn jump(&mut self, position: Position, desk: &Desk<'_>) -> Task<Message> {
+        self.end_loupe();
+        self.read_from_here();
         let _ = self.glide.finish();
         self.landing = None;
         self.stop_running();
@@ -274,13 +282,7 @@ impl Reader {
             self.history.leave(here);
         }
         if far {
-            let page = (page + 1).to_string();
-            let text = t_with("reading_place_left", &[("page", &page)]);
-            self.say(
-                text,
-                Some(("reading_return", Action::Return(true))),
-                desk.now,
-            );
+            self.say_place_left(page, desk.now);
         }
         self.after_move(true, None, desk)
     }
@@ -298,6 +300,7 @@ impl Reader {
             return Task::none();
         };
         if spot.book == here.book {
+            self.read_from_here();
             if let Stage::Open(open) = &mut self.stage {
                 open.chapters.go_to(spot.place.position);
             }
@@ -384,6 +387,8 @@ impl Reader {
 
     pub(super) fn press(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {
         self.pointer_moved = desk.now;
+        // The page is dragged, and a click lands, at the usual size.
+        self.end_loupe();
         if self.is_steady() {
             return self.pause(desk);
         }

@@ -69,6 +69,14 @@ impl Bench {
         self.picture_with(name, Some(at), &[]);
     }
 
+    fn go_to(&mut self, page: usize, offset: f64) {
+        let position = crate::reader::Position { page, offset };
+        self.send(Message::Reading(reading::Message::Do(Action::GoTo(
+            position,
+        ))));
+        self.settle();
+    }
+
     fn letter(&mut self, letter: &str) {
         self.press(Key::Character(letter.into()), Modifiers::empty());
         self.settle();
@@ -128,6 +136,7 @@ pub fn strip_pictures() {
 
 fn thread_pictures(bench: &mut Bench) {
     bench.open("Ch 10.cbz");
+    bench.picture("99-first-opening");
     bench.key(Named::Space);
     bench.quiet();
     bench.key(Named::Space);
@@ -149,20 +158,35 @@ fn thread_pictures(bench: &mut Bench) {
     bench.picture_with("102-thread-dragged", Some(Point::new(1_130.0, 420.0)), &[]);
     bench.key(Named::Escape);
     bench.hover(Point::new(500.0, 300.0));
-    bench.key(Named::End);
-    bench.settle();
-    bench.picture_at("103-place-left", edge);
+    bench.go_to(3, 0.4);
+    bench.quiet();
+    bench.picture("103-place-left");
+    bench.picture_at("103-place-left-wide", edge);
+    bench.hover(Point::new(500.0, 540.0));
+    bench.picture("108-way-back");
     bench.key(Named::Backspace);
     bench.hover(Point::new(500.0, 300.0));
     bench.press(Key::Character("a".into()), Modifiers::empty());
     bench.picture("104-scrolls-by-itself");
     bench.key(Named::Space);
-    bench.settle();
+    bench.quiet();
     bench.hover(Point::new(600.0, 200.0));
     bench.send(Message::Reading(reading::Message::Do(Action::Loupe(true))));
     bench.settle();
     bench.picture_with("105-loupe", Some(Point::new(600.0, 200.0)), &[]);
     bench.key(Named::Escape);
+    bench.key(Named::Escape);
+    bench.settle();
+
+    // Up into a chapter that was already started.
+    bench.open("Ch 8.cbz");
+    bench.go_to(2, 0.5);
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.open("Ch 9.cbz");
+    bench.point(Point::new(500.0, 250.0), [notch(2.0)]);
+    bench.settle();
+    bench.picture("109-place-kept");
     bench.key(Named::Escape);
     bench.settle();
 
@@ -199,6 +223,7 @@ fn between_pictures(bench: &mut Bench) {
         Action::DecideRepeat(true),
     )));
     bench.settle();
+    bench.picture("116-skipped-by-mistake");
     bench.quiet();
     bench.point(Point::new(500.0, 250.0), [notch(1.0)]);
     bench.settle();
@@ -253,6 +278,10 @@ fn page_pictures(bench: &mut Bench) {
         Some(Point::new(560.0, 440.0)),
         &[],
     );
+    for (name, x) in [("129-name-of-a-button", 843.0), ("130-another", 755.0)] {
+        bench.hover(Point::new(x, 440.0));
+        bench.picture_with(name, Some(Point::new(x, 468.0)), &[]);
+    }
     bench.hover(Point::new(560.0, 300.0));
     bench.quiet();
     bench.picture_at("123-thread-of-pages", Point::new(700.0, 556.0));
@@ -261,6 +290,7 @@ fn page_pictures(bench: &mut Bench) {
     bench.quiet();
     bench.picture("124-right-to-left");
     bench.letter("d");
+    bench.quiet();
     bench.hover(Point::new(400.0, 200.0));
     bench.send(Message::Reading(reading::Message::Do(Action::Loupe(true))));
     bench.settle();

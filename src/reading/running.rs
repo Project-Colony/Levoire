@@ -80,6 +80,9 @@ impl Held {
 impl Reader {
     /// A key that moves goes down. In a strip, it moves until it goes up.
     pub fn press_key(&mut self, action: Action, desk: &Desk<'_>) -> Task<Message> {
+        if action != Action::Loupe(true) {
+            self.end_loupe();
+        }
         if self.is_steady() {
             match action {
                 Action::Line(faster) => return self.change_pace(faster, desk),

@@ -49,6 +49,9 @@ pub(super) const ALMOST: f64 = 1.0;
 /// Someone who saw the end and is still this near to it, in heights of the
 /// window, is done with the book.
 const NEAR_THE_END: f64 = 0.5;
+/// How far under the place where the reading stopped someone who comes back up
+/// has to be, at most, to go on from there. In heights of the window.
+const BACK_TO_PLACE: f64 = 0.25;
 
 /// A page in the window, in logical pixels, without the margins that are cut. Its
 /// edges are on whole pixels of the screen.
@@ -138,6 +141,9 @@ pub struct Reading {
     middle: f64,
     /// The end was reached by reading, not by a jump.
     is_read: bool,
+    /// The reader came in by the end, and what follows this place was not read.
+    /// Reaching the end again means nothing until they are back there.
+    unread_from: Option<Position>,
     /// What follows the last page of a strip: the space for a word about the
     /// next chapter, and whether that one is there to scroll into.
     band: f64,
@@ -181,6 +187,7 @@ impl Reading {
             position: Position::default(),
             middle: 0.5,
             is_read: false,
+            unread_from: None,
             band: 0.0,
             goes_on: false,
         };
@@ -277,13 +284,51 @@ impl Reading {
     pub fn rest(&mut self) {
         let fits = self.length() <= self.view.1 + ALMOST
             && (self.mode == Mode::Strip || self.leaves.len() == 1);
-        self.is_read |= fits && self.is_at_end();
+        self.read_if(fits && self.is_at_end());
     }
 
     /// The reader goes on from here. At the end, however it was reached, the
     /// book is read.
     pub fn go_on(&mut self) {
-        self.is_read |= self.is_at_end();
+        self.read_if(self.is_at_end());
+    }
+
+    fn read_if(&mut self, is_over: bool) {
+        self.is_read |= is_over && self.unread_from.is_none();
+    }
+
+    /// The reader came in from the chapter after this one, and had stopped at
+    /// `place`, or never opened it.
+    pub(super) fn come_in_by_the_end(&mut self, place: Position) {
+        self.unread_from = Some(self.within(place));
+    }
+
+    /// Whether what is above the window is still to be read.
+    pub fn is_seen_from_the_end(&self) -> bool {
+        self.unread_from.is_some()
+    }
+
+    /// The reading goes on from here, wherever it was before.
+    pub(super) fn read_from_here(&mut self) {
+        self.unread_from = None;
+    }
+
+    /// To call after each move.
+    fn look_for_place(&mut self) {
+        let Some(place) = self.unread_from else {
+            return;
+        };
+        let is_back = match self.mode {
+            Mode::Page => self.position.page <= place.page,
+            // The sizes still to come would put that place elsewhere.
+            Mode::Strip => {
+                let lowest = self.start_of(place) + BACK_TO_PLACE * self.view.1;
+                self.waiting == 0 && self.top() <= lowest
+            }
+        };
+        if is_back {
+            self.unread_from = None;
+        }
     }
 
     /// How many screens are left under this one, to open the next chapter in
@@ -583,6 +628,7 @@ impl Reading {
     pub(super) fn return_to(&mut self, anchor: Anchor) {
         self.position = anchor.position;
         self.middle = anchor.middle;
+        self.look_for_place();
     }
 
     /// Moves down, or up when `distance` is negative. False when the edge of
@@ -741,7 +787,8 @@ impl Reading {
             // Bounds the offset now that the height of the page is known.
             self.set_top(self.top());
         }
-        self.is_read |= beginning && self.is_at_end();
+        self.look_for_place();
+        self.read_if(beginning && self.is_at_end());
     }
 
     /// The side where the reading of a wide page begins, or ends.
@@ -849,13 +896,13 @@ impl Reading {
                     Mode::Strip => top - self.spans[page].0,
                     Mode::Page if visible.contains(&page) => top + f64::from(margins.top) * height,
                     Mode::Page => 0.0,
-                };
+                } as i64;
                 Wanted {
                     page,
                     width: width as u32,
                     height: height as u32,
                     visible: visible.contains(&page),
-                    window: (above as i64, (above + self.view.1) as i64),
+                    window: (above, above + self.view.1 as i64),
                 }
             })
             .collect()
@@ -894,8 +941,11 @@ impl Reading {
         self.view
     }
 
-    /// The end of this chapter was read, and the reader is now in the next.
+    /// The reader is now in the next chapter: nobody goes on without the end.
     pub(super) fn finish(&mut self) {
+        if self.unread_from.is_some() {
+            return;
+        }
         self.is_read = true;
         self.position = Position {
             page: self.last_page(),
@@ -1050,7 +1100,8 @@ impl Reading {
     fn scroll_pixels(&mut self, distance: f64) -> bool {
         let before = self.top();
         self.set_top(before + distance);
-        self.is_read |= distance > 0.0 && self.is_at_end();
+        self.look_for_place();
+        self.read_if(distance > 0.0 && self.is_at_end());
         self.top() != before
     }
 

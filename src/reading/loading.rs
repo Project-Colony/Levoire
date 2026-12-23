@@ -2,8 +2,8 @@
 
 use super::history::Spot;
 use super::{
-    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Word, open_file, save_place,
-    set_view,
+    Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Visit, Word, open_file,
+    save_place, set_view,
 };
 use crate::archive::BookError;
 use crate::i18n::{t, t_with};
@@ -45,13 +45,20 @@ impl Reader {
     }
 
     pub(super) fn opened(&mut self, book: OpenBook, desk: &Desk<'_>) -> Task<Message> {
-        let Stage::Opening { at, left, .. } = self.stage else {
+        let Stage::Opening {
+            at,
+            is_by_the_end,
+            left,
+            ..
+        } = self.stage
+        else {
             return Task::none();
         };
         let position = book.find(at);
         self.guess = Some(book.mode);
-        let (chapter, reading, sizes) =
+        let (mut chapter, reading, sizes) =
             self.start_chapter(self.book.clone(), &book, position, desk);
+        chapter.is_entered = !is_by_the_end;
         let progress = &self.book.progress;
         if progress.is_under_way() && at == progress.start() {
             let was = progress.moved_from.unwrap_or(at.position.page);
@@ -68,13 +75,7 @@ impl Reader {
                 book: self.book.id,
                 place: chapter.place(left),
             });
-            let page = (left.page + 1).to_string();
-            let text = t_with("reading_place_left", &[("page", &page)]);
-            self.say(
-                text,
-                Some(("reading_return", Action::Return(true))),
-                desk.now,
-            );
+            self.say_place_left(left.page, desk.now);
         } else if self.is_whole() && self.is_new && self.choice.mode.is_none() {
             self.present(book.mode, desk);
         }
@@ -88,6 +89,9 @@ impl Reader {
             after: Neighbour::Unknown,
             pages: Pages::default(),
         }));
+        if is_by_the_end {
+            self.visit(Crossed::Previous, desk);
+        }
         if self.is_whole() {
             self.say_what_is_missing(desk.now);
         }
@@ -191,6 +195,8 @@ impl Reader {
         .abortable();
         let chapter = Chapter {
             book,
+            is_entered: false,
+            visit: None,
             archive,
             parts: opened.parts.clone(),
             repeats: Default::default(),
@@ -304,9 +310,18 @@ impl Reader {
         let Neighbour::Open(chapter) = std::mem::replace(entered, Neighbour::Unknown) else {
             return;
         };
-        let left = std::mem::replace(&mut open.current, *chapter);
+        let mut left = std::mem::replace(&mut open.current, *chapter);
         if let Some(reading) = open.chapters.get(came_from) {
-            save_place(&left, reading, desk);
+            match &mut left.visit {
+                // Looked at from its end and left by it: it has again what it had.
+                Some(visit) if crossed == Crossed::Next && reading.is_seen_from_the_end() => {
+                    if std::mem::take(&mut visit.is_reading) {
+                        let was = vec![(left.book.id, visit.was)];
+                        (desk.send)(Command::SetProgress(was));
+                    }
+                }
+                _ => save_place(&left, reading, desk),
+            }
         }
         let left = Neighbour::Open(Box::new(left));
         match crossed {
@@ -317,23 +332,61 @@ impl Reader {
         self.bookmarks.clear();
         self.noting = false;
         self.offer = None;
+        self.visit(crossed, desk);
         if crossed == Crossed::Next {
             self.say_what_is_missing(desk.now);
         }
         (desk.send)(Command::ListBookmarks(self.book.id));
     }
 
-    /// Makes the small pages of the chapter, once it is quiet: everything else
-    /// goes first.
+    /// The current chapter was entered from the one around, for the first time:
+    /// the place that the reader had in it is kept, and one step away.
+    fn visit(&mut self, crossed: Crossed, desk: &Desk<'_>) {
+        let id = self.book.id;
+        let Some((series, index)) = desk.library.find(id) else {
+            return;
+        };
+        let was = series.books[index].progress;
+        let place = was.start();
+        let has_place = was.is_under_way() && place.position != Position::default();
+        let Stage::Open(open) = &mut self.stage else {
+            return;
+        };
+        if std::mem::replace(&mut open.current.is_entered, true) {
+            return;
+        }
+        if crossed == Crossed::Previous && (has_place || !was.finished) {
+            open.chapters.come_in_by_the_end(place.position);
+        }
+        if crossed == Crossed::Previous || has_place {
+            open.current.visit = Some(Visit {
+                was,
+                is_reading: false,
+            });
+        }
+        if has_place {
+            self.history.leave(Spot { book: id, place });
+            self.say_place_left(place.position.page, desk.now);
+        }
+    }
+
+    /// With a button that goes back there.
+    pub(super) fn say_place_left(&mut self, page: usize, now: Instant) {
+        let text = t_with("reading_place_left", &[("page", &(page + 1).to_string())]);
+        self.say(text, Some(("reading_return", Action::Return(true))), now);
+    }
+
+    /// Makes the small pages of the chapter that the line is about, once it is
+    /// quiet: everything else goes first.
     pub(super) fn make_small_pages(&mut self) -> Task<Message> {
         let is_secret = self.is_secret;
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
-        if open.current.making.is_some() {
+        let which = open.chapters.in_the_middle();
+        let Some(chapter) = open.chapter(which).filter(|open| open.making.is_none()) else {
             return Task::none();
-        }
-        let chapter = &open.current;
+        };
         let id = chapter.archive.id();
         // Read without a trace, nothing of it goes to the disk.
         let cache = (!is_secret).then(|| chapter.book.small_pages.clone());
@@ -342,13 +395,19 @@ impl Reader {
             move |pages| Message::Small(id, pages),
         )
         .abortable();
-        open.current.making = Some(handle.abort_on_drop());
+        if let Some(chapter) = open.chapter_mut(which) {
+            chapter.making = Some(handle.abort_on_drop());
+        }
         pages
     }
 
     /// Whether they are still to be started.
     pub(super) fn needs_small_pages(&self) -> bool {
-        self.is_whole() && matches!(&self.stage, Stage::Open(open) if open.current.making.is_none())
+        let Stage::Open(open) = &self.stage else {
+            return false;
+        };
+        let chapter = open.chapter(open.chapters.in_the_middle());
+        self.is_whole() && chapter.is_some_and(|chapter| chapter.making.is_none())
     }
 }
 

@@ -19,7 +19,7 @@ use crate::archive::{Archive, BookError};
 use crate::awake::Awake;
 use crate::i18n::{t, t_with};
 use crate::library::{
-    Book, BookId, Bookmark, BookmarkId, Command, Gap, Library, Place, Presence, Repeat, Repeats,
+    Book, BookId, Bookmark, BookmarkId, Command, Gap, Library, Place, Presence, Progress, Repeats,
     Series, SeriesChoice, Skipped,
 };
 use crate::motion::{Fade, Glide};
@@ -36,9 +36,10 @@ use iced::task;
 use iced::time::{Duration, Instant};
 use iced::widget::operation;
 use iced::{Point, Size, Task};
-use repeats::{Proposal, Small};
+use repeats::{Proposal, Search};
 use running::Running;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// How long the book takes to fill the window.
@@ -87,8 +88,8 @@ pub enum Message {
     Awake(Option<Arc<Awake>>),
     /// Small pages of an archive.
     Small(u64, SmallPages),
-    /// A page to offer to skip, with its picture.
-    Proposed(BookId, Repeat, Option<Small>),
+    /// A page to offer to skip, if there is one, for a chapter.
+    Proposed(BookId, Search),
     Do(Action),
     /// Typed in the field of a panel.
     Typed(String),
@@ -129,6 +130,8 @@ pub enum Action {
     Loupe(bool),
     /// Skips the page that is offered, or leaves it for good.
     DecideRepeat(bool),
+    /// Takes back the choice to skip a page, in the series of this folder.
+    ShowRepeat(PathBuf, Skipped),
     /// Makes this page the cover of the series.
     UseAsCover,
     /// Adds a bookmark here, or removes the one that is here.
@@ -289,6 +292,8 @@ enum Stage {
         since: Instant,
         /// Where to open it. The library can say something else meanwhile.
         at: Place,
+        /// It is reached from the chapter after it.
+        is_by_the_end: bool,
         /// The place left for that one, to return to.
         left: Option<Position>,
         /// Stops unpacking the file when another book is opened.
@@ -308,6 +313,9 @@ struct Open {
 
 struct Chapter {
     book: Book,
+    /// The reader was in it. One around the current one can be only open.
+    is_entered: bool,
+    visit: Option<Visit>,
     archive: Archive,
     parts: Vec<(usize, String)>,
     /// The pages that the other books of the series have.
@@ -321,6 +329,16 @@ struct Chapter {
     making: Option<task::Handle>,
     /// Stops reading the sizes when the chapter is closed.
     _sizes: task::Handle,
+}
+
+/// A chapter entered from the one around it, by its start or its end: maybe for
+/// a look, and the place where the reading of it stopped is elsewhere.
+struct Visit {
+    /// What the library knew of it then.
+    was: Progress,
+    /// The reader went on for a screen or came to the end. Before that, nothing is
+    /// saved over what was.
+    is_reading: bool,
 }
 
 /// The chapter on one side.
@@ -373,6 +391,7 @@ impl Reader {
             stage: Stage::Opening {
                 since: now,
                 at: at.unwrap_or_else(|| book.progress.start()),
+                is_by_the_end: false,
                 left: left.then_some(book.progress.place.position),
                 _file: file,
             },
@@ -563,6 +582,7 @@ impl Reader {
             self.end_loupe();
             self.stop_running();
             let _ = self.settle(desk);
+            self.end_visit();
             self.save(desk);
             self.wide.turn(false, desk.now);
             self.panel = None;
@@ -616,6 +636,13 @@ impl Reader {
         if let Some((series, index)) = desk.library.find(self.book.id) {
             self.book = series.books[index].clone();
             self.choice = series.choice;
+            if let Stage::Open(open) = &mut self.stage
+                && let Some(visit) = &mut open.current.visit
+                && !visit.is_reading
+            {
+                // A place saved just before the chapter was entered comes late.
+                visit.was = self.book.progress;
+            }
             if self.skipped != series.skipped {
                 self.skipped.clone_from(&series.skipped);
                 self.look_again(desk);
@@ -758,6 +785,44 @@ impl Reader {
         }
     }
 
+    /// A screen further from where a chapter was entered, the reader is not only
+    /// looking at it.
+    fn see_whether_it_is_read_here(&mut self) {
+        if let Stage::Open(open) = &mut self.stage
+            && let Some(visit) = &mut open.current.visit
+        {
+            let reading = open.chapters.current();
+            let is_far = reading.screens_read() >= 1.0 && reading.screens_left() >= 1.0;
+            visit.is_reading |= is_far || reading.is_read();
+        }
+    }
+
+    /// After a look at the start or the end of a chapter, the place kept is the one
+    /// to show beside the shelves, and there is nothing to save.
+    fn end_visit(&mut self) {
+        let Stage::Open(open) = &mut self.stage else {
+            return;
+        };
+        let is_look = |visit: &&Visit| visit.is_look(open.chapters.current());
+        let Some(visit) = open.current.visit.as_ref().filter(is_look) else {
+            return;
+        };
+        let place = visit.was.start().position;
+        if place != Position::default() {
+            open.chapters.go_to(place);
+            self.read_from_here();
+        }
+        self.unsaved = None;
+    }
+
+    /// The reader chose the place where the book is now.
+    fn read_from_here(&mut self) {
+        if let Stage::Open(open) = &mut self.stage {
+            open.current.visit = None;
+            open.chapters.read_from_here();
+        }
+    }
+
     // The choices of the series.
 
     fn keep_choice(&self, desk: &Desk<'_>) {
@@ -848,8 +913,14 @@ impl Reader {
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
-        if open.chapters.current().mode() == Mode::Strip || !self.choice.pairs {
-            self.say(t("pairs_first").to_string(), None, desk.now);
+        let is_strip = open.chapters.current().mode() == Mode::Strip;
+        if is_strip || !self.choice.pairs {
+            let words = if is_strip {
+                "pairs_pages_only"
+            } else {
+                "pairs_first"
+            };
+            self.say(t(words).to_string(), None, desk.now);
             return Task::none();
         }
         let book = &mut open.current.book;
@@ -898,9 +969,15 @@ impl Reader {
             Mode::Page => 2.0,
             Mode::Strip => 0.01,
         };
+        // Page by page, one on the second of two pages shows too.
+        let pages = match reading.mode() {
+            Mode::Page => reading.current_pages(),
+            Mode::Strip => (here.page, here.page),
+        };
         self.bookmarks.iter().find(|bookmark| {
             let place = bookmark.place.position;
-            place.page == here.page && (place.offset - here.offset).abs() < near
+            let is_shown = place.page == pages.0 || place.page == pages.1;
+            is_shown && (place.offset - here.offset).abs() < near
         })
     }
 
@@ -1044,8 +1121,8 @@ impl Reader {
                 }
                 Task::none()
             }
-            Message::Proposed(book, repeat, small) => {
-                self.proposed(book, repeat, small);
+            Message::Proposed(book, search) => {
+                self.proposed(book, search);
                 Task::none()
             }
             Message::Typed(typed) => {
@@ -1095,6 +1172,11 @@ impl Reader {
     }
 
     pub fn act(&mut self, action: Action, desk: &Desk<'_>) -> Task<Message> {
+        // The place of the look is not the one read: anything else starts from
+        // that one.
+        if !matches!(action, Action::Loupe(_)) {
+            self.end_loupe();
+        }
         match action {
             Action::Step(forward) => self.step(forward, desk),
             Action::Line(down) => {
@@ -1208,6 +1290,10 @@ impl Reader {
             Action::Loupe(on) => self.set_loupe(on, desk),
             Action::DecideRepeat(skips) => {
                 self.decide(skips, desk);
+                Task::none()
+            }
+            Action::ShowRepeat(folder, page) => {
+                self.show_repeat(folder, page, desk);
                 Task::none()
             }
             Action::UseAsCover => {
@@ -1450,6 +1536,12 @@ impl Chapter {
     }
 }
 
+impl Visit {
+    fn is_look(&self, reading: &Reading) -> bool {
+        !self.is_reading && !reading.is_read()
+    }
+}
+
 impl Neighbour {
     fn chapter(&self) -> Option<&Chapter> {
         match self {
@@ -1483,6 +1575,10 @@ fn set_view(reading: &mut Reading, view: Size, scale: f32, strip_zoom: Option<f6
 }
 
 fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
+    let visit = chapter.visit.as_ref();
+    if visit.is_some_and(|visit| visit.is_look(reading)) {
+        return;
+    }
     let most = if chapter.archive.is_partial() {
         END_OF_WHAT_IS_LEFT
     } else {
