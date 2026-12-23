@@ -383,6 +383,11 @@ const OF_A_SERIES: [(&str, &str); 3] = [
 /// that one has its own. A lone book has choices of its own, under its path.
 fn follow_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Result<()> {
     let folders = (from.parent(), to.parent());
+    if folders.0 == folders.1 {
+        // Written again or renamed: what was chosen for it alone is not for all the
+        // others of the folder.
+        return copy_series(change, from, to);
+    }
     let steps = [
         (Some(from), Some(to)),
         (Some(from), folders.1),
@@ -392,14 +397,19 @@ fn follow_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Resu
         let (Some(from), Some(to)) = step else {
             continue;
         };
-        for (table, columns) in OF_A_SERIES {
-            change
-                .prepare_cached(&format!(
-                    "INSERT OR IGNORE INTO {table} (folder, {columns})
-                        SELECT ?2, {columns} FROM {table} WHERE folder = ?1"
-                ))?
-                .execute(params![path_bytes(from), path_bytes(to)])?;
-        }
+        copy_series(change, from, to)?;
+    }
+    Ok(())
+}
+
+fn copy_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Result<()> {
+    for (table, columns) in OF_A_SERIES {
+        change
+            .prepare_cached(&format!(
+                "INSERT OR IGNORE INTO {table} (folder, {columns})
+                    SELECT ?2, {columns} FROM {table} WHERE folder = ?1"
+            ))?
+            .execute(params![path_bytes(from), path_bytes(to)])?;
     }
     Ok(())
 }

@@ -138,6 +138,27 @@ fn chapters_renamed_in_a_row_keep_their_own_place() {
 }
 
 #[test]
+fn a_choice_for_one_book_does_not_spread_when_its_file_is_written_again() {
+    let (mut store, ids) = with_books(&["/l/a.pdf"]);
+    let strip = SeriesChoice {
+        mode: Some(Mode::Strip),
+        ..SeriesChoice::default()
+    };
+    store.set_choice(Path::new("/l/a.pdf"), strip).unwrap();
+    for (from, to) in [("/l/a.pdf", "/l/a.pdf"), ("/l/a.pdf", "/l/b.pdf")] {
+        let updated = vec![moved(ids[0], from, to, 0)];
+        let changes = Changes {
+            updated,
+            ..Changes::default()
+        };
+        store.apply(&changes).unwrap();
+    }
+    let choices = store.choices().unwrap();
+    assert_eq!(choices.get(Path::new("/l/b.pdf")), Some(&strip));
+    assert_eq!(choices.get(Path::new("/l")), None);
+}
+
+#[test]
 fn a_choice_follows_a_renamed_series_but_not_over_another_one() {
     let (mut store, ids) = with_books(&["/l/old/1.cbz"]);
     let strip = SeriesChoice {
