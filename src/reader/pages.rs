@@ -134,13 +134,17 @@ fn near_window(want: &Wanted, height: u32, (above, below): (f64, f64)) -> Range<
     start as u32..end.ceil() as u32
 }
 
-/// The width a page is made at, from the one it has in its file.
+/// The width a page is made at, from the one it has in its file. It is the same
+/// wherever the window is, or the page would be decoded again, and change, while it
+/// scrolls.
 fn made_width(want: &Wanted, native: u32) -> u32 {
     if want.width <= native {
         return want.width.max(1);
     }
-    let rows = kept_rows(want, want.width, want.height);
-    let bytes = 4 * u64::from(want.width) * u64::from(rows.end - rows.start);
+    // The most that `kept_rows` keeps.
+    let view = (want.window.1 - want.window.0).max(0) as f64;
+    let kept = (view * (KEPT_ABOVE + 1.0 + KEPT_BELOW)) as u64 + 2 * u64::from(TILE);
+    let bytes = 4 * u64::from(want.width) * kept.min(u64::from(want.height));
     if bytes <= LARGEST_ENLARGED {
         want.width
     } else {
@@ -635,6 +639,35 @@ mod tests {
         assert_eq!(start(&mut pages, &archive, &[long(5_000)]).len(), 1);
         // The old part stays while the new one comes.
         assert!(matches!(pages.state(&archive, 0), PageState::Ready(_)));
+    }
+
+    /// Its letters would change while it is read, and it would be decoded again.
+    #[test]
+    fn a_page_keeps_one_width_from_its_top_to_its_end() {
+        for (width, native, view) in [
+            (1_200, 800, 2_160),
+            (2_560, 800, 1_440),
+            (2_560, 1_600, 1_440),
+            (1_200, 800, 1_440),
+        ] {
+            let height = 50 * width;
+            let widths = (-view..i64::from(height)).step_by(100).map(|top| {
+                let want = Wanted {
+                    page: 0,
+                    width,
+                    height,
+                    visible: true,
+                    window: (top, top + view),
+                };
+                let made = made_width(&want, native);
+                let rows = kept_rows(&want, made, height * made / width);
+                let bytes = 4 * u64::from(made) * u64::from(rows.end - rows.start);
+                assert!(made == native || bytes <= LARGEST_ENLARGED, "at {top}");
+                made
+            });
+            let widths: HashSet<u32> = widths.collect();
+            assert_eq!(widths.len(), 1, "{width} from {native} on {view}");
+        }
     }
 
     /// A chapter of 300 pages of 800 by 15 000, on a screen of 1 200 by 1 400.
