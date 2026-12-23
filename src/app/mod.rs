@@ -508,7 +508,10 @@ impl App {
             self.shelves.arrange(),
         ])
         .map(Message::Shelves);
-        Task::batch([shelves, self.place_reader()])
+        // The theme and the size of the text change a page of text too.
+        let place = self.place_reader();
+        let lines = self.with_reader(|reader, _| reader.arrange_novel());
+        Task::batch([shelves, place, lines])
     }
 
     /// The width of the open book beside the shelves.

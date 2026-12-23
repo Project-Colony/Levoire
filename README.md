@@ -2,15 +2,15 @@
 
 # Levoire
 
-**Reader for comics and manhwa, with a library drawn as shelves.**
+**Reader for comics, manhwa and novels, with a library drawn as shelves.**
 
 </div>
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macOS-lightgrey)](#installation)
 
-Levoire reads the CBZ, CBR, CB7 and CBT files of the folders you choose, and
-folders of pictures, and leaves them where they are. What you are reading faces
+Levoire reads the CBZ, CBR, CB7, CBT and EPUB files of the folders you choose,
+and folders of pictures, and leaves them where they are. What you are reading faces
 you on the first shelf, with a ribbon at your place. Under it, each series is a
 row of numbered spines, in a full colour once read and a pale one before. An
 open book leaves nothing on the screen but the page and a thin line for the
@@ -21,8 +21,8 @@ progress.
 > **Status:** no version is released yet. The automatic tests cover the library,
 > the reading and the window, and run on Linux and Windows. Nobody has used
 > Levoire on a real desktop yet, and the code for macOS has only been
-> type-checked. CBR and CB7 were tried with small archives made for the tests,
-> not with files from a real library. EPUB and PDF are planned, and not read yet.
+> type-checked. CBR, CB7 and EPUB were tried with small files made for the tests,
+> not with those of a real library. PDF is planned, and not read yet.
 
 ## What it does
 
@@ -78,6 +78,28 @@ progress.
   damaged, empty or gone, the last good copy takes its place and Levoire tells you
   when it was made. Preferences, Library saves a copy where you want, and restores
   one after showing what it holds.
+- Novels are EPUB 2 or 3 files without a lock. The text scrolls in a column of
+  about 70 letters, one chapter at a time, in the colours of the theme. The space
+  bar starts the next screen with the first line that did not show whole. The
+  size of the letters, the space between the lines, the width of the column, the
+  alignment and the font are kept for all your novels. The font is the first of
+  these that your system has: Literata, Source Serif, Noto Serif, Liberation
+  Serif, DejaVu Serif, Charter, Georgia, Times New Roman. Without any, or with
+  `S`, it is the font of the window.
+- Your place in a novel is a letter of the text, saved with the 40 letters that
+  follow it. It stays there when the size of the window or of the letters
+  changes, and Levoire looks for these letters in a corrected edition. The same
+  goes for bookmarks, which also keep their sentence. "Copy all" puts them on the
+  clipboard as Markdown.
+- `Ctrl+F` searches in the novel, without accents or capitals, and `F3` goes to
+  the next place. The line at the edge is the whole novel there, with a mark for
+  each chapter and each place found. `C` writes the names of the chapters beside
+  it. A note opens over the page. A link to a web page is only shown, with a
+  button to copy it.
+- On the shelves, each novel has its own colour and height, and is as thick as it
+  is long. Novels in one folder stand together under its name. Those that name the
+  same series in their description, or have the same title with another number, are
+  a series. An EPUB with nothing but pictures opens as a comic.
 - "Read without a trace" opens a book and writes nothing about it.
 - A bookmark marks the exact line and can have a short note.
 - Everything can be done without a mouse. `F1` lists the keys.
@@ -91,8 +113,12 @@ A damaged page shows a message in its place and the others can still be read. Wh
 an archive is cut or broken, Levoire reads the pages it finds, says that the rest
 is missing, and does not count the book as read by itself.
 Files are read with limits: 8 GB and 20,000 entries for an archive, 4 GB once a
-CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. An archive
-with a password is not opened.
+CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. The text of a
+novel can have 20 MB for a chapter and 64 MB in all. An archive with a password,
+or a novel locked by its shop, is not opened. From the style sheets of a novel,
+Levoire takes what is bold, in italics, centred or hidden. A table is written row
+by row, and SVG drawings are replaced by their description. The text cannot be
+selected, because iced 0.14 has no way to do it.
 
 `levoire resume` opens the last book at your place, also when it is not in one of
 your folders. On Linux, Preferences, General shows the line that gives this
@@ -191,7 +217,7 @@ network code and connects to no server.
 | Data | Stored or sent | Where, and why |
 |---|---|---|
 | Your preferences | stored on this computer | `preferences/preferences.json` in the config folder, written when you change one and read at launch. It holds the paths of your library folders |
-| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes, small pictures of the covers you chose and of the images you skip. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
+| Your library | stored on this computer | `library.db` in the data folder: the paths and titles of the books, the names and sizes of their pages, how far you read each one and when, your bookmarks and their notes, the 40 letters after your place in a novel and the sentence of each bookmark, small pictures of the covers you chose and of the images you skip. On Linux and macOS, only you can read it. The copies are in `backups/` next to it: 7 daily ones, one before each update of its format, and 3 from before a copy was restored |
 | A book you forget | deleted when Levoire closes | its line in the library, its bookmarks and its cover. With the last book of a series go the cover you chose for it and the images you skipped. The copies made before still have them |
 | A CBR or CB7 you open | on this computer, while it is open | its pages go to a file without a name in the cache folder, which the system deletes when the book or the program closes |
 | The covers | stored on this computer | `covers/` in the cache folder: a small picture for each book, and one with all the pages of each of the last 200 chapters you read. Preferences, Library clears them |

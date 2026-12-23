@@ -175,15 +175,14 @@ fn sentence(text: &str, at: usize) -> std::ops::Range<usize> {
             .chars()
             .next()
             .is_none_or(|next| next.is_whitespace() || matches!(letter, '。' | '！' | '？' | '\n'));
-        // "M. Durand", "p. 12": a sentence starts with a capital, and is not one
-        // letter long.
+        // "p. 12": a sentence starts with a capital.
         let next = text[end..].trim_start().chars().next();
         let is_new = next.is_none_or(|next| !next.is_lowercase() && !next.is_numeric());
         let word = text[start..end]
             .split_whitespace()
             .next_back()
             .unwrap_or_default();
-        let is_initial = letter == '.' && word.chars().count() == 2 && next.is_some();
+        let is_initial = letter == '.' && next.is_some() && is_short(word);
         if !is_apart || !is_new || is_initial {
             continue;
         }
@@ -193,6 +192,14 @@ fn sentence(text: &str, at: usize) -> std::ops::Range<usize> {
         start = end;
     }
     start..text.len()
+}
+
+/// "M.", "J.", "Mrs.": a point that does not end a sentence.
+fn is_short(word: &str) -> bool {
+    const TITLES: [&str; 6] = ["MM.", "Mr.", "Mrs.", "Ms.", "Dr.", "St."];
+    let mut letters = word.chars();
+    let is_initial = letters.next().is_some_and(char::is_uppercase) && letters.as_str() == ".";
+    is_initial || TITLES.contains(&word)
 }
 
 #[cfg(test)]
@@ -283,6 +290,11 @@ mod tests {
             text[sentence(text, at)].trim().to_string()
         };
         assert_eq!(told("entra"), "M. Durand entra.");
+        assert_eq!(
+            &"Il en a 2. Elle non."[sentence("Il en a 2. Elle non.", 0)],
+            "Il en a 2."
+        );
+        assert_eq!(sentence("Mrs. Dalloway sortit.", 0).end, 21);
         assert_eq!(told("dit-elle"), "« Qui est là ? » dit-elle.");
         assert_eq!(told("répondit"), "Il ne répondit pas…");
         assert_eq!(told("Rien"), "Rien.");

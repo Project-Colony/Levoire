@@ -3,7 +3,7 @@ name = "levoire"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Reader for comics and manhwa (CBZ, CBR, CB7, CBT, folders of pictures), with a library"
+description = "Reader for comics, manhwa and novels (CBZ, CBR, CB7, CBT, EPUB, folders of pictures), with a library"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Project-Colony/Levoire"
 

@@ -10,15 +10,16 @@ use crate::reading::draw::{PageView, plain};
 use crate::reading::thread::{THIN, WIDE, share};
 use crate::reading::{Drag, Reader};
 use crate::wording;
-use colony_ui::theme::Palette;
+use colony_ui::theme::{Palette, contrast_on};
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Quad;
-use iced::{Border, Rectangle, Renderer};
+use iced::{Border, Point, Rectangle, Renderer, Vector};
 
 /// How near a mark a click goes to the mark itself, in pixels.
 const NEAR: f32 = 6.0;
-/// The room for the names, at most.
+/// The room for the names, at most, and the size of their letters.
 const NAMES: f32 = 340.0;
+const LETTERS: u16 = 12;
 
 /// The mark next to a click on the line: a chapter or a bookmark.
 pub fn mark_near(reader: &Reader, share: f64) -> Option<Position> {
@@ -49,6 +50,13 @@ struct Name {
     height: f32,
 }
 
+/// The same with its words, where it is drawn.
+struct Label {
+    words: String,
+    bounds: Rectangle,
+    is_chosen: bool,
+}
+
 /// The entry that a share of the book is in: the last one before it.
 fn entry_at(entries: &[Entry], share: f64) -> usize {
     entries
@@ -67,7 +75,7 @@ fn names(reader: &Reader, share: Option<f64>) -> Vec<Name> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let height = wording::typography().sz(12) * 1.3 + 8.0;
+    let height = wording::typography().sz(LETTERS) * 1.3 + 8.0;
     let window = reader.size.height;
     let y_of = |entry: usize| {
         let y = entries[entry].share as f32 * window;
@@ -103,6 +111,82 @@ fn names(reader: &Reader, share: Option<f64>) -> Vec<Name> {
         names.push(Name { entry, top, height });
     }
     names
+}
+
+/// What is written beside the line: the names around `pointed`, or around the one
+/// that the arrows are on.
+fn labels(reader: &Reader, pointed: Option<f64>) -> Vec<Label> {
+    let Some(open) = reader.novel() else {
+        return Vec::new();
+    };
+    let typo = wording::typography();
+    let size = typo.sz(LETTERS);
+    let room = (reader.size.width - WIDE - 40.0).clamp(40.0, NAMES * typo.scale);
+    let place = |words: &str, top: f32, height: f32| {
+        let width = wording::width(words, size, typo.regular) + 18.0;
+        Rectangle {
+            x: reader.size.width - WIDE - 8.0 - width,
+            y: top,
+            width,
+            height,
+        }
+    };
+    let entries = &open.novel.contents;
+    if entries.is_empty() {
+        let Some(share) = pointed else {
+            return Vec::new();
+        };
+        let words = t_with("novel_percent", &[("percent", &wording::percent(share))]);
+        let height = size * 1.3 + 8.0;
+        let top = share as f32 * reader.size.height - height / 2.0;
+        let top = top.clamp(4.0, (reader.size.height - height - 4.0).max(4.0));
+        return vec![Label {
+            bounds: place(&words, top, height),
+            words,
+            is_chosen: false,
+        }];
+    }
+    let chosen = open
+        .cursor
+        .or(pointed.map(|share| entry_at(entries, share)));
+    let label = |name: Name| {
+        let entry = &entries[name.entry];
+        let is_chosen = chosen == Some(name.entry);
+        let words = if is_chosen {
+            // Where the line is dragged to, or where the chapter starts.
+            let there = pointed
+                .filter(|_| open.cursor.is_none())
+                .unwrap_or(entry.share);
+            t_with(
+                "novel_place",
+                &[
+                    ("part", &entry.title),
+                    ("percent", &wording::percent(there)),
+                ],
+            )
+        } else {
+            format!("{}{}", "  ".repeat(usize::from(entry.level)), entry.title)
+        };
+        let words = wording::fitted(&words, size, typo.regular, room);
+        Label {
+            bounds: place(&words, name.top, name.height - 2.0),
+            words,
+            is_chosen,
+        }
+    };
+    names(reader, pointed).into_iter().map(label).collect()
+}
+
+/// Whether the pointer is on one of the names, while they show.
+pub fn is_on_a_name(reader: &Reader, at: Point) -> bool {
+    let is_shown = reader.wide.is_there() || reader.is_in_contents();
+    if !is_shown || !reader.is_text() || at.x < reader.size.width - WIDE - NAMES * 2.0 {
+        return false;
+    }
+    let share = f64::from(at.y / reader.size.height);
+    let labels = labels(reader, Some(share)).into_iter();
+    let mut labels = labels;
+    labels.any(|label| label.bounds.expand(4.0).contains(at))
 }
 
 impl Reader {
@@ -246,88 +330,21 @@ impl PageView<'_> {
             return;
         }
         let under = reader.pointer.and_then(|at| share(reader, at));
-        let pointed = dragged.or(under).filter(|_| open.cursor.is_none());
-        self.names(renderer, open, pointed, bounds);
-    }
-
-    /// The names of the chapters, with the one that the pointer or the arrows are
-    /// on.
-    fn names(
-        &self,
-        renderer: &mut Renderer,
-        open: &OpenNovel,
-        pointed: Option<f64>,
-        bounds: Rectangle,
-    ) {
-        let size = self.typo.sz(12);
-        let room = (bounds.width - WIDE - 40.0).clamp(40.0, NAMES * self.typo.scale);
-        let entries = &open.novel.contents;
-        let chosen = open.cursor.or(pointed.map(|share| {
-            if entries.is_empty() {
-                0
-            } else {
-                entry_at(entries, share)
-            }
-        }));
-        let right = bounds.x + bounds.width - WIDE - 8.0;
+        let corner = Vector::new(bounds.x, bounds.y);
         renderer.with_layer(bounds, |renderer| {
-            for name in names(self.reader, pointed) {
-                let entry = &entries[name.entry];
-                let is_chosen = chosen == Some(name.entry);
-                let mut words = format!("{}{}", "  ".repeat(usize::from(entry.level)), entry.title);
-                if is_chosen {
-                    let there = pointed.unwrap_or(entry.share);
-                    let percent = wording::percent(there);
-                    words = t_with(
-                        "novel_place",
-                        &[("part", &entry.title), ("percent", &percent)],
-                    );
-                }
-                let words = wording::fitted(&words, size, self.typo.regular, room);
-                let width = wording::width(&words, size, self.typo.regular) + 18.0;
-                let label = Rectangle {
-                    x: right - width,
-                    y: bounds.y + name.top,
-                    width,
-                    height: name.height - 2.0,
-                };
-                let color = if is_chosen {
-                    Some((
-                        Palette::ACCENT(),
-                        colony_ui::theme::contrast_on(Palette::ACCENT()),
-                    ))
-                } else {
-                    None
-                };
-                self.name(renderer, words, label, (size, color), bounds);
-            }
-            if entries.is_empty()
-                && let Some(share) = pointed
-            {
-                let words = t_with("novel_percent", &[("percent", &wording::percent(share))]);
-                let width = wording::width(&words, size, self.typo.regular) + 18.0;
-                let height = size * 1.3 + 8.0;
-                let y = share as f32 * bounds.height - height / 2.0;
-                let label = Rectangle {
-                    x: right - width,
-                    y: bounds.y + y.clamp(4.0, bounds.height - height - 4.0),
-                    width,
-                    height,
-                };
-                self.name(renderer, words, label, (size, None), bounds);
+            for label in labels(reader, dragged.or(under)) {
+                self.name(renderer, label, corner, bounds);
             }
         });
     }
 
-    fn name(
-        &self,
-        renderer: &mut Renderer,
-        words: String,
-        bounds: Rectangle,
-        (size, color): (f32, Option<(iced::Color, iced::Color)>),
-        clip: Rectangle,
-    ) {
-        let (ground, ink) = color.unwrap_or((Palette::BG_CARD(), Palette::TEXT_PRIMARY()));
+    fn name(&self, renderer: &mut Renderer, label: Label, corner: Vector, clip: Rectangle) {
+        let (ground, ink) = if label.is_chosen {
+            (Palette::ACCENT(), contrast_on(Palette::ACCENT()))
+        } else {
+            (Palette::BG_CARD(), Palette::TEXT_PRIMARY())
+        };
+        let bounds = label.bounds + corner;
         renderer.fill_quad(
             Quad {
                 bounds,
@@ -342,9 +359,9 @@ impl PageView<'_> {
         );
         self.write(
             renderer,
-            words,
+            label.words,
             bounds.center(),
-            (size, self.typo.regular, ink),
+            (self.typo.sz(LETTERS), self.typo.regular, ink),
             (bounds.width, clip),
         );
     }

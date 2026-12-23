@@ -6,8 +6,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "usage",
         "Usage: {bin} [OPTION | FILE | resume]\n\n\
          With no option, {name} opens its window. With a book, it opens it, in the window\n\
-         that is already there if there is one. A book is a CBZ, CBR, CB7 or CBT file, or\n\
-         a folder of pictures. With the word resume, it opens the last book at its place.\n\n\
+         that is already there if there is one. A book is a CBZ, CBR, CB7, CBT or EPUB\n\
+         file, or a folder of pictures. With the word resume, it opens the last book at its place.\n\n\
          Options:\n\
          \x20 -h, --help     Print this help and exit\n\
          \x20 -V, --version  Print the version and exit",

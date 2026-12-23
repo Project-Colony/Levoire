@@ -423,3 +423,57 @@ fn up_and_down_go_straight_to_the_nearest_book() {
     assert_eq!(plan.across(&shelf, below, true), None);
     assert_eq!(plan.across(&shelf, below, false).unwrap().0, Shelf::Reading);
 }
+
+fn novel(id: i64, path: &str, letters: u64) -> Series {
+    let book = Book {
+        path: path.into(),
+        is_novel: true,
+        letters: Some(letters),
+        ..book(id, path)
+    };
+    Series {
+        folder: path.into(),
+        name: book.title.clone(),
+        books: vec![book],
+        ..alone(id)
+    }
+}
+
+/// Novels stand under the name of their folder, as thick as they are long.
+#[test]
+fn novels_stand_by_folder_and_are_as_thick_as_they_are_long() {
+    let mut library = library(vec![
+        novel(1, "/l/Mer/a.epub", 200_000),
+        novel(2, "/l/Mer/b.epub", 900_000),
+        novel(3, "/l/Mer/c.epub", 5_000_000),
+        novel(4, "/l/d.epub", 300_000),
+        novel(5, "/l/Auteur/Titre/e.epub", 300_000),
+        alone(6),
+    ]);
+    library.folders.push(crate::library::Folder {
+        path: "/l".into(),
+        available: true,
+        watched: true,
+    });
+    let plan = plan(&library, (900.0, 560.0));
+    let ids = |shelf: Shelf| -> Vec<BookId> { plan.run(&shelf).unwrap().all.clone() };
+    let known =
+        |ids: &[i64]| -> Vec<BookId> { ids.iter().map(|id| BookId::for_tests(*id)).collect() };
+    let folder = Shelf::Novels("/l/Mer".into());
+    assert_eq!(ids(folder.clone()), known(&[1, 2, 3]));
+    assert_eq!(ids(Shelf::Novels(PathBuf::new())), known(&[4, 5]));
+    assert_eq!(ids(Shelf::Alone), known(&[6]));
+
+    let books = &plan.run(&folder).unwrap().books;
+    let widths: Vec<f32> = books.iter().map(|standing| standing.bounds.width).collect();
+    assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
+    assert!(widths[2] < 2.0 * widths[0], "a logarithm");
+
+    // The whole shelf, with a height for each.
+    let opened = plan_with(&library, (260.0, 560.0), Some(&folder), &[]);
+    let shown = opened.rows.iter().flat_map(|row| &row.runs);
+    assert_eq!(shown.map(|run| run.books.len()).sum::<usize>(), 3);
+    assert!(has(&library, &folder) && !has(&library, &Shelf::Novels("/l/x".into())));
+    let found = found(&library, "c");
+    assert!(found.contains(&(folder, BookId::for_tests(3))));
+}

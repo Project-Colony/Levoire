@@ -2,6 +2,7 @@
 //! real library, and the messages that iced would carry.
 
 mod memory;
+mod novel;
 mod strip;
 
 use super::*;

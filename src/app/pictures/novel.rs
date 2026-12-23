@@ -259,4 +259,103 @@ fn pictures_of_novels() {
     bench.settle();
     bench.late();
     bench.picture("233-mixed-third");
+    pictures_of_every_look(&mut bench);
+}
+
+/// The same pages with other colours, letters and windows.
+fn pictures_of_every_look(bench: &mut Bench) {
+    bench.does(Action::Start);
+    bench.does(Action::Chapter(true));
+    bench.does(Action::Chapter(true));
+    bench.key(Named::Space);
+    bench.settle();
+    bench.late();
+    let shows_bars = |bench: &mut Bench, name: &str| {
+        bench.press(Key::Named(Named::Tab), Modifiers::empty());
+        bench.settle();
+        bench.picture(name);
+        bench.key(Named::Escape);
+        bench.settle();
+    };
+    bench.theme("stellar_blade", "kaya");
+    shows_bars(bench, "240-dark-kaya");
+    bench.theme("stellar_blade", "lily");
+    bench.press(Key::Character("c".into()), Modifiers::empty());
+    bench.picture("241-dark-lily-contents");
+    bench.key(Named::Escape);
+    bench.preference(Change::HighContrast(true));
+    shows_bars(bench, "242-dark-high-contrast");
+    bench.theme("stellar_blade", "enya");
+    shows_bars(bench, "243-light-high-contrast");
+    bench.preference(Change::HighContrast(false));
+    bench.theme("parchment", "light");
+    bench.picture("244-light-parchment");
+    bench.theme("stellar_blade", "enya");
+    bench.preference(Change::DyslexiaFont(true));
+    bench.picture("245-dyslexia");
+    bench.preference(Change::DyslexiaFont(false));
+    for (name, font, text) in [
+        ("246-text-072", FontSize::Small, TextSize::Small),
+        ("247-text-168", FontSize::Large, TextSize::XLarge),
+    ] {
+        bench.preference(Change::FontSize(font));
+        bench.preference(Change::TextSize(text));
+        shows_bars(bench, name);
+    }
+    bench.preference(Change::FontSize(FontSize::Default));
+    bench.preference(Change::TextSize(TextSize::Default));
+    bench.does(Action::Novel(crate::reading::NovelChange::Serif));
+    bench.does(Action::Novel(crate::reading::NovelChange::Justified));
+    bench.late();
+    bench.picture("248-font-of-the-window");
+    bench.does(Action::Novel(crate::reading::NovelChange::Serif));
+    bench.does(Action::Novel(crate::reading::NovelChange::Justified));
+    for (name, size) in [
+        ("250-novel-420x760", (420.0, 760.0)),
+        ("251-novel-240x300", (240.0, 300.0)),
+        ("252-novel-3440x1440", (3_440.0, 1_440.0)),
+        ("253-novel-1920x1080", (1_920.0, 1_080.0)),
+    ] {
+        bench.resize(size.into());
+        bench.settle();
+        bench.late();
+        shows_bars(bench, name);
+        bench.command("f");
+        bench.send(Message::Reading(reading::Message::Typed("anselme".into())));
+        bench.settle();
+        bench.picture(&format!("{name}-find"));
+        bench.key(Named::Escape);
+        bench.settle();
+    }
+    bench.resize(DRAWING);
+    bench.settle();
+    bench.key(Named::Escape);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    bench.picture("260-novel-beside");
+    let id = bench.book_id("Le Registre.epub");
+    let shelf = shelves::Shelf::Novels(PathBuf::new());
+    bench.send(Message::Shelves(shelves::Message::Menu(Spot {
+        shelf,
+        book: id,
+    })));
+    bench.settle();
+    bench.picture("261-sheet-of-a-novel");
+    bench.key(Named::Escape);
+    let romans = bench.books().join("Romans");
+    let shelf = shelves::Shelf::Novels(romans);
+    bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
+        shelf,
+    ))));
+    bench.settle();
+    bench.key(Named::ArrowRight);
+    bench.key(Named::ArrowRight);
+    bench.settle();
+    bench.picture("262-shelf-of-novels");
+    bench.send(Message::AllShelves);
+    bench.press(Key::Named(Named::F1), Modifiers::empty());
+    bench.settle();
+    bench.send(Message::ScrollPreferences(560.0));
+    bench.settle();
+    bench.picture("263-shortcuts");
 }

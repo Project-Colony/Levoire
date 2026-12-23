@@ -333,11 +333,16 @@ impl Reader {
         let Some(open) = self.novel_mut() else {
             return Task::none();
         };
-        let chapter = open.spot.chapter;
+        let (chapter, chapters) = (open.spot.chapter, &open.novel.chapters);
+        // Some books have a file without anything between two chapters.
+        let has_something = |chapter: &usize| {
+            let chapter = &chapters[*chapter];
+            !chapter.blocks.is_empty() || chapter.problem.is_some()
+        };
         let to = if forward {
-            Some(chapter + 1).filter(|next| *next < open.novel.chapters.len())
+            (chapter + 1..chapters.len()).find(has_something)
         } else {
-            chapter.checked_sub(1)
+            (0..chapter).rfind(has_something)
         };
         let Some(chapter) = to else {
             if !forward {
@@ -403,6 +408,7 @@ impl Reader {
         let page = self.page_height();
         if let Some(open) = self.novel_mut() {
             open.came_by_jump = true;
+            open.cursor = None;
             open.go_to(spot, goal, page);
         }
         let task = self.after_novel_move(desk);

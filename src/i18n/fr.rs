@@ -8,8 +8,9 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "usage",
         "Utilisation\u{a0}: {bin} [OPTION | FICHIER | resume]\n\n\
          Sans option, {name} ouvre sa fenêtre. Avec un livre, il l’ouvre, dans la fenêtre\n\
-         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7, CBT ou\n\
-         EPUB, ou un dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre place.\n\n\
+         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7, CBT ou EPUB,\n\
+         ou un dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre\n\
+         place.\n\n\
          Options\u{a0}:\n\
          \x20 -h, --help     Affiche cette aide et quitte\n\
          \x20 -V, --version  Affiche la version et quitte",

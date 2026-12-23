@@ -154,7 +154,7 @@ pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Messa
         .size(typo.sz(13))
         .font(typo.regular)
         .padding([7, 10])
-        .width(230.0 * typo.scale)
+        .width((230.0 * typo.scale).min(reader.size.width - 90.0).max(60.0))
         .style(buttons::field_style);
     let state = find.map(|find| find.state()).unwrap_or_default();
     let state = text(state)
@@ -172,6 +172,8 @@ pub fn find_card<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Messa
         .push(close(typo, Action::Show(Panel::Find)))
         .spacing(8)
         .align_y(Center)
+        .wrap()
+        .vertical_spacing(4)
         .into()
 }
 

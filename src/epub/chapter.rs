@@ -195,6 +195,7 @@ const BLOCKS: &[&str] = &[
     "h5",
     "h6",
     "header",
+    "hgroup",
     "li",
     "main",
     "nav",

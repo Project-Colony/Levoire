@@ -325,3 +325,94 @@ fn a_change_of_description_does_not_make_another_book() {
         key(book("a").chapter("Deux", "<p>Deux</p>"))
     );
 }
+
+/// What Avalon, the writing program of the same family, writes.
+#[test]
+fn a_book_written_by_avalon_is_read() {
+    let root = ROOT.replace("book.opf", "content.opf");
+    let page = |body: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n\
+             <html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n<title>Le Pont</title>\n\
+             <style type=\"text/css\">\n p {{ text-indent: 1.5em; margin: 0.3em 0; }}\n</style>\n\
+             </head>\n<body>\n{body}\n</body>\n</html>"
+        )
+    };
+    let title = "<h1 style=\"text-align:center; margin-top:40%\">Le Pont</h1>\n\
+                 <p style=\"text-align:center; font-style:italic\">Ada</p>";
+    let chapter = "<h1>Un &amp; deux</h1>\n<p>Il <em>pleuvait</em>.\nEncore.</p>\n<hr />\n\
+                   <blockquote>\n<p>Mot</p>\n</blockquote>\n";
+    let zip = Cbz::new()
+        .file("mimetype", "application/epub+zip")
+        .file(CONTAINER, root)
+        .file("OEBPS/chapter0.xhtml", page(chapter))
+        .file("OEBPS/titlepage.xhtml", page(title))
+        .file(
+            "OEBPS/content.opf",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package version=\"3.0\">\n<metadata>\n\
+             <dc:identifier id=\"bookid\">urn:uuid:1</dc:identifier>\n<dc:title>Le Pont</dc:title>\n\
+             <dc:creator>Ada</dc:creator>\n<dc:language>en</dc:language>\n</metadata>\n<manifest>\n\
+             <item id=\"titlepage\" href=\"titlepage.xhtml\" media-type=\"application/xhtml+xml\"/>\n\
+             <item id=\"ch0\" href=\"chapter0.xhtml\" media-type=\"application/xhtml+xml\"/>\n\
+             <item id=\"toc\" href=\"toc.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n\
+             </manifest>\n<spine>\n<itemref idref=\"titlepage\"/>\n<itemref idref=\"ch0\"/>\n</spine></package>",
+        )
+        .file(
+            "OEBPS/toc.xhtml",
+            "<body>\n<nav epub:type=\"toc\">\n<h1>Table of Contents</h1>\n<ol>\n\
+             <li><a href=\"chapter0.xhtml\">Un &amp; deux</a></li>\n</ol>\n</nav>\n</body>",
+        );
+    let Ok(Opened::Text(novel)) = opened(zip) else {
+        panic!("a novel");
+    };
+    let title = &novel.chapters[0].blocks;
+    assert_eq!(
+        (title[0].align, title[1].align),
+        (Align::Center, Align::Center)
+    );
+    assert!(title[1].runs[0].look.italic);
+    let blocks = &novel.chapters[1].blocks;
+    let texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
+    assert_eq!(texts, ["Un & deux", "Il pleuvait. Encore.", "", "Mot"]);
+    assert_eq!(blocks[2].kind, Kind::Break);
+    assert_eq!(novel.contents[0].title, "Un & deux");
+}
+
+/// The way Standard Ebooks makes its books: many roles, notes at the end of the
+/// book, and a title in two parts.
+#[test]
+fn a_book_made_like_those_of_standard_ebooks_is_read() {
+    let chapter = "<section data-parent=\"part-1\" id=\"chapter-1\" role=\"doc-chapter\" epub:type=\"chapter\">\n\
+        <hgroup>\n<h3><span epub:type=\"label\">Chapter</span> <span epub:type=\"ordinal z3998:roman\">I</span></h3>\n\
+        <p epub:type=\"title\">The Letter</p>\n</hgroup>\n\
+        <p><abbr epub:type=\"z3998:name-title\">Mr.</abbr>\u{a0}Durand read it twice.\
+        <a href=\"endnotes.xhtml#note-1\" id=\"noteref-1\" epub:type=\"noteref\">1</a></p>\n\
+        <hr/>\n<p>\u{201c}<em>Nonsense</em>,\u{201d} he said.</p>\n</section>";
+    let notes = "<section id=\"endnotes\" role=\"doc-endnotes\" epub:type=\"endnotes\">\n\
+        <h2 epub:type=\"title\">Endnotes</h2>\n<ol>\n<li id=\"note-1\" epub:type=\"endnote\">\n\
+        <p>Not that letter. <a href=\"chapter-1.xhtml#noteref-1\" role=\"doc-backlink\" \
+        epub:type=\"backlink\">\u{21a9}\u{fe0e}</a></p>\n</li>\n</ol>\n</section>";
+    let book = Epub::new("The Letters")
+        .metadata("<meta property='se:length.words' refines='#x'>90000</meta>")
+        .file(
+            "core.css",
+            "",
+            "abbr { white-space: nowrap; } h3 { font-variant: small-caps; }",
+        )
+        .document("chapter-1.xhtml", "I: The Letter", chapter)
+        .document("endnotes.xhtml", "Endnotes", notes);
+    let novel = text(book);
+    let blocks = &novel.chapters[0].blocks;
+    assert_eq!(blocks[0].text, "Chapter I");
+    assert_eq!(blocks[1].text, "The Letter");
+    assert_eq!(blocks[2].text, "Mr.\u{a0}Durand read it twice.1");
+    let links = &novel.chapters[0].links;
+    assert!(links[0].is_note);
+    let To::Inside { file, anchor } = &links[0].to else {
+        panic!("in the book");
+    };
+    let note = novel.find(file, anchor).unwrap();
+    let note = &novel.chapters[note.chapter].blocks[note.block];
+    assert_eq!(note.kind, Kind::Item("1.".into()));
+    assert!(note.text.starts_with("Not that letter."));
+}

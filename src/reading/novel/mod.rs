@@ -16,10 +16,10 @@ mod thread;
 pub use draw::page_color;
 pub use links::Note;
 pub use panels::{bar, find_card, note_card};
-pub use thread::mark_near;
+pub use thread::{is_on_a_name, mark_near};
 
 use super::{Desk, Message as Outer, Reader, Stage};
-use crate::epub::{Match, Novel, Spot};
+use crate::epub::{Kind, Match, Novel, Spot};
 use crate::i18n::{t, t_with};
 use crate::library::{Command, NewMark, Place};
 use crate::picture::{self, PageError, PageSize};
@@ -38,9 +38,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// small book beside the shelves.
 const LETTERS: f32 = 18.0;
 const SMALL_LETTERS: f32 = 13.5;
-/// The width of a letter next to its height, on average.
-const SERIF_WIDTH: f32 = 0.51;
-const OTHER_WIDTH: f32 = 0.6;
 /// The space at the edges of the window.
 const SIDE: f32 = 26.0;
 /// The space above the text at rest and under it, where the lines that come and
@@ -48,6 +45,11 @@ const SIDE: f32 = 26.0;
 const ENDS: f32 = 60.0;
 /// For the words after the end of a chapter, in lines.
 const TAIL: f32 = 3.6;
+
+/// In a window with less room than this, a few words are left out.
+const NARROW: f32 = 480.0;
+/// The pictures kept when they are not in the window any more.
+const MOST_PICTURES: usize = 12;
 
 const SIZES: (f32, f32) = (0.6, 2.6);
 const LINES: [f32; 4] = [1.35, 1.55, 1.75, 2.0];
@@ -321,17 +323,14 @@ impl Reader {
         } else {
             LETTERS * scale * choice.size
         };
-        let is_wide = !choice.is_serif || colony_ui::fonts::is_dyslexia_font();
-        let letter = if is_wide { OTHER_WIDTH } else { SERIF_WIDTH };
         let side = if is_small { 0.0 } else { SIDE };
         let room = self.view_size().width - 2.0 * side;
-        let width = (choice.column * size * letter).min(room);
-        Setting::new(width, self.page_height(), choice, size)
+        Setting::new(room, self.page_height(), choice, size)
     }
 
     /// Asks for the lines of the chapter and of the ones around it, when they are
     /// not known for this size.
-    pub(super) fn arrange_novel(&mut self) -> Task<Outer> {
+    pub fn arrange_novel(&mut self) -> Task<Outer> {
         if !self.settled || self.size == iced::Size::ZERO || !self.is_text() {
             return Task::none();
         }
@@ -442,8 +441,15 @@ impl Reader {
         open.letters.retain(|block, _| shown.contains(block));
         let chapter = &open.novel.chapters[open.spot.chapter];
         let mut tasks = Vec::new();
+        if open.pictures.len() > MOST_PICTURES {
+            let is_shown = |file: &String| {
+                let mut blocks = chapter.blocks[shown.clone()].iter();
+                blocks.any(|block| matches!(&block.kind, Kind::Picture { file: known, .. } if known == file))
+            };
+            open.pictures.retain(|file, _| is_shown(file));
+        }
         for block in shown {
-            if let crate::epub::Kind::Picture { file, .. } = &chapter.blocks[block].kind {
+            if let Kind::Picture { file, .. } = &chapter.blocks[block].kind {
                 let width = (layout.blocks[block].width * scale).round().max(1.0) as u32;
                 let known = open.pictures.get(file);
                 if known.is_some_and(|known| known.width >= width) {
@@ -473,6 +479,13 @@ impl Reader {
                     .values()
                     .any(|picture| picture.drawn.is_none())
         })
+    }
+
+    /// The words at the top of the window.
+    #[cfg(test)]
+    pub fn words_here(&self) -> String {
+        self.novel()
+            .map_or_else(String::new, |open| open.novel.around(open.spot))
     }
 
     // The place.
@@ -572,8 +585,9 @@ impl Reader {
         let page = self.page_height();
         let percent = crate::wording::percent(open.share(page));
         let percent = t_with("novel_percent", &[("percent", &percent)]);
+        let is_narrow = self.size.width < NARROW * crate::wording::typography().scale;
         Some(match open.screens_left(page) {
-            Some(left) if left > 0 => {
+            Some(left) if left > 0 && !is_narrow => {
                 let left = crate::wording::counted("novel_screens_left", left);
                 format!("{percent}, {left}")
             }

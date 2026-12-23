@@ -1312,3 +1312,44 @@ fn nothing_of_a_forgotten_series_is_left_in_the_file() {
     let tower = b"picture of the tower";
     assert!(!file.windows(tower.len()).any(|part| part == tower));
 }
+
+#[test]
+fn a_novel_keeps_the_letters_around_its_places() {
+    let (mut store, ids) = with_books(&["/l/a.epub", "/l/b.epub"]);
+    let novel = Facts {
+        letters: Some(480_000),
+        author: Some("Ada".into()),
+        series: Some("La Tour".into()),
+        volume: Some("2".into()),
+        ..facts()
+    };
+    let read = Examined {
+        facts: novel.clone(),
+        ..examined(&[1, 2, 3])
+    };
+    let fingerprint = book(&store, ids[0]).fingerprint;
+    store.set_facts(ids[0], fingerprint, &Ok(read)).unwrap();
+    assert_eq!(book(&store, ids[0]).facts, Some(Ok(novel)));
+
+    let around = Some("Le vent souffla");
+    store
+        .save_place(ids[0], at(1, 0.5), 0.4, false, around)
+        .unwrap();
+    assert_eq!(book(&store, ids[0]).around.as_deref(), around);
+    assert_eq!(book(&store, ids[1]).around, None);
+    // Marked as read by mistake: taking that back finds the place again.
+    let before = book(&store, ids[0]).progress;
+    store.set_progress(&[(ids[0], Progress::read())]).unwrap();
+    store.set_progress(&[(ids[0], before)]).unwrap();
+    let after = book(&store, ids[0]);
+    assert_eq!((after.progress, after.around.as_deref()), (before, around));
+
+    let mark = NewMark {
+        around: Some("Elle ouvrit".into()),
+        sentence: "Elle ouvrit la porte.".into(),
+        ..mark(at(2, 0.1), "ici")
+    };
+    store.add_bookmark(ids[0], &mark).unwrap();
+    let kept = store.bookmarks(ids[0]).unwrap().remove(0);
+    assert_eq!(NewMark::from(kept), mark);
+}

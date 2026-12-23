@@ -11,15 +11,18 @@ use cosmic_text::{Attrs, Buffer, Metrics, Shaping, Wrap};
 use iced::Color;
 use iced::advanced::graphics::text::{Version, cosmic_text, font_system};
 use std::ops::Range;
+use std::thread;
+use std::time::{Duration, Instant};
 
-/// The space at the start of a paragraph that follows another one: a space that
-/// neither ends a line nor grows in a justified one.
-const INDENT: &str = "\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}";
 /// Lines with fewer letters than this are not justified: there would be holes
 /// between the words.
 const JUSTIFIED: f32 = 25.0;
 /// A picture leaves room for some words in the window.
 const TALLEST_PICTURE: f32 = 0.82;
+
+/// How long a layout takes the fonts, and how long it leaves them.
+const WORK: Duration = Duration::from_millis(6);
+const REST: Duration = Duration::from_millis(1);
 
 /// All that changes the place of a line.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,18 +41,20 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// With the fonts and the colours of now.
-    pub fn new(width: f32, height: f32, choice: super::Choice, size: f32) -> Self {
+    /// With the fonts and the colours of now. The column is no wider than `room`.
+    pub fn new(room: f32, height: f32, choice: super::Choice, size: f32) -> Self {
         let mut system = font_system()
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        let face = Face::new(&mut system, choice.is_serif);
+        let width = (choice.column * size * face.letter_width()).min(room);
         Self {
             width: width.round().max(1.0),
             height: height.round().max(1.0),
             size,
             line: choice.line,
             is_justified: choice.is_justified,
-            face: Face::new(&mut system, choice.is_serif),
+            face,
             link: super::draw::link_color(),
             fonts: system.version(),
         }
@@ -147,8 +152,12 @@ fn dress(block: &Block, before: Option<&Block>, setting: &Setting) -> Dress {
 }
 
 /// How many bytes are written before the text of a block.
-fn prefix(dress: &Dress) -> usize {
-    if dress.is_indented { INDENT.len() } else { 0 }
+fn prefix(dress: &Dress, setting: &Setting) -> usize {
+    if dress.is_indented {
+        setting.face.indent().len()
+    } else {
+        0
+    }
 }
 
 /// Places the letters of a block.
@@ -177,7 +186,9 @@ fn shaped(
         }
         attributes
     };
-    let indent = dress.is_indented.then(|| (INDENT, usual.clone()));
+    let indent = dress
+        .is_indented
+        .then(|| (setting.face.indent(), usual.clone()));
     let runs = block.runs.iter().map(|run| {
         let words = &block.text[run.range.clone()];
         (words, attributes(run.look, run.link.is_some()))
@@ -246,11 +257,17 @@ pub fn lay_out(
     is_wanted: &dyn Fn() -> bool,
 ) -> Option<Layout> {
     let mut blocks: Vec<Placed> = Vec::with_capacity(chapter.blocks.len());
+    let mut since = Instant::now();
     let mut end = 0.0_f32;
     let mut below = 0.0;
     for (index, block) in chapter.blocks.iter().enumerate() {
         if !is_wanted() {
             return None;
+        }
+        // The window cannot write while the fonts are taken.
+        if since.elapsed() > WORK {
+            thread::sleep(REST);
+            since = Instant::now();
         }
         let before = index.checked_sub(1).map(|index| &chapter.blocks[index]);
         let dress = dress(block, before, &setting);
@@ -278,7 +295,7 @@ pub fn lay_out(
                 .unwrap_or_else(|error| error.into_inner());
             let buffer = shaped(block, &dress, &setting, system.raw());
             drop(system);
-            placed.lines = lines(block, &buffer, prefix(&dress));
+            placed.lines = lines(block, &buffer, prefix(&dress, &setting));
             placed.height = placed.lines.iter().map(|line| line.height).sum();
         }
         if placed.lines.is_empty() {
@@ -367,7 +384,7 @@ impl Layout {
             .unwrap_or_else(|error| error.into_inner());
         Letters {
             buffer: std::sync::Arc::new(shaped(content, &dress, &self.setting, system.raw())),
-            prefix: prefix(&dress),
+            prefix: prefix(&dress, &self.setting),
             starts: starts(&content.text),
             size: dress.size,
         }

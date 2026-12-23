@@ -25,7 +25,7 @@ impl Bench {
         self.app.reader.as_ref().unwrap()
     }
 
-    fn position(&self) -> Position {
+    pub(super) fn position(&self) -> Position {
         self.reader().position().unwrap()
     }
 

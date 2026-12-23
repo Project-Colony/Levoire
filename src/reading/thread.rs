@@ -50,7 +50,8 @@ pub fn is_over(reader: &Reader, at: Point) -> bool {
         reader.size.height - at.y
     };
     let has_line = reader.reading().is_some() || reader.is_text();
-    reader.is_whole() && has_line && from_edge < zone
+    let is_near = from_edge < zone || super::novel::is_on_a_name(reader, at);
+    reader.is_whole() && has_line && is_near
 }
 
 /// The place in the book under the pointer, when it is on the line.
