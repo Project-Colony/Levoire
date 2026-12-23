@@ -252,6 +252,105 @@ fn a_book_of_pictures_is_a_comic() {
     assert!(matches!(opened(book.zip()), Ok(Opened::Text(_))));
 }
 
+/// The names of the pages are often their numbers, and nothing else.
+#[test]
+fn a_comic_whose_pages_are_named_by_their_number_is_a_comic() {
+    for name in [
+        |n: usize| n.to_string(),
+        |_| String::from("P"),
+        |n| format!("Page {n}"),
+    ] {
+        let book = (1..=20).fold(Epub::new("Manga"), |book, number| {
+            let file = format!("p{number}.png");
+            let body = format!("<div><img src='{file}' alt='{}'/></div>", name(number));
+            book.file(&file, "", page(40, 60, ImageFormat::Png))
+                .chapter("", &body)
+        });
+        let Ok(Opened::Pictures(archive)) = opened(book.zip()) else {
+            panic!("a comic: {}", name(1));
+        };
+        assert_eq!(archive.page_count(), 20);
+    }
+}
+
+/// A book can have a file without anything in it, and documents that only a link
+/// goes to.
+#[test]
+fn the_order_of_reading_has_what_there_is_to_read() {
+    let mut book = Epub::new("Essai")
+        .chapter("", "")
+        .chapter("Un", "<p>Un.</p>")
+        .chapter("", "<p>Une carte.</p>")
+        .chapter("Vide", " ")
+        .chapter("Deux", "<p>Deux.</p>")
+        .chapter("Fin", "");
+    book.spine = book
+        .spine
+        .replace("idref='c2.xhtml'", "idref='c2.xhtml' linear='no'");
+    let novel = text(book);
+    assert_eq!(novel.start().chapter, 1);
+    assert_eq!(
+        (novel.next_to(1, true), novel.next_to(4, true)),
+        (Some(4), None)
+    );
+    assert_eq!(
+        (novel.next_to(4, false), novel.next_to(1, false)),
+        (Some(1), None)
+    );
+    assert_eq!(
+        novel.next_to(2, true),
+        Some(4),
+        "from there, the book goes on"
+    );
+    assert_eq!(novel.last_chapter(), 4);
+    let entries: Vec<_> = novel.contents.iter().map(|entry| entry.spot).collect();
+    let at = |chapter, at| Spot {
+        chapter,
+        block: 0,
+        at,
+    };
+    assert_eq!(entries, [at(1, 0), at(4, 0), at(4, 0), at(4, 5)]);
+}
+
+/// The same sheet for 3,000 documents, and one that is named again and again.
+#[test]
+fn a_style_sheet_is_read_once() {
+    let sheet = "a{}".repeat(300_000) + ".c { font-weight: bold }";
+    let links = "<link rel='stylesheet' href='s.css'/>".repeat(2_000);
+    let document = format!("<html><head>{links}</head><p class='c'>Un</p></html>");
+    let names: Vec<String> = (0..3_000).map(|number| format!("{number}.html")).collect();
+    let items = |write: fn(&String) -> String| names.iter().map(write).collect::<String>();
+    let package = format!(
+        "<manifest>{}</manifest><spine>{}</spine>",
+        items(|name| format!("<item id='{name}' href='{name}'/>")),
+        items(|name| format!("<itemref idref='{name}'/>"))
+    );
+    let zip = Cbz::new()
+        .file(CONTAINER, ROOT)
+        .file("OEBPS/s.css", sheet)
+        .file("OEBPS/book.opf", package);
+    // The first ones have all these links.
+    let zip = names.iter().enumerate().fold(zip, |zip, (rank, name)| {
+        let short = "<link rel='stylesheet' href='s.css'/><p class='c'>Un</p>";
+        let body = if rank < 100 { &document } else { short };
+        zip.file(&format!("OEBPS/{name}"), body)
+    });
+    let Ok(Opened::Text(novel)) = opened(zip) else {
+        panic!("a novel");
+    };
+    for chapter in [0, 2_999] {
+        assert!(novel.chapters[chapter].blocks[0].runs[0].look.bold);
+    }
+}
+
+#[test]
+fn a_book_that_nobody_waits_for_is_left() {
+    let folder = tempfile::tempdir().unwrap();
+    let book = Epub::new("x").chapter("", "<p>x</p>").zip();
+    let path = book.save(&folder.path().join("a.epub"));
+    assert!(archive::open(&path, &|| false).is_err());
+}
+
 #[test]
 fn a_lost_chapter_leaves_the_others() {
     let mut book = Epub::new("Essai").chapter("Un", "<p>Un</p>");
@@ -405,7 +504,7 @@ fn a_book_made_like_those_of_standard_ebooks_is_read() {
     let blocks = &novel.chapters[0].blocks;
     assert_eq!(blocks[0].text, "Chapter I");
     assert_eq!(blocks[1].text, "The Letter");
-    assert_eq!(blocks[2].text, "Mr.\u{a0}Durand read it twice.1");
+    assert_eq!(blocks[2].text, "Mr.\u{a0}Durand read it twice.¹");
     let links = &novel.chapters[0].links;
     assert!(links[0].is_note);
     let To::Inside { file, anchor } = &links[0].to else {

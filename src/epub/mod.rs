@@ -4,6 +4,7 @@
 //! pictures, and runs nothing, follows no address and unpacks nothing on the
 //! disk. The archive counts what comes out of it, as for a comic.
 
+mod budget;
 mod chapter;
 mod contents;
 mod markup;
@@ -20,9 +21,11 @@ pub use sheet::Align;
 use crate::archive::{Archive, BookError, ComicInfo, Opened, is_page};
 use crate::picture::PageError;
 use crate::reader::{Direction, Position};
+use budget::Budget;
 use package::Package;
-use sheet::Sheet;
+use sheet::{Rules, Sheet};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The largest document of a book, and all of them together. The longest novels
 /// have around 10 MB.
@@ -31,6 +34,10 @@ const MAX_TEXT: u64 = 64 << 20;
 /// The largest list of files, and the largest style sheet.
 const MAX_LIST: u64 = 16 << 20;
 const MAX_SHEET: u64 = 1 << 20;
+/// How many style sheets are read for a book, which can have one for each chapter,
+/// and how many rules they have in all.
+const MAX_SHEETS: usize = 500;
+const MAX_RULES: usize = 100_000;
 /// What a picture counts for in the length of a chapter, in letters.
 const PICTURE: u64 = 300;
 /// The cover is in one of the first documents.
@@ -54,6 +61,9 @@ pub struct Novel {
     pub cover: Option<String>,
     direction: Option<Direction>,
     pub chapters: Vec<Chapter>,
+    /// The ranks of the chapters by the names of their files, as they are and in
+    /// small letters.
+    files: HashMap<String, usize>,
     /// The table of contents, in the order of the book.
     pub contents: Vec<Entry>,
     /// The weight of what is before each chapter, and at the end that of the whole
@@ -83,8 +93,9 @@ pub struct Spot {
 }
 
 /// Reads a book in the archive of an EPUB: a novel, or a comic when it has
-/// nothing but pictures.
-pub fn open(archive: Archive) -> Result<Opened, BookError> {
+/// nothing but pictures. It stops once `is_wanted` says no.
+pub fn open(archive: Archive, is_wanted: &dyn Fn() -> bool) -> Result<Opened, BookError> {
+    let budget = &mut Budget::new(is_wanted);
     let text = |name: &str, most| archive.file(name, most).map(markup::decoded);
     if text(package::ENCRYPTION, MAX_LIST).is_ok_and(|list| package::is_locked(&list)) {
         return Err(BookError::Protected);
@@ -96,10 +107,12 @@ pub fn open(archive: Archive) -> Result<Opened, BookError> {
         return Err(BookError::Damaged);
     }
 
-    let mut sheets: HashMap<String, String> = HashMap::new();
+    let mut sheets: HashMap<String, Arc<Rules>> = HashMap::new();
     let mut chapters = Vec::with_capacity(package.spine.len());
-    let mut total = 0;
-    for file in &package.spine {
+    let (mut total, mut rules_read) = (0, 0);
+    for part in &package.spine {
+        budget.ask()?;
+        let file = &part.file;
         let document = match archive.file(file, MAX_CHAPTER) {
             Ok(bytes) => bytes,
             Err(problem) => {
@@ -107,31 +120,42 @@ pub fn open(archive: Archive) -> Result<Opened, BookError> {
                 chapters.push(Chapter {
                     file: file.clone(),
                     problem: Some(problem),
+                    is_extra: part.is_extra,
                     ..Chapter::default()
                 });
                 continue;
             }
         };
-        total += document.len() as u64;
-        if total > MAX_TEXT {
-            return Err(BookError::TooLarge);
-        }
         if is_page(file) {
             chapters.push(Chapter::of_a_picture(file));
             continue;
         }
+        // An old encoding can take three times less room.
         let document = markup::decoded(document);
-        let mut sheet = Sheet::default();
+        total += document.len() as u64;
+        if total > MAX_TEXT {
+            return Err(BookError::TooLarge);
+        }
+        let mut named = Vec::new();
         for name in chapter::style_sheets(file, &document) {
-            let rules = sheets.entry(name).or_insert_with_key(|name| {
-                text(name, MAX_SHEET).unwrap_or_else(|error| {
+            if let Some(rules) = sheets.get(&name) {
+                named.push(rules.clone());
+            } else if sheets.len() < MAX_SHEETS && rules_read < MAX_RULES {
+                let rules = text(&name, MAX_SHEET).unwrap_or_else(|error| {
                     tracing::info!("the style sheet {name} is not read: {error:?}");
                     String::new()
-                })
-            });
-            sheet.read(rules);
+                });
+                let rules = Arc::new(Rules::of(&rules));
+                rules_read += rules.len();
+                named.push(rules.clone());
+                sheets.insert(name, rules);
+            }
         }
-        chapters.push(chapter::read(file, &document, sheet));
+        let chapter = chapter::read(file, &document, Sheet::new(named), budget)?;
+        chapters.push(Chapter {
+            is_extra: part.is_extra,
+            ..chapter
+        });
     }
     if chapters.iter().all(|chapter| chapter.problem.is_some()) {
         return Err(BookError::Damaged);
@@ -215,6 +239,16 @@ impl Novel {
             before.push(weights.collect());
             starts.push(starts[starts.len() - 1] + weight.max(1));
         }
+        let names = || chapters.iter().enumerate();
+        let mut files = HashMap::new();
+        for (rank, chapter) in names() {
+            files.entry(chapter.file.clone()).or_insert(rank);
+        }
+        for (rank, chapter) in names() {
+            files
+                .entry(chapter.file.to_ascii_lowercase())
+                .or_insert(rank);
+        }
         let mut novel = Self {
             is_partial: archive.is_partial()
                 || chapters.iter().any(|chapter| chapter.problem.is_some()),
@@ -226,13 +260,14 @@ impl Novel {
             cover: None,
             direction: package.is_right_to_left.then_some(Direction::RightToLeft),
             chapters,
+            files,
             contents: Vec::new(),
             starts,
             before,
         };
         novel.cover = novel.find_cover(package.cover);
         let entries = lines.into_iter().filter_map(|line| {
-            let spot = novel.find(&line.file, &line.anchor)?;
+            let spot = novel.seen(novel.find(&line.file, &line.anchor)?);
             Some(Entry {
                 spot,
                 share: novel.share(spot),
@@ -277,11 +312,8 @@ impl Novel {
     /// Where a link goes. `None` when the book has no such file. A name that is
     /// nowhere in the file is the start of it.
     pub fn find(&self, file: &str, anchor: &str) -> Option<Spot> {
-        let mut files = self.chapters.iter();
-        let chapter = files.position(|chapter| chapter.file == file).or_else(|| {
-            let mut files = self.chapters.iter();
-            files.position(|chapter| chapter.file.eq_ignore_ascii_case(file))
-        })?;
+        let rank = self.files.get(file);
+        let chapter = *rank.or_else(|| self.files.get(&file.to_ascii_lowercase()))?;
         let anchor = self.chapters[chapter].anchors.get(anchor);
         Some(anchor.map_or(
             Spot {
@@ -294,6 +326,68 @@ impl Novel {
                 at: anchor.at,
             },
         ))
+    }
+
+    /// Whether a chapter has something to show. Some books have a file without
+    /// anything in it between two others, or at the end.
+    fn has_something(&self, chapter: usize) -> bool {
+        let chapter = &self.chapters[chapter];
+        !chapter.blocks.is_empty() || chapter.problem.is_some()
+    }
+
+    /// Whether a chapter comes when the book is read from one end to the other.
+    pub fn is_in_order(&self, chapter: usize) -> bool {
+        self.has_something(chapter) && !self.chapters[chapter].is_extra
+    }
+
+    /// The chapter to read after this one, or before.
+    pub fn next_to(&self, chapter: usize, forward: bool) -> Option<usize> {
+        if forward {
+            (chapter + 1..self.chapters.len()).find(|other| self.is_in_order(*other))
+        } else {
+            (0..chapter).rfind(|other| self.is_in_order(*other))
+        }
+    }
+
+    /// Where the reading starts.
+    pub fn start(&self) -> Spot {
+        let first = (0..self.chapters.len()).find(|chapter| self.is_in_order(*chapter));
+        Spot {
+            chapter: first.unwrap_or(0),
+            ..Spot::default()
+        }
+    }
+
+    /// The last chapter to read.
+    pub fn last_chapter(&self) -> usize {
+        let count = self.chapters.len();
+        self.next_to(count, false).unwrap_or(count - 1)
+    }
+
+    /// The same place, or the nearest one with something to show.
+    pub fn seen(&self, spot: Spot) -> Spot {
+        if self.has_something(spot.chapter) {
+            return spot;
+        }
+        let after =
+            (spot.chapter + 1..self.chapters.len()).find(|other| self.has_something(*other));
+        if let Some(chapter) = after {
+            return Spot {
+                chapter,
+                ..Spot::default()
+            };
+        }
+        let before = (0..spot.chapter).rfind(|other| self.has_something(*other));
+        before.map_or(spot, |chapter| self.end_of(chapter))
+    }
+
+    fn end_of(&self, chapter: usize) -> Spot {
+        let blocks = &self.chapters[chapter].blocks;
+        Spot {
+            chapter,
+            block: blocks.len().max(1) - 1,
+            at: blocks.last().map_or(0, |block| block.text.len()),
+        }
     }
 
     /// The share of the book before a place, from 0 to 1.
@@ -358,12 +452,7 @@ impl Novel {
             return spot;
         }
         // The end of a chapter is the start of the next one.
-        let blocks = &self.chapters[position.page].blocks;
-        Spot {
-            chapter: position.page,
-            block: blocks.len().max(1) - 1,
-            at: blocks.last().map_or(0, |block| block.text.len()),
-        }
+        self.end_of(position.page)
     }
 
     fn total(&self) -> u64 {

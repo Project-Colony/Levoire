@@ -3,6 +3,7 @@
 
 use super::{Block, Chapter, Kind, Novel, Spot};
 use crate::reader::Position;
+use std::ops::Range;
 
 /// How many letters are kept with a place.
 const AROUND: usize = 40;
@@ -118,8 +119,8 @@ impl Novel {
         (self.at_share(share), false)
     }
 
-    /// The sentence that a place is in.
-    pub fn sentence_at(&self, spot: Spot) -> String {
+    /// The sentence that a place is in, by its block and its part of it.
+    pub fn sentence_of(&self, spot: Spot) -> Option<(usize, Range<usize>)> {
         let blocks = &self.chapters[spot.chapter].blocks;
         // A picture or a title is told by what follows it.
         let blocks = || {
@@ -128,12 +129,21 @@ impl Novel {
         };
         let is_title = |block: &Block| matches!(block.kind, Kind::Heading(_));
         let told = blocks().find(|(_, block)| !is_title(block));
-        let Some((index, block)) = told.or_else(|| blocks().next()) else {
-            return String::new();
-        };
+        let (index, block) = told.or_else(|| blocks().next())?;
         let at = if index == spot.block { spot.at } else { 0 };
         let range = sentence(&block.text, at);
-        let words: Vec<&str> = block.text[range].split_whitespace().collect();
+        let words = &block.text[range.clone()];
+        let start = range.start + words.len() - words.trim_start().len();
+        Some((index, start..range.end))
+    }
+
+    /// The words of this sentence.
+    pub fn sentence_at(&self, spot: Spot) -> String {
+        let Some((block, range)) = self.sentence_of(spot) else {
+            return String::new();
+        };
+        let text = &self.chapters[spot.chapter].blocks[block].text;
+        let words: Vec<&str> = text[range].split_whitespace().collect();
         let words = words.join(" ");
         if words.chars().count() <= SENTENCE {
             return words;
@@ -145,7 +155,7 @@ impl Novel {
 
 /// The sentence around a place of a paragraph: from after the last sign that
 /// ends one to the next.
-fn sentence(text: &str, at: usize) -> std::ops::Range<usize> {
+fn sentence(text: &str, at: usize) -> Range<usize> {
     let mut start = 0;
     let mut letters = text.char_indices().peekable();
     while let Some((_, letter)) = letters.next() {

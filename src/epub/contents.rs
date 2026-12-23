@@ -5,6 +5,8 @@ use super::package::target;
 
 /// How deep the parts of a book go before they are all shown alike.
 const DEEPEST: u8 = 3;
+/// More lines than any book has.
+const MOST_LINES: usize = 20_000;
 
 /// A line of the table of contents.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +26,9 @@ pub fn from_nav(name: &str, document: &str) -> Vec<Line> {
     let mut depth: Option<u8> = None;
     let mut line: Option<Line> = None;
     for token in tokens(document) {
+        if lines.len() == MOST_LINES {
+            break;
+        }
         match token {
             Token::Open(tag) if tag.name == "nav" => {
                 let is_contents = tag.has_word("type", "toc") || tag.has_word("role", "doc-toc");
@@ -92,6 +97,9 @@ pub fn from_ncx(name: &str, document: &str) -> Vec<Line> {
     let mut is_label = false;
     let mut is_map = false;
     for token in tokens(document) {
+        if lines.len() == MOST_LINES {
+            break;
+        }
         match token {
             Token::Open(tag) => match tag.name.as_str() {
                 "navmap" => is_map = true,
@@ -202,5 +210,11 @@ mod tests {
             "<navPoint>".repeat(100_000)
         );
         assert_eq!(from_ncx("n", &ncx)[0].level, DEEPEST);
+
+        let long = "<a href='a'>x</a>".repeat(MOST_LINES * 2);
+        let nav = from_nav("n", &format!("<nav epub:type='toc'><ol>{long}"));
+        assert_eq!(nav.len(), MOST_LINES);
+        let long = "<navPoint><text>x</text><content src='a'/></navPoint>".repeat(MOST_LINES * 2);
+        assert_eq!(from_ncx("n", &format!("<navMap>{long}")).len(), MOST_LINES);
     }
 }

@@ -1,17 +1,18 @@
 //! The little that Levoire takes from the style sheets of a book: what is bold,
-//! in italics, centred or hidden. The rest belongs to the reader.
+//! in italics, centred, raised or hidden. The rest belongs to the reader.
 //!
 //! A crate reads the whole of CSS, but copies the rules of `a, b, c { }` for each
-//! of its names: a small file can then fill the memory. Here a rule is four
+//! of its names: a small file can then fill the memory. Here a rule is five
 //! answers, and there is a limit on the rules and on the time spent on them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// More rules than any book needs.
+/// More rules than the sheet of any book needs.
 const MAX_RULES: usize = 5_000;
-/// How many times a rule is compared with an element of a chapter. After that,
-/// the sheet does not count any more.
-const MAX_TRIES: u32 = 20_000_000;
+/// The longest path of names in a rule, and the most classes in one of them.
+const MAX_PATH: usize = 32;
+const MAX_CLASSES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -21,6 +22,14 @@ pub enum Align {
     Right,
 }
 
+/// Whether letters stand above the line, as the number of a note, or under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Raise {
+    No,
+    Up,
+    Down,
+}
+
 /// What a rule changes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Change {
@@ -28,6 +37,7 @@ pub struct Change {
     pub italic: Option<bool>,
     pub align: Option<Align>,
     pub hidden: Option<bool>,
+    pub raise: Option<Raise>,
 }
 
 impl Change {
@@ -37,6 +47,7 @@ impl Change {
             italic: self.italic.or(under.italic),
             align: self.align.or(under.align),
             hidden: self.hidden.or(under.hidden),
+            raise: self.raise.or(under.raise),
         }
     }
 }
@@ -79,17 +90,34 @@ struct Rule {
     change: Change,
 }
 
+/// The rules of a style sheet.
 #[derive(Debug, Default)]
-pub struct Sheet {
+pub struct Rules {
     rules: Vec<Rule>,
     /// The rules by what they ask of the element itself.
     by_key: HashMap<String, Vec<usize>>,
-    tries: u32,
 }
 
-impl Sheet {
-    /// Adds the rules of a style sheet, after those already there.
-    pub fn read(&mut self, text: &str) {
+/// All that has a say in a document: the files that it names, read once for all
+/// the documents, then what it writes itself.
+#[derive(Debug, Default)]
+pub struct Sheet {
+    shared: Vec<Arc<Rules>>,
+    own: Rules,
+}
+
+impl Rules {
+    pub fn of(text: &str) -> Self {
+        let mut rules = Self::default();
+        rules.read(text);
+        rules
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    fn read(&mut self, text: &str) {
         let text = without_comments(text);
         let mut rest = text.as_str();
         while let Some((selectors, after)) = rest.split_once('{') {
@@ -143,36 +171,61 @@ impl Sheet {
             change,
         });
     }
+}
 
-    /// What the sheet says of the last of these elements, and `inline`, its own
-    /// `style`, over it.
-    pub fn change(&mut self, elements: &[Element], inline: Option<&str>) -> Change {
+impl Sheet {
+    /// With the rules of these files, the last one over the others.
+    pub fn new(shared: Vec<Arc<Rules>>) -> Self {
+        Self {
+            shared,
+            own: Rules::default(),
+        }
+    }
+
+    /// Adds rules that the document writes itself.
+    pub fn read(&mut self, text: &str) {
+        self.own.read(text);
+    }
+
+    /// What the sheets say of the last of these elements, and `inline`, its own
+    /// `style`, over it. Each comparison costs one of the `tries` that are left.
+    /// Without any, only `inline` counts.
+    pub fn change(&self, elements: &[Element], inline: Option<&str>, tries: &mut u32) -> Change {
         let own = inline.map(change).unwrap_or_default();
         let Some(element) = elements.last() else {
             return own;
         };
-        if self.rules.is_empty() || self.tries >= MAX_TRIES {
-            return own;
-        }
         let classes = element.classes.iter().map(|class| format!(".{class}"));
         let keys = [format!("#{}", element.id), element.name.clone(), "*".into()];
-        let mut found: Vec<usize> = Vec::new();
-        for key in keys.into_iter().chain(classes) {
-            for index in self.by_key.get(&key).into_iter().flatten() {
-                self.tries = self.tries.saturating_add(1);
-                if matches(&self.rules[*index].selector, elements) {
-                    found.push(*index);
+        let keys: Vec<String> = keys.into_iter().chain(classes).collect();
+        let shared = self.shared.iter().map(Arc::as_ref);
+        let mut found = Vec::new();
+        for (rank, rules) in shared.chain([&self.own]).enumerate() {
+            if rules.rules.is_empty() {
+                continue;
+            }
+            for key in &keys {
+                *tries = tries.saturating_sub(1);
+                for index in rules.by_key.get(key).into_iter().flatten() {
+                    if *tries == 0 {
+                        return own;
+                    }
+                    let rule = &rules.rules[*index];
+                    if matches(&rule.selector, elements, tries) {
+                        found.push((rule.weight, rank, *index, rule.change));
+                    }
                 }
             }
         }
-        found.sort_by_key(|index| (self.rules[*index].weight, *index));
-        let found = found.into_iter().map(|index| self.rules[index].change);
+        found.sort_by_key(|(weight, rank, index, _)| (*weight, *rank, *index));
+        let found = found.into_iter().map(|(.., change)| change);
         own.over(found.fold(Change::default(), |under, over| over.over(under)))
     }
 }
 
 /// Whether a selector is about the last of these elements.
-fn matches(selector: &[Simple], elements: &[Element]) -> bool {
+fn matches(selector: &[Simple], elements: &[Element], tries: &mut u32) -> bool {
+    *tries = tries.saturating_sub(1);
     let (Some((last, before)), Some((element, around))) =
         (selector.split_last(), elements.split_last())
     else {
@@ -182,7 +235,7 @@ fn matches(selector: &[Simple], elements: &[Element]) -> bool {
         return false;
     }
     if last.is_child {
-        return matches(before, around);
+        return matches(before, around, tries);
     }
     // The closest one that matches is enough, but for `a > b c`, where the next
     // one can be the right one. Books do not have it often: it is missed then.
@@ -190,7 +243,8 @@ fn matches(selector: &[Simple], elements: &[Element]) -> bool {
         return true;
     };
     let closest = around.iter().rposition(|element| wanted.matches(element));
-    closest.is_some_and(|closest| matches(before, &around[..=closest]))
+    *tries = tries.saturating_sub(around.len() as u32);
+    closest.is_some_and(|closest| matches(before, &around[..=closest], tries))
 }
 
 fn without_comments(text: &str) -> String {
@@ -220,7 +274,7 @@ fn after_block(text: &str) -> &str {
 }
 
 /// `None` for a selector with something else than names, classes and
-/// identifiers.
+/// identifiers, or with more of them than a book has.
 fn parsed(selector: &str) -> Option<Vec<Simple>> {
     let mut parts = Vec::new();
     let mut is_child = false;
@@ -243,11 +297,15 @@ fn parsed(selector: &str) -> Option<Vec<Simple>> {
             let (part, after) = rest.split_at(end);
             rest = after;
             match (part.strip_prefix('.'), part.strip_prefix('#')) {
+                (Some(_), _) if simple.classes.len() == MAX_CLASSES => return None,
                 (Some(class), _) => simple.classes.push(class.to_string()),
                 (_, Some(id)) => simple.id = Some(id.to_string()),
                 _ if part == "*" => {}
                 _ => simple.name = Some(part.to_ascii_lowercase()),
             }
+        }
+        if parts.len() == MAX_PATH {
+            return None;
         }
         parts.push(simple);
     }
@@ -287,6 +345,14 @@ fn change(block: &str) -> Change {
                 };
             }
             "display" => change.hidden = Some(value == "none"),
+            "vertical-align" => {
+                change.raise = match value {
+                    "super" => Some(Raise::Up),
+                    "sub" => Some(Raise::Down),
+                    "baseline" => Some(Raise::No),
+                    _ => None,
+                };
+            }
             "visibility" if value == "hidden" => change.hidden = Some(true),
             _ => {}
         }
@@ -309,9 +375,12 @@ mod tests {
     }
 
     fn found(sheet: &str, path: &str) -> Change {
-        let mut read = Sheet::default();
-        read.read(sheet);
-        read.change(&elements(path), None)
+        said(sheet, path, None)
+    }
+
+    fn said(sheet: &str, path: &str, inline: Option<&str>) -> Change {
+        let sheet = Sheet::new(vec![Arc::new(Rules::of(sheet))]);
+        sheet.change(&elements(path), inline, &mut 1_000)
     }
 
     #[test]
@@ -336,10 +405,20 @@ mod tests {
         let sheet = ".a { font-weight: bold } p { font-weight: normal } .b { font-weight: 400 }";
         assert_eq!(found(sheet, "p.a").bold, Some(true));
         assert_eq!(found(sheet, "p.a.b").bold, Some(false));
-        let mut read = Sheet::default();
-        read.read(sheet);
-        let own = read.change(&elements("p.a"), Some("font-weight:normal;display:none"));
+        let own = said(sheet, "p.a", Some("font-weight:normal;display:none"));
         assert_eq!((own.bold, own.hidden), (Some(false), Some(true)));
+
+        // The last file wins over the others, and the document over the files.
+        let file = |text| Arc::new(Rules::of(text));
+        let files = vec![
+            file("p { font-weight: bold; font-style: italic }"),
+            file("p { font-weight: normal; vertical-align: super }"),
+        ];
+        let mut read = Sheet::new(files);
+        read.read("p { font-style: normal }");
+        let p = read.change(&elements("p"), None, &mut 1_000);
+        assert_eq!((p.bold, p.italic), (Some(false), Some(false)));
+        assert_eq!(p.raise, Some(Raise::Up));
     }
 
     #[test]
@@ -368,11 +447,27 @@ mod tests {
         let names = "*,".repeat(100_000);
         let mut sheet = Sheet::default();
         sheet.read(&format!("{names} p {{ font-weight: bold }}"));
-        assert_eq!(sheet.rules.len(), MAX_RULES);
+        assert_eq!(sheet.own.rules.len(), MAX_RULES);
         let path = elements("p");
-        while sheet.tries < MAX_TRIES {
-            assert_eq!(sheet.change(&path, None).bold, Some(true));
+        let mut tries = 1_000_000;
+        while tries > MAX_RULES as u32 * 2 {
+            assert_eq!(sheet.change(&path, None, &mut tries).bold, Some(true));
         }
-        assert_eq!(sheet.change(&path, None).bold, None);
+        let own = Some("font-style: italic");
+        let last = [0, 1].map(|_| sheet.change(&path, own, &mut tries));
+        assert_eq!((last[1].bold, last[1].italic), (None, Some(true)));
+
+        // One rule with more names than a page has elements.
+        assert!(parsed(&"a ".repeat(100_000)).is_none());
+        assert!(parsed(&".a".repeat(100_000)).is_none());
+        // Each name is looked for among all the elements around.
+        let mut sheet = Sheet::default();
+        sheet.read(&format!(
+            "{} {{ font-weight: bold }}",
+            "div ".repeat(MAX_PATH)
+        ));
+        let mut tries = 1_000_000;
+        sheet.change(&elements(&"div ".repeat(MAX_PATH)), None, &mut tries);
+        assert!(1_000_000 - tries > 200, "{tries}");
     }
 }

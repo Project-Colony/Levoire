@@ -10,6 +10,14 @@ pub const ENCRYPTION: &str = "META-INF/encryption.xml";
 /// How many files a book can have in its order of reading. Some web novels have
 /// a chapter for each of theirs, and thousands of them.
 const MAX_CHAPTERS: usize = 10_000;
+/// How many files a book can describe, and the length of their names. A name is
+/// written again for every link that starts from its file.
+const MAX_ITEMS: usize = 50_000;
+const MAX_NAME: usize = 1_024;
+/// How many authors, and how many collections with what is said of them.
+const MAX_FIELDS: usize = 200;
+/// What is worth knowing of a collection.
+const OF_A_COLLECTION: [&str; 2] = ["collection-type", "group-position"];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Package {
@@ -19,12 +27,21 @@ pub struct Package {
     pub series: Option<String>,
     pub number: Option<String>,
     pub is_right_to_left: bool,
-    /// The chapters in order, by the names of their files.
-    pub spine: Vec<String>,
+    /// The chapters in order.
+    pub spine: Vec<Part>,
     pub cover: Option<String>,
     /// The table of contents: the one of EPUB 3, and the one of EPUB 2.
     pub nav: Option<String>,
     pub ncx: Option<String>,
+}
+
+/// A document in the order of reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub file: String,
+    /// The book leaves it out of that order: a link goes there, such as one to a
+    /// note or to a large map.
+    pub is_extra: bool,
 }
 
 /// A file that the package names.
@@ -37,7 +54,10 @@ struct Item {
 /// The name of the file that describes the book.
 pub fn root(container: &str) -> Option<String> {
     tokens(container).find_map(|token| match token {
-        Token::Open(tag) if tag.name == "rootfile" => Some(resolved("", &tag.get("full-path")?).0),
+        Token::Open(tag) if tag.name == "rootfile" => {
+            let root = resolved("", &tag.get("full-path")?).0;
+            (root.len() <= MAX_NAME).then_some(root)
+        }
         _ => None,
     })
 }
@@ -100,7 +120,7 @@ fn percent_decoded(text: &str) -> String {
 pub fn read(name: &str, document: &str) -> Package {
     let mut package = Package::default();
     let mut items: HashMap<String, Item> = HashMap::new();
-    let mut spine: Vec<String> = Vec::new();
+    let mut spine: Vec<(String, bool)> = Vec::new();
     // What EPUB 2 names by its identifier.
     let (mut ncx, mut cover) = (None, None);
     let mut fields = Fields::default();
@@ -112,6 +132,8 @@ pub fn read(name: &str, document: &str) -> Package {
                     "item" => {
                         if let (Some(id), Some(link)) = (tag.get("id"), tag.get("href"))
                             && let Some((file, _)) = target(name, &link)
+                            && file.len() <= MAX_NAME
+                            && items.len() < MAX_ITEMS
                         {
                             let word = |name| tag.get(name).unwrap_or_default();
                             let item = Item {
@@ -127,7 +149,10 @@ pub fn read(name: &str, document: &str) -> Package {
                         package.is_right_to_left =
                             tag.has_word("page-progression-direction", "rtl");
                     }
-                    "itemref" if spine.len() < MAX_CHAPTERS => spine.extend(tag.get("idref")),
+                    "itemref" if spine.len() < MAX_CHAPTERS => {
+                        let is_extra = tag.get("linear").as_deref() == Some("no");
+                        spine.extend(tag.get("idref").map(|id| (id, is_extra)));
+                    }
                     "reference" if tag.has_word("type", "cover") => {
                         let link = tag.get("href");
                         package.cover = link.and_then(|link| Some(target(name, &link)?.0));
@@ -158,10 +183,18 @@ pub fn read(name: &str, document: &str) -> Package {
         .find(|item| has(item, "nav"))
         .map(|item| item.file.clone());
     package.ncx = named(ncx).or_else(|| of_kind("dtbncx").map(|item| item.file.clone()));
-    package.spine = spine
-        .iter()
-        .filter_map(|id| Some(items.get(id)?.file.clone()))
-        .collect();
+    let parts = spine.into_iter().filter_map(|(id, is_extra)| {
+        let file = items.get(&id)?.file.clone();
+        Some(Part { file, is_extra })
+    });
+    package.spine = parts.collect();
+    if package.spine.iter().all(|part| part.is_extra) {
+        // Without anything to read, all of it is.
+        package
+            .spine
+            .iter_mut()
+            .for_each(|part| part.is_extra = false);
+    }
     fields.give(&mut package);
     package
 }
@@ -218,13 +251,18 @@ impl Fields {
             "title" => {
                 self.title.get_or_insert(text);
             }
-            "creator" if !self.authors.contains(&text) => self.authors.push(text),
+            "creator" if self.authors.len() < MAX_FIELDS && !self.authors.contains(&text) => {
+                self.authors.push(text);
+            }
             "meta" => match self.property.take() {
+                _ if self.refined.len() + self.collections.len() >= MAX_FIELDS => {}
                 Some((property, _)) if property == "belongs-to-collection" => {
                     self.collections.push((std::mem::take(&mut self.id), text));
                 }
-                Some((property, about)) => self.refined.push((about, property, text)),
-                None => {}
+                Some((property, about)) if OF_A_COLLECTION.contains(&property.as_str()) => {
+                    self.refined.push((about, property, text));
+                }
+                _ => {}
             },
             _ => {}
         }
@@ -290,6 +328,11 @@ pub fn is_locked(encryption: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn part((file, is_extra): (&str, bool)) -> Part {
+        let file = file.to_string();
+        Part { file, is_extra }
+    }
+
     #[test]
     fn a_package_of_epub_3_gives_its_names_and_its_order() {
         let package = read(
@@ -309,14 +352,15 @@ mod tests {
                 <item id="i" href="cover.jpg" properties="cover-image" media-type="image/jpeg"/>
                 <item id="w" href="https://example.org/x.xhtml" media-type="application/xhtml+xml"/>
             </manifest>
-            <spine page-progression-direction="rtl"><itemref idref="b"/><itemref idref="w"/>
+            <spine page-progression-direction="rtl"><itemref idref="b" linear="no"/><itemref idref="w"/>
                 <itemref idref="a"/><itemref idref="lost"/></spine></package>"##,
         );
         assert_eq!(package.title.as_deref(), Some("Le Retour"));
         assert_eq!(package.author.as_deref(), Some("A. Uteur, B. Autre"));
         assert_eq!(package.series.as_deref(), Some("La Tour"));
         assert_eq!(package.number.as_deref(), Some("2"));
-        assert_eq!(package.spine, ["b.xhtml", "OEBPS/text/un deux.xhtml"]);
+        let spine = [("b.xhtml", true), ("OEBPS/text/un deux.xhtml", false)];
+        assert_eq!(package.spine, spine.map(part));
         assert_eq!(package.nav.as_deref(), Some("OEBPS/nav.xhtml"));
         assert_eq!(package.cover.as_deref(), Some("OEBPS/cover.jpg"));
         assert!(package.is_right_to_left);
@@ -333,7 +377,7 @@ mod tests {
             <opf:manifest><opf:item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
                 <opf:item id="img" href="c.jpg" media-type="image/jpeg"/>
                 <opf:item id="a" href="a.html" media-type="text/html"/></opf:manifest>
-            <opf:spine toc="ncx"><opf:itemref idref="a"/></opf:spine></opf:package>"#,
+            <opf:spine toc="ncx"><opf:itemref idref="a" linear="no"/></opf:spine></opf:package>"#,
         );
         assert_eq!(
             (package.series.as_deref(), package.number.as_deref()),
@@ -341,8 +385,34 @@ mod tests {
         );
         assert_eq!(package.ncx.as_deref(), Some("toc.ncx"));
         assert_eq!(package.cover.as_deref(), Some("c.jpg"));
-        assert_eq!(package.spine, ["a.html"]);
+        // Something has to be read, whatever the book says.
+        assert_eq!(package.spine, [part(("a.html", false))]);
         assert!(package.nav.is_none() && !package.is_right_to_left);
+    }
+
+    /// 16 MB of these fit in 50 KB. Each name would be compared with the others.
+    #[test]
+    fn a_description_without_end_is_only_read_at_its_start() {
+        let many = |write: fn(usize) -> String| (0..100_000).map(write).collect::<String>();
+        let items = many(|n| format!("<item id='{n}' href='{n}'/>"));
+        let creators = many(|n| format!("<creator>{n}</creator>"));
+        let metas = many(|n| {
+            format!(
+                "<meta id='{n}' property='belongs-to-collection'>{n}</meta>\
+                 <meta refines='#{n}' property='collection-type'>set</meta>"
+            )
+        });
+        let spine = many(|_| "<itemref idref='1'/>".into());
+        let folder = "x".repeat(MAX_NAME - 3);
+        let package = read(
+            &format!("{folder}/a"),
+            &format!("<metadata>{creators}{metas}</metadata>{items}<spine>{spine}</spine>"),
+        );
+        assert_eq!(package.spine.len(), MAX_CHAPTERS);
+        let authors = package.author.unwrap();
+        assert_eq!(authors.split(", ").count(), MAX_FIELDS);
+        let long = format!("<rootfile full-path='{folder}/abc.opf'/>");
+        assert_eq!(root(&long), None);
     }
 
     #[test]

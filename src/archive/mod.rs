@@ -567,7 +567,7 @@ pub fn glance(path: &Path) -> io::Result<(bool, Option<u64>)> {
 pub fn open(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Opened, BookError> {
     let archive = Archive::open_file(path, is_wanted)?;
     if archive.has_file(CONTAINER) {
-        epub::open(archive)
+        epub::open(archive, is_wanted)
     } else {
         Ok(Opened::Pictures(archive))
     }

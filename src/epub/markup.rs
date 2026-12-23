@@ -6,6 +6,8 @@
 //! written, so none can grow or name a file.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 #[derive(Debug, PartialEq)]
 pub enum Token<'a> {
@@ -72,8 +74,13 @@ fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+/// How many tags can have a quote that never closes. Each makes the rest of the
+/// document be read in vain: after these, a `>` ends a tag wherever it is.
+const MOST_OPEN_QUOTES: u8 = 8;
+
 pub struct Tokens<'a> {
     rest: &'a str,
+    open_quotes: u8,
     /// Inside of `<script>` or `<style>`, where a `<` is only a `<`.
     raw: Option<String>,
 }
@@ -81,6 +88,7 @@ pub struct Tokens<'a> {
 pub fn tokens(document: &str) -> Tokens<'_> {
     Tokens {
         rest: document,
+        open_quotes: 0,
         raw: None,
     }
 }
@@ -143,7 +151,7 @@ impl<'a> Tokens<'a> {
     }
 
     fn tag(&mut self, inside: &'a str) -> Tag<'a> {
-        let end = end_of_tag(inside);
+        let end = self.end_of_tag(inside);
         self.rest = inside.get(end + 1..).unwrap_or_default();
         let inside = &inside[..end];
         let is_closed = inside.ends_with('/');
@@ -158,6 +166,23 @@ impl<'a> Tokens<'a> {
         }
     }
 
+    /// Where the `>` of a tag is: not one inside of quotes, unless they never end.
+    fn end_of_tag(&mut self, inside: &str) -> usize {
+        if self.open_quotes < MOST_OPEN_QUOTES {
+            let mut quote = None;
+            for (at, byte) in inside.bytes().enumerate() {
+                match (quote, byte) {
+                    (None, b'>') => return at,
+                    (None, b'"' | b'\'') => quote = Some(byte),
+                    (Some(open), _) if open == byte => quote = None,
+                    _ => {}
+                }
+            }
+            self.open_quotes += 1;
+        }
+        inside.find('>').unwrap_or(inside.len())
+    }
+
     fn raw_text(&mut self, name: &str) -> Token<'a> {
         let is_end = |at: &usize| {
             let after = &self.rest.as_bytes()[at + 2..];
@@ -169,20 +194,6 @@ impl<'a> Tokens<'a> {
         self.rest = rest;
         Token::Text(text.into())
     }
-}
-
-/// Where the `>` of a tag is: not one inside of quotes, unless they never end.
-fn end_of_tag(inside: &str) -> usize {
-    let mut quote = None;
-    for (at, byte) in inside.bytes().enumerate() {
-        match (quote, byte) {
-            (None, b'>') => return at,
-            (None, b'"' | b'\'') => quote = Some(byte),
-            (Some(open), _) if open == byte => quote = None,
-            _ => {}
-        }
-    }
-    inside.find('>').unwrap_or(inside.len())
 }
 
 /// What follows a comment or a `<!DOCTYPE>`, with all that it declares.
@@ -303,22 +314,21 @@ fn entity(name: &str) -> Option<char> {
         };
         return code.ok().and_then(from_code);
     }
-    let rank = |list: &str| list.split_whitespace().position(|known| known == name);
-    if let Some(rank) = rank(LATIN) {
-        return char::from_u32(160 + rank as u32);
-    }
-    if let Some(rank) = rank(GREEK) {
-        return char::from_u32(913 + rank as u32);
-    }
-    let small = |list: &str| {
-        let mut known = list.split_whitespace();
-        known.position(|known| known.to_ascii_lowercase() == name)
-    };
-    if let Some(rank) = small(GREEK) {
-        return char::from_u32(945 + rank as u32);
-    }
-    let known = OTHERS.iter().find(|(known, _)| *known == name);
-    known.map(|(_, character)| *character)
+    static KNOWN: LazyLock<HashMap<String, char>> = LazyLock::new(|| {
+        let from = |first: u32, list: &'static str| {
+            let names = (first..).zip(list.split_whitespace());
+            names.filter_map(|(code, name)| Some((name, char::from_u32(code)?)))
+        };
+        let latin = from(160, LATIN).map(|(name, letter)| (name.to_string(), letter));
+        let greek = from(913, GREEK).map(|(name, letter)| (name.to_string(), letter));
+        let small = from(945, GREEK).map(|(name, letter)| (name.to_ascii_lowercase(), letter));
+        let others = OTHERS
+            .iter()
+            .map(|(name, letter)| ((*name).to_string(), *letter));
+        // The names of Latin and Greek letters never meet: "Eta" and "eth".
+        latin.chain(greek).chain(small).chain(others).collect()
+    });
+    KNOWN.get(name).copied()
 }
 
 /// Old programs wrote the numbers of Windows for quotes and dashes.
@@ -422,6 +432,16 @@ mod tests {
         assert_eq!(cut("<p title=\"never closed>x</p>"), ["<p>", "x", "</p>"]);
         assert_eq!(cut("<!-- never closed"), [""; 0]);
         assert_eq!(cut("<é>"), ["<é>"]);
+    }
+
+    /// Each of these tags reads to the end of the document in search of its last
+    /// quote. With the square of their number, this would take hours.
+    #[test]
+    fn quotes_that_never_close_do_not_take_for_ever() {
+        let trap = "<a \">\"".repeat(500_000) + "<a \"";
+        assert_eq!(tokens(&trap).count(), 1_000_001);
+        let words = "&x;".repeat(2_000_000);
+        assert_eq!(unescaped(&words), words);
     }
 
     #[test]
