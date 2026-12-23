@@ -12,11 +12,12 @@ mod scan;
 mod store;
 mod watch;
 
+pub use examine::{SMALL_PAGES, write as write_to_cache};
 pub use gaps::Gap;
 pub use librarian::{Command, Event, KnownSizes, Librarian, Places};
 pub use moment::Moment;
 pub use numbering::{Kind, Number};
-pub use store::{CopyFacts, CopyProblem};
+pub use store::{CopyFacts, CopyProblem, Repeat, Repeats, Skipped};
 
 use crate::archive::{self, BookError};
 use crate::reader::{Direction, Fit, Mode, Position};
@@ -95,6 +96,10 @@ pub struct Series {
     /// The numbers that are absent between two of them.
     pub gaps: Vec<Gap>,
     pub choice: SeriesChoice,
+    /// The pages left out of all its books.
+    pub skipped: Vec<Skipped>,
+    /// The reader chose a page as the cover of all its books.
+    pub has_chosen_cover: bool,
 }
 
 /// What the user chose for a series, over what the files suggest.
@@ -105,6 +110,10 @@ pub struct SeriesChoice {
     pub fit: Option<Fit>,
     /// The zoom of a strip. The one of a page is not kept.
     pub strip_zoom: Option<f64>,
+    /// Two pages side by side, page by page in a wide window.
+    pub pairs: bool,
+    /// The empty borders of the pages are cut, page by page.
+    pub margins: bool,
 }
 
 /// Whether the file of a book can be read now.
@@ -137,6 +146,8 @@ pub struct Book {
     /// it, until its file is back or the user forgets it.
     pub presence: Presence,
     pub cover: Option<PathBuf>,
+    /// Where small pictures of its pages are kept, once it was read.
+    pub small_pages: PathBuf,
     /// The colour of its spine, dark enough for white text. `None` when the
     /// cover has no colours, or was not read yet.
     pub colour: Option<[u8; 3]>,
@@ -147,6 +158,8 @@ pub struct Book {
     pub is_new: bool,
     /// It has bookmarks.
     pub is_marked: bool,
+    /// Two by two, its first page goes with the second one.
+    pub is_shifted: bool,
     /// The other places where the same file is. They share what the reader did.
     pub copies: Vec<Twin>,
 }
@@ -267,7 +280,13 @@ impl Library {
 
     /// The next book of the series that can be read, or the previous one. The
     /// second is the first one that had to be stepped over because it cannot.
-    pub fn around(&self, id: BookId, forward: bool) -> (Option<&Book>, Option<&Book>) {
+    /// `is_unreadable` tells those that failed and that the library does not know.
+    pub fn around(
+        &self,
+        id: BookId,
+        forward: bool,
+        is_unreadable: impl Fn(&Book) -> bool,
+    ) -> (Option<&Book>, Option<&Book>) {
         let Some((series, index)) = self.find(id) else {
             return (None, None);
         };
@@ -278,7 +297,8 @@ impl Library {
         };
         let mut left_out = None;
         let book = books.find(|book| {
-            let can_be_read = book.presence == Presence::Here && book.problem.is_none();
+            let can_be_read =
+                book.presence == Presence::Here && book.problem.is_none() && !is_unreadable(book);
             if !can_be_read {
                 left_out.get_or_insert(*book);
             }
@@ -396,7 +416,7 @@ fn file_stem(path: &Path) -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use super::arrange::arrange;
+    use super::arrange::{Extras, arrange};
     use super::examine::Facts;
     use super::store::StoredBook;
     use super::*;
@@ -415,6 +435,7 @@ pub mod tests {
             is_listed: true,
             is_marked: false,
             finished_on: None,
+            is_shifted: false,
             progress: Progress::default(),
         }
     }
@@ -452,7 +473,7 @@ pub mod tests {
             },
         ];
         Library {
-            series: arrange(books, &folders, choices, |book| {
+            series: arrange(books, &folders, choices, &Extras::default(), |book| {
                 format!("/covers/{}.jpg", book.id.0).into()
             }),
             folders,
@@ -572,12 +593,15 @@ pub mod tests {
         ]);
         assert_eq!(library.series[0].books[1].presence, Presence::Missing);
         let around = |id, forward| {
-            let (book, left_out) = library.around(BookId(id), forward);
+            let (book, left_out) = library.around(BookId(id), forward, |_| false);
             (book.map(|book| book.id.0), left_out.map(|book| book.id.0))
         };
         assert_eq!(around(1, true), (Some(3), Some(2)));
         assert_eq!(around(3, false), (Some(1), Some(2)));
         assert_eq!(around(3, true), (None, None));
+        // The third one cannot be opened after all.
+        let failed = library.around(BookId(1), true, |book| book.id == BookId(3));
+        assert!(failed.0.is_none() && failed.1.unwrap().id == BookId(2));
         assert_eq!(library.reading()[0].id, BookId(3));
     }
 

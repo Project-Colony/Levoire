@@ -4,15 +4,19 @@
 //! It holds nothing that comes from the book files alone except as a copy, so
 //! the only thing that cannot be made again is what the reader did.
 
+mod chosen;
 mod codes;
 mod copies;
 mod lock;
 mod open;
 mod pages;
+mod repeats;
 mod schema;
 
+pub use chosen::ChosenCover;
 pub use copies::{CopyFacts, CopyProblem, look_at};
 pub use open::StoreProblem;
+pub use repeats::{Repeat, Repeats, Skipped};
 
 use super::examine::Facts;
 use super::scan::{Changes, Found, Known};
@@ -22,8 +26,8 @@ use crate::i18n::t;
 use crate::reader::Position;
 use crate::wording;
 use codes::{
-    direction_code, direction_from, fit_code, fit_from, mode_code, mode_from, path_bytes,
-    path_from, problem_from,
+    colour_from, direction_code, direction_from, fit_code, fit_from, mode_code, mode_from,
+    path_bytes, path_from, problem_from,
 };
 use lock::Lock;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
@@ -54,6 +58,7 @@ pub struct StoredBook {
     pub is_listed: bool,
     pub is_marked: bool,
     pub finished_on: Option<String>,
+    pub is_shifted: bool,
     pub progress: Progress,
 }
 
@@ -235,7 +240,14 @@ impl Store {
     /// Saves the place in a book that is being read. It becomes the last one
     /// read, even after a session with the clock ahead. A place whose page is
     /// not in the file now can be saved again as it was, and keeps its name.
-    pub fn save_place(&self, id: BookId, place: Place, share: f64) -> rusqlite::Result<()> {
+    /// `is_read` once the end was reached, wherever the reader is now.
+    pub fn save_place(
+        &self,
+        id: BookId,
+        place: Place,
+        share: f64,
+        is_read: bool,
+    ) -> rusqlite::Result<()> {
         let now = now();
         let last: i64 = self
             .db
@@ -249,8 +261,8 @@ impl Store {
                     page_name = CASE WHEN page = ?2 AND page_checksum IS ?4 AND page_size IS ?5
                         THEN page_name END,
                     progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
-                    finished_at = coalesce(finished_at, CASE WHEN ?6 >= 1 THEN ?8 END),
-                    finished = finished OR ?6 >= 1 WHERE {TWINS}"
+                    finished_at = coalesce(finished_at, CASE WHEN ?9 THEN ?8 END),
+                    finished = finished OR ?9 WHERE {TWINS}"
             ))?
             .execute(params![
                 id.0,
@@ -260,7 +272,8 @@ impl Store {
                 place.size,
                 share,
                 now.max(last + 1),
-                now
+                now,
+                is_read
             ])?;
         Ok(())
     }
@@ -292,6 +305,14 @@ impl Store {
                 ])?;
         }
         change.commit()
+    }
+
+    /// Whether the first two pages of a book are side by side.
+    pub fn set_shifted(&self, id: BookId, shifted: bool) -> rusqlite::Result<()> {
+        self.db
+            .prepare_cached(&format!("UPDATE books SET shifted = ?2 WHERE {TWINS}"))?
+            .execute(params![id.0, shifted])?;
+        Ok(())
     }
 
     /// Those of its copies too.
@@ -352,13 +373,17 @@ impl Store {
     /// What the user chose for each series.
     pub fn choices(&self) -> rusqlite::Result<HashMap<PathBuf, SeriesChoice>> {
         self.db
-            .prepare_cached("SELECT folder, mode, direction, fit, strip_zoom FROM series")?
+            .prepare_cached(
+                "SELECT folder, mode, direction, fit, strip_zoom, pairs, margins FROM series",
+            )?
             .query_map([], |row| {
                 let choice = SeriesChoice {
                     mode: row.get::<_, Option<String>>(1)?.and_then(mode_from),
                     direction: row.get::<_, Option<String>>(2)?.and_then(direction_from),
                     fit: row.get::<_, Option<String>>(3)?.and_then(fit_from),
                     strip_zoom: row.get(4)?,
+                    pairs: row.get(5)?,
+                    margins: row.get(6)?,
                 };
                 Ok((path_from(row.get(0)?), choice))
             })?
@@ -367,19 +392,28 @@ impl Store {
 
     pub fn set_choice(&self, folder: &Path, choice: SeriesChoice) -> rusqlite::Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO series (folder, mode, direction, fit, strip_zoom)
-                VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO series (folder, mode, direction, fit, strip_zoom, pairs, margins)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 path_bytes(folder),
                 choice.mode.map(mode_code),
                 choice.direction.map(direction_code),
                 choice.fit.map(fit_code),
-                choice.strip_zoom
+                choice.strip_zoom,
+                choice.pairs,
+                choice.margins
             ],
         )?;
         Ok(())
     }
 }
+
+/// What is kept for a series, with its columns besides the folder.
+const OF_A_SERIES: [(&str, &str); 3] = [
+    ("series", "mode, direction, fit, strip_zoom, pairs, margins"),
+    ("covers", "picture, colour"),
+    ("repeats", "checksum, size, skipped, picture"),
+];
 
 /// The choices made for a series follow its books to another folder, unless
 /// that one has its own. A lone book has choices of its own, under its path.
@@ -394,12 +428,14 @@ fn follow_series(change: &Transaction, from: &Path, to: &Path) -> rusqlite::Resu
         let (Some(from), Some(to)) = step else {
             continue;
         };
-        change
-            .prepare_cached(
-                "INSERT OR IGNORE INTO series (folder, mode, direction, fit, strip_zoom)
-                    SELECT ?2, mode, direction, fit, strip_zoom FROM series WHERE folder = ?1",
-            )?
-            .execute(params![path_bytes(from), path_bytes(to)])?;
+        for (table, columns) in OF_A_SERIES {
+            change
+                .prepare_cached(&format!(
+                    "INSERT OR IGNORE INTO {table} (folder, {columns})
+                        SELECT ?2, {columns} FROM {table} WHERE folder = ?1"
+                ))?
+                .execute(params![path_bytes(from), path_bytes(to)])?;
+        }
     }
     Ok(())
 }
@@ -423,7 +459,7 @@ fn insert(db: &Connection, found: &Found) -> rusqlite::Result<()> {
 /// A book that was never opened gets what the reader did with a copy of it.
 fn follow_twin(db: &Connection, id: BookId) -> rusqlite::Result<()> {
     const SHARED: &str = "page, offset, page_checksum, page_size, page_name, progress,
-        finished, opened, put_back, finished_at, moved_from";
+        finished, opened, put_back, finished_at, moved_from, shifted";
     db.prepare_cached(&format!(
         "UPDATE books SET ({SHARED}) = (
                 SELECT {SHARED} FROM books
@@ -443,7 +479,7 @@ const SELECT_BOOK: &str = "SELECT id, path, size, fingerprint, missing, added,
     finished_at, moved_from, pages_key,
     EXISTS (SELECT 1 FROM pages WHERE book = books.id),
     EXISTS (SELECT 1 FROM bookmarks WHERE book = books.id),
-    date(finished_at / 1000, 'unixepoch', 'localtime'), is_partial FROM books";
+    date(finished_at / 1000, 'unixepoch', 'localtime'), is_partial, shifted FROM books";
 
 fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
     let facts = match (row.get(6)?, row.get::<_, Option<String>>(7)?) {
@@ -456,10 +492,7 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
             volume: row.get(10)?,
             is_partial: row.get(27)?,
             cover: row.get(11)?,
-            colour: row.get::<_, Option<u32>>(12)?.map(|colour| {
-                let [_, red, green, blue] = colour.to_be_bytes();
-                [red, green, blue]
-            }),
+            colour: row.get::<_, Option<u32>>(12)?.map(colour_from),
         })),
     };
     Ok(StoredBook {
@@ -474,6 +507,7 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
         is_listed: row.get(24)?,
         is_marked: row.get(25)?,
         finished_on: row.get(26)?,
+        is_shifted: row.get(28)?,
         progress: Progress {
             place: place(row, 13)?,
             share: row.get(17)?,

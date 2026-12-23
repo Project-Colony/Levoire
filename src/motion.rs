@@ -57,12 +57,29 @@ const EASE: f32 = 0.045;
 /// A frame that comes late does not make a jump.
 const LONGEST_FRAME: f32 = 0.05;
 
+/// The time between the frames, for a movement that goes on at one speed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Frames {
+    last: Option<Instant>,
+}
+
+impl Frames {
+    /// The seconds since the last frame, or what one usually takes for the first.
+    /// One that comes late does not make a jump.
+    pub fn next(&mut self, now: Instant) -> f32 {
+        let elapsed = self.last.replace(now).map_or(1.0 / 120.0, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+        elapsed.min(LONGEST_FRAME)
+    }
+}
+
 /// A distance covered a bit in each frame. A new notch of the wheel adds to
 /// what is left.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Glide {
     left: f32,
-    last: Option<Instant>,
+    frames: Frames,
 }
 
 impl Glide {
@@ -85,16 +102,14 @@ impl Glide {
     /// Ends the movement now, and gives what was left of it.
     #[must_use]
     pub fn finish(&mut self) -> f32 {
-        self.last = None;
+        self.frames = Frames::default();
         std::mem::take(&mut self.left)
     }
 
     /// The part to move in this frame.
     pub fn frame(&mut self, now: Instant) -> f32 {
-        let elapsed = self.last.replace(now).map_or(1.0 / 120.0, |last| {
-            now.saturating_duration_since(last).as_secs_f32()
-        });
-        let part = self.left * (1.0 - (-elapsed.min(LONGEST_FRAME) / EASE).exp());
+        let elapsed = self.frames.next(now);
+        let part = self.left * (1.0 - (-elapsed / EASE).exp());
         if (self.left - part).abs() < 0.5 {
             return self.finish();
         }
@@ -125,6 +140,25 @@ mod tests {
             }
             assert!((covered - 300.0).abs() < 0.01, "{covered} at {frame} ms");
             assert!(frames > 2, "{frame} ms");
+        }
+    }
+
+    #[test]
+    fn a_steady_movement_goes_as_far_whatever_the_frames() {
+        for frame in [5_u64, 7, 80] {
+            let mut frames = Frames::default();
+            let start = Instant::now();
+            frames.next(start);
+            let count = 2_800 / frame;
+            let seconds: f32 = (1..=count)
+                .map(|number| frames.next(start + Duration::from_millis(number * frame)))
+                .sum();
+            // One frame of 80 ms counts for 50: slower, and never a jump.
+            let expected = count as f32 * (frame as f32 / 1_000.0).min(LONGEST_FRAME);
+            assert!(
+                (seconds - expected).abs() < 0.001,
+                "{seconds} at {frame} ms"
+            );
         }
     }
 

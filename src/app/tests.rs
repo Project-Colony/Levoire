@@ -2,6 +2,7 @@
 //! real library, and the messages that iced would carry.
 
 mod memory;
+mod strip;
 
 use super::*;
 use crate::archive::tests::Cbz;
@@ -122,33 +123,61 @@ impl Bench {
 
     /// Lets everything that was started come to its end.
     pub fn settle(&mut self) {
+        // Pictures also wait for the covers, which nothing announces.
+        let is_drawing = std::env::var_os("LEVOIRE_PICTURES").is_some();
+        // The library speaks four times a second at most.
+        self.settle_for(if is_drawing { 9 } else { 6 });
+    }
+
+    /// The same with a shorter silence, when only pages are to come.
+    pub fn settle_for(&mut self, silence: usize) {
         let mut quiet = 0;
-        while quiet < 9 {
+        self.wait_for_librarian();
+        while quiet < silence {
             match self.actions.recv_timeout(Duration::from_millis(50)) {
-                Ok(Runtime::Output(message)) => {
-                    self.send(message);
-                    quiet = 0;
+                Ok(action) => {
+                    if self.receive(action) {
+                        quiet = 0;
+                    }
                 }
-                Ok(Runtime::Image(image::Action::Allocate(handle, answer))) => {
-                    let _ = answer.send(self.renderer.load_image(&handle));
-                    quiet = 0;
-                }
-                // What iced itself does, such as moving the focus.
-                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     let library = self.app.library();
                     let reader = self.app.reader.as_ref();
                     let busy = !self.app.knows_library
-                        || reader.is_some_and(Reader::is_loading)
+                        || reader.is_some_and(|reader| reader.is_loading() || reader.is_opening())
                         || library.searching
                         || library.to_examine > 0
                         || self.app.is_moving();
+                    if quiet == 0 {
+                        self.wait_for_librarian();
+                    }
                     quiet = if busy { 0 } else { quiet + 1 };
                     self.send(Message::Frame(Instant::now()));
                 }
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the bench holds a sender"),
             }
         }
+    }
+
+    /// Until every command sent before is obeyed. The answers are on their way.
+    fn wait_for_librarian(&self) {
+        let (to, answer) = mpsc::channel();
+        let book = BookId::for_tests(-1);
+        self.app.send(Command::TellSizes { book, to });
+        let _ = answer.recv_timeout(Duration::from_secs(20));
+    }
+
+    /// What iced would do. False for what changes nothing here, such as moving the
+    /// focus.
+    fn receive(&mut self, action: Runtime<Message>) -> bool {
+        match action {
+            Runtime::Output(message) => self.send(message),
+            Runtime::Image(image::Action::Allocate(handle, answer)) => {
+                let _ = answer.send(self.renderer.load_image(&handle));
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn ui(&self) -> Simulator<'_, Message> {
@@ -188,8 +217,20 @@ impl Bench {
         self.press(Key::Named(named), keyboard::Modifiers::empty());
     }
 
+    /// A tap: the key goes down and up.
     pub fn press(&mut self, key: Key, modifiers: keyboard::Modifiers) {
-        self.send_key(key, modifiers, false);
+        self.send_key(key.clone(), modifiers, false);
+        self.let_go(key);
+    }
+
+    pub fn let_go(&mut self, key: Key) {
+        self.send(Message::Key(keyboard::Event::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        }));
     }
 
     /// What a keyboard sends for a key held down, after its first press.
@@ -508,8 +549,8 @@ fn a_held_key_does_not_go_from_one_chapter_to_another() {
     bench.settle();
     assert_eq!(bench.reading(), "Tome 2");
     bench.hold(Named::ArrowLeft, none);
-    assert_eq!(offered(&bench), Some(false));
-    assert_eq!(bench.reading(), "Tome 2");
+    assert_eq!(offered(&bench), None);
+    assert_eq!((bench.reading(), bench.page_shown()), ("Tome 2", 0));
     assert!(!bench.book("Tome 2.cbz").progress.finished);
 
     // Nor back to the shelves, nor from them into a book.
@@ -808,6 +849,7 @@ fn starting_over_by_mistake_loses_no_place() {
         book,
         place: page(7),
         share: 0.8,
+        is_read: false,
     });
     bench.settle();
 

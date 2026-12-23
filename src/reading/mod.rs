@@ -5,33 +5,50 @@
 
 mod controls;
 mod draw;
+mod history;
 mod loading;
 mod moving;
+mod repeats;
+mod running;
+mod thread;
 
 pub use controls::view;
+pub use running::PACE;
 
 use crate::archive::{Archive, BookError};
+use crate::awake::Awake;
 use crate::i18n::{t, t_with};
 use crate::library::{
-    Book, BookId, Bookmark, BookmarkId, Command, Library, Place, Series, SeriesChoice,
+    Book, BookId, Bookmark, BookmarkId, Command, Gap, Library, Place, Presence, Repeat, Repeats,
+    Series, SeriesChoice, Skipped,
 };
 use crate::motion::{Fade, Glide};
 use crate::picture::{PageError, PageSize};
 use crate::reader::{
     self, Chapters, Direction, Fit, LoadedPage, Mode, OpenBook, PageSizes, PageState, Pages,
-    Position, Reading, Which,
+    Picture, Position, Reading, SmallPages, Stop, Which,
 };
 use crate::wording;
+use history::History;
 use iced::advanced::image::Allocation;
 use iced::mouse::ScrollDelta;
 use iced::task;
 use iced::time::{Duration, Instant};
 use iced::widget::operation;
 use iced::{Point, Size, Task};
+use repeats::{Proposal, Small};
+use running::Running;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// How long the book takes to fill the window.
 const OPENING: Duration = Duration::from_millis(260);
 const CONTROLS: Duration = Duration::from_millis(140);
+const WIDENING: Duration = Duration::from_millis(140);
+/// How long the ticks at the edges show where the last screen ended.
+const CUT_STAYS: Duration = Duration::from_millis(600);
+/// The small pages are made after this long without a move.
+const QUIET: Duration = Duration::from_secs(1);
 /// How long the controls stay after the pointer has left the edge.
 const CONTROLS_STAY: Duration = Duration::from_millis(1_500);
 /// The place is saved once the reader stops, and now and then during a long
@@ -41,6 +58,8 @@ const SAVE_WHILE_MOVING: Duration = Duration::from_secs(5);
 /// How long a word about what was done stays, and one with a button.
 const WORD_STAYS: Duration = Duration::from_secs(4);
 const BUTTON_STAYS: Duration = Duration::from_secs(9);
+/// One that only repeats what the hand is doing.
+const BRIEF: Duration = Duration::from_millis(1_200);
 /// How much of a damaged file is read at the last page that is left: it is not
 /// finished, whatever the reader does.
 const END_OF_WHAT_IS_LEFT: f64 = 0.99;
@@ -61,6 +80,15 @@ pub enum Message {
     Wheel(ScrollDelta),
     Press(Point),
     Release,
+    /// A key goes down. The same action as [`Message::Do`], which can last until
+    /// the key goes up.
+    Key(Action),
+    /// The answer of the desktop: whether the screen stays on.
+    Awake(Option<Arc<Awake>>),
+    /// Small pages of an archive.
+    Small(u64, SmallPages),
+    /// A page to offer to skip, with its picture.
+    Proposed(BookId, Repeat, Option<Small>),
     Do(Action),
     /// Typed in the field of a panel.
     Typed(String),
@@ -88,8 +116,21 @@ pub enum Action {
     ToggleDirection,
     Zoom(Zoom),
     GoTo(Position),
-    /// Back to the place left by a jump.
-    Return,
+    /// Back to the place left by a jump, or forward again.
+    Return(bool),
+    /// Two pages side by side, or one.
+    TogglePairs,
+    /// Puts the first page of this book beside the second one, or alone.
+    ShiftPairs,
+    ToggleMargins,
+    /// Scrolls by itself, or stops.
+    Steady,
+    /// Enlarges what is under the pointer, or no longer.
+    Loupe(bool),
+    /// Skips the page that is offered, or leaves it for good.
+    DecideRepeat(bool),
+    /// Makes this page the cover of the series.
+    UseAsCover,
     /// Adds a bookmark here, or removes the one that is here.
     ToggleBookmark,
     RemoveBookmark(BookmarkId),
@@ -174,9 +215,35 @@ pub struct Reader {
     controls_held: bool,
     panel: Option<Panel>,
     word: Option<Word>,
-    /// At one end of the book: a second step opens the next one or the one
-    /// before.
+    /// At one end of a strip, or before the first page: a second step opens the
+    /// chapter on this side.
     offer: Option<bool>,
+    /// The line that shows the progress is wide.
+    wide: Fade,
+
+    /// A key held down, or the scroll that goes on by itself.
+    running: Option<Running>,
+    /// The seconds for a screen when it scrolls by itself.
+    pace: f32,
+    /// Keeps the screen on meanwhile.
+    awake: Option<Arc<Awake>>,
+    /// It was said that the screen can turn off.
+    knows_screen: bool,
+    /// Where the glide under way has to stop.
+    landing: Option<Stop>,
+    /// The line where the last screen ended, when it cut a drawing.
+    cut: Option<(reader::Line, Instant)>,
+    /// A look at a detail, while a key is held.
+    loupe: Option<Loupe>,
+
+    history: History,
+    proposal: Option<Proposal>,
+    /// The pages offered since the program started, by checksum and size.
+    proposed: Vec<(u32, u64)>,
+    /// What is skipped in the series, to see when it changes.
+    skipped: Vec<Skipped>,
+    /// The chapters whose file could not be read. The library may not know yet.
+    unreadable: HashSet<BookId>,
 
     /// The first and last moves since the place was saved.
     unsaved: Option<(Instant, Instant)>,
@@ -189,6 +256,23 @@ pub struct Reader {
     noting: bool,
 }
 
+struct Loupe {
+    /// The place to go back to.
+    stop: Stop,
+    times: f64,
+}
+
+/// What there is after a book, or before it.
+#[derive(Debug, Clone, Default)]
+struct Next<'l> {
+    /// The first one that can be read.
+    book: Option<&'l Book>,
+    /// One that cannot, on the way to it.
+    left_out: Option<&'l Book>,
+    /// The numbers that no file has, on the way too.
+    absent: Option<&'l Gap>,
+}
+
 /// Something said for a moment, with a button when there is something to do
 /// about it.
 struct Word {
@@ -196,6 +280,7 @@ struct Word {
     button: Option<(&'static str, Action)>,
     /// It takes longer to read.
     is_long: bool,
+    is_brief: bool,
     since: Instant,
 }
 
@@ -225,6 +310,15 @@ struct Chapter {
     book: Book,
     archive: Archive,
     parts: Vec<(usize, String)>,
+    /// The pages that the other books of the series have.
+    repeats: Repeats,
+    /// The skipped pages that the reader wanted to see.
+    revealed: Vec<usize>,
+    /// It has already offered a page to skip.
+    has_proposed: bool,
+    small_pages: HashMap<usize, Picture>,
+    /// Stops making them when the chapter is closed. `None` before that.
+    making: Option<task::Handle>,
     /// Stops reading the sizes when the chapter is closed.
     _sizes: task::Handle,
 }
@@ -245,8 +339,12 @@ enum Neighbour {
 #[derive(Debug, Clone, Copy)]
 enum Drag {
     /// Along the line that shows the progress, with the share under the
-    /// pointer.
-    Thread(f64),
+    /// pointer. It is a click if it did not move.
+    Thread {
+        share: f64,
+        from: Point,
+        moved: bool,
+    },
     /// Of the page. It is a click if it did not move.
     Page {
         from: Point,
@@ -294,6 +392,19 @@ impl Reader {
             panel: None,
             word: None,
             offer: None,
+            wide: Fade::new(false, WIDENING),
+            running: None,
+            pace: PACE,
+            awake: None,
+            knows_screen: false,
+            landing: None,
+            cut: None,
+            loupe: None,
+            history: History::default(),
+            proposal: None,
+            proposed: Vec::new(),
+            skipped: Vec::new(),
+            unreadable: HashSet::new(),
             unsaved: None,
             beyond: None,
             rested: false,
@@ -326,15 +437,38 @@ impl Reader {
         self.whole.value(now)
     }
 
-    /// The chapter offered at one end of the book, forward or not.
+    /// The chapter offered at one end of the book, forward or not. Page by page,
+    /// the page after the last one offers the next.
     pub fn offered(&self) -> Option<bool> {
-        self.offer
+        self.offer.or(self.is_past_end().then_some(true))
+    }
+
+    /// Whether a key held down has to stop here, between two chapters: only a new
+    /// press goes from one to the other.
+    pub fn is_between_chapters(&self, action: &Action) -> bool {
+        let Some(reading) = self
+            .reading()
+            .filter(|reading| reading.mode() == Mode::Page)
+        else {
+            return self.offered().is_some();
+        };
+        let back = if reading.direction() == Direction::LeftToRight {
+            Action::TurnLeft
+        } else {
+            Action::TurnRight
+        };
+        let goes_back = *action == Action::Step(false) || *action == back;
+        self.offered().is_some() || (goes_back && reading.is_at_start())
+    }
+
+    fn is_past_end(&self) -> bool {
+        matches!(&self.stage, Stage::Open(open) if open.chapters.is_past_end())
     }
 
     /// Whether the end is reached and nothing comes after it: one step more goes
     /// back to the shelves.
     pub fn is_over(&self, library: &Library) -> bool {
-        self.offer == Some(true) && library.around(self.book.id, true).0.is_none()
+        self.offered() == Some(true) && self.next_to(self.book.id, library, true).book.is_none()
     }
 
     pub fn has_failed(&self) -> bool {
@@ -355,16 +489,51 @@ impl Reader {
     /// Whether a page in the window is still to come.
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
-        let is_waiting = |open: &Open| {
-            let mut pages = open.chapters.visible().into_iter();
-            pages.any(|(which, page)| matches!(open.page(which, page.page), PageState::Loading))
-        };
         self.settled
             && match &self.stage {
                 Stage::Opening { .. } => true,
-                Stage::Open(open) => is_waiting(open),
+                Stage::Open(open) => open.is_waiting(),
                 Stage::Failed(_) => false,
             }
+    }
+
+    /// Whether a chapter around is being opened.
+    #[cfg(test)]
+    pub fn is_opening(&self) -> bool {
+        let is_opening = |neighbour: &Neighbour| matches!(neighbour, Neighbour::Opening { .. });
+        matches!(&self.stage, Stage::Open(open)
+            if is_opening(&open.before) || is_opening(&open.after))
+    }
+
+    #[cfg(test)]
+    pub fn has_proposal(&self) -> bool {
+        self.proposal.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_strip(&self) -> bool {
+        self.mode() == Some(Mode::Strip)
+    }
+
+    #[cfg(test)]
+    pub fn is_thread_wide(&self) -> bool {
+        self.wide.is_there()
+    }
+
+    /// Where the pages of a strip start and end across the window.
+    #[cfg(test)]
+    pub fn strip_columns(&self) -> (f32, f32) {
+        let Stage::Open(open) = &self.stage else {
+            return (0.0, 0.0);
+        };
+        let (_, page) = open.chapters.visible()[0];
+        (page.x, page.x + page.width)
+    }
+
+    #[cfg(test)]
+    pub fn first_skipped_line(&self) -> Option<Point> {
+        let lines = draw::skipped_lines(self);
+        lines.first().map(|(line, ..)| line.center())
     }
 
     /// Where the reader is, once the book is open.
@@ -378,15 +547,26 @@ impl Reader {
     }
 
     pub fn is_moving(&self, now: Instant) -> bool {
-        self.glide.is_moving() || self.whole.is_moving(now) || self.controls.is_moving(now)
+        let shows_cut = self.cut.is_some() && colony_ui::effects_enabled();
+        self.glide.is_moving()
+            || self.is_running()
+            || shows_cut
+            || self.whole.is_moving(now)
+            || self.controls.is_moving(now)
+            || self.wide.is_moving(now)
     }
 
     /// Fills the window, or goes back beside the shelves.
     pub fn set_whole(&mut self, whole: bool, desk: &Desk<'_>) {
         let was_whole = self.is_whole();
         if !whole && was_whole {
+            self.end_loupe();
+            self.stop_running();
+            let _ = self.settle(desk);
             self.save(desk);
+            self.wide.turn(false, desk.now);
             self.panel = None;
+            self.proposal = None;
             self.offer = None;
             self.word = None;
             self.controls_held = false;
@@ -414,6 +594,7 @@ impl Reader {
         if !changed && !settles {
             return Task::none();
         }
+        self.end_loupe();
         let view = self.view_size();
         let zoom = self.choice.strip_zoom.filter(|_| settled && inset == 0.0);
         if let Stage::Open(open) = &mut self.stage {
@@ -431,10 +612,14 @@ impl Reader {
     }
 
     /// For the settings of the series, changed while the book is open.
-    pub fn set_library(&mut self, library: &Library) {
-        if let Some((series, index)) = library.find(self.book.id) {
+    pub fn set_library(&mut self, desk: &Desk<'_>) {
+        if let Some((series, index)) = desk.library.find(self.book.id) {
             self.book = series.books[index].clone();
             self.choice = series.choice;
+            if self.skipped != series.skipped {
+                self.skipped.clone_from(&series.skipped);
+                self.look_again(desk);
+            }
         }
     }
 
@@ -467,6 +652,8 @@ impl Reader {
     pub fn is_waiting(&self, now: Instant) -> bool {
         !self.settled
             || self.unsaved.is_some()
+            || self.needs_small_pages()
+            || self.cut.is_some()
             || self.word.is_some()
             || matches!(self.stage, Stage::Opening { .. })
             || self.are_controls_leaving()
@@ -494,7 +681,15 @@ impl Reader {
         {
             self.word = None;
         }
-        if let Some((first, last)) = self.unsaved {
+        self.forget_cut(now);
+        let is_quiet = self.unsaved.is_none_or(|(_, last)| since(last) > QUIET);
+        let small_pages = if is_quiet && self.needs_small_pages() {
+            self.make_small_pages()
+        } else {
+            Task::none()
+        };
+        // What is on the screen during a look at a detail is not the place read.
+        if let Some((first, last)) = self.unsaved.filter(|_| self.loupe.is_none()) {
             if since(last) > SAVE_AT_REST {
                 if self.is_whole()
                     && !self.rested
@@ -502,7 +697,7 @@ impl Reader {
                     && let Stage::Open(open) = &mut self.stage
                 {
                     // A chapter that fits in the window was read by now.
-                    open.chapters.current_mut().rest();
+                    open.chapters.rest();
                     self.rested = true;
                 }
                 self.save(desk);
@@ -511,15 +706,30 @@ impl Reader {
                 self.unsaved = Some((now, last));
             }
         }
-        Task::none()
+        small_pages
     }
 
     pub fn frame(&mut self, desk: &Desk<'_>) -> Task<Message> {
+        self.forget_cut(desk.now);
+        if self.is_running() {
+            return self.run(desk);
+        }
         if !self.glide.is_moving() {
             return Task::none();
         }
         let part = self.glide.frame(desk.now);
-        self.scroll(part, desk)
+        let landing = self.landing;
+        let task = self.scroll(part, desk);
+        self.landing = landing;
+        if !self.glide.is_moving() {
+            self.land(desk);
+        }
+        task
+    }
+
+    fn forget_cut(&mut self, now: Instant) {
+        let is_old = |since: Instant| now.saturating_duration_since(since) > CUT_STAYS;
+        self.cut = self.cut.filter(|(_, since)| !is_old(*since));
     }
 
     // Saving.
@@ -532,6 +742,7 @@ impl Reader {
 
     /// Saves the place now, if it changed.
     pub fn save(&mut self, desk: &Desk<'_>) {
+        self.end_loupe();
         if self.unsaved.take().is_none() {
             return;
         }
@@ -540,6 +751,7 @@ impl Reader {
                 book: self.book.id,
                 place,
                 share,
+                is_read: false,
             });
         } else if let Stage::Open(open) = &self.stage {
             save_place(&open.current, open.chapters.current(), desk);
@@ -559,6 +771,10 @@ impl Reader {
 
     fn change(&mut self, desk: &Desk<'_>, change: impl Fn(&mut Reading)) -> Task<Message> {
         let _ = self.glide.finish();
+        self.landing = None;
+        self.cut = None;
+        self.end_loupe();
+        self.stop_running();
         self.offer = None;
         if let Stage::Open(open) = &mut self.stage {
             open.chapters.update_all(change);
@@ -608,6 +824,45 @@ impl Reader {
         task
     }
 
+    fn set_pairs(&mut self, two: bool, desk: &Desk<'_>) -> Task<Message> {
+        self.choice.pairs = two;
+        self.put_pairs();
+        self.change(desk, |_| {})
+    }
+
+    /// Each chapter has a shift of its own.
+    fn put_pairs(&mut self) {
+        let two = self.choice.pairs;
+        if let Stage::Open(open) = &mut self.stage {
+            for which in [Which::Current, Which::Before, Which::After] {
+                if let Some(chapter) = open.chapter(which) {
+                    let pairs = loading::pairs(two, chapter.book.is_shifted);
+                    open.chapters
+                        .update(which, |reading| reading.set_pairs(pairs));
+                }
+            }
+        }
+    }
+
+    fn shift_pairs(&mut self, desk: &Desk<'_>) -> Task<Message> {
+        let Stage::Open(open) = &mut self.stage else {
+            return Task::none();
+        };
+        if open.chapters.current().mode() == Mode::Strip || !self.choice.pairs {
+            self.say(t("pairs_first").to_string(), None, desk.now);
+            return Task::none();
+        }
+        let book = &mut open.current.book;
+        book.is_shifted = !book.is_shifted;
+        self.book.is_shifted = book.is_shifted;
+        (desk.send)(Command::SetShifted {
+            book: book.id,
+            shifted: book.is_shifted,
+        });
+        self.put_pairs();
+        self.load()
+    }
+
     fn reading(&self) -> Option<&Reading> {
         match &self.stage {
             Stage::Open(open) => Some(open.chapters.current()),
@@ -620,8 +875,17 @@ impl Reader {
             text,
             button,
             is_long: false,
+            is_brief: false,
             since: now,
         });
+    }
+
+    /// Says something that the next movement of the hand changes.
+    fn say_briefly(&mut self, text: String, now: Instant) {
+        self.say(text, None, now);
+        if let Some(word) = &mut self.word {
+            word.is_brief = true;
+        }
     }
 
     // Bookmarks.
@@ -737,10 +1001,11 @@ impl Reader {
                 if let Some(which) = open.which_has(&page)
                     && let Some(picture) = page.picture()
                 {
-                    let gutters = picture.gutters.clone();
+                    let (bands, margins) = (picture.bands.clone(), picture.margins);
                     let number = page.page();
-                    open.chapters
-                        .update(which, |reading| reading.set_gutters(number, &gutters));
+                    open.chapters.update(which, |reading| {
+                        reading.set_drawing(number, &bands, margins);
+                    });
                 }
                 open.pages.finish(page, allocations);
                 self.load()
@@ -750,6 +1015,10 @@ impl Reader {
                     self.pointer_moved = desk.now;
                 }
                 self.pointer = at;
+                self.thread_moved(desk.now);
+                if self.loupe.is_some() {
+                    return self.follow_loupe(0.0);
+                }
                 if self.is_whole() && self.is_near_edge() && self.drag.is_none() {
                     self.controls_used = desk.now;
                     self.controls.turn(true, desk.now);
@@ -762,6 +1031,23 @@ impl Reader {
             Message::Wheel(delta) => self.wheel(delta, desk),
             Message::Press(at) => self.press(at, desk),
             Message::Release => self.release(desk),
+            Message::Awake(awake) => {
+                self.set_awake(awake, desk.now);
+                Task::none()
+            }
+            Message::Small(archive, pages) => {
+                if let Stage::Open(open) = &mut self.stage
+                    && let Some(which) = open.which(archive)
+                    && let Some(chapter) = open.chapter_mut(which)
+                {
+                    chapter.small_pages.extend(pages);
+                }
+                Task::none()
+            }
+            Message::Proposed(book, repeat, small) => {
+                self.proposed(book, repeat, small);
+                Task::none()
+            }
             Message::Typed(typed) => {
                 match &mut self.panel {
                     Some(Panel::GoTo(value)) => {
@@ -804,6 +1090,7 @@ impl Reader {
                 _ => Task::none(),
             },
             Message::Do(action) => self.act(action, desk),
+            Message::Key(action) => self.press_key(action, desk),
         }
     }
 
@@ -815,26 +1102,18 @@ impl Reader {
                 self.glide(if down { distance } else { -distance }, desk)
             }
             Action::TurnLeft | Action::TurnRight => {
-                let Stage::Open(open) = &mut self.stage else {
+                let Some(reading) = self.reading() else {
                     return Task::none();
                 };
-                let reading = open.chapters.current_mut();
-                if reading.mode() == Mode::Strip {
-                    let left_to_right = reading.direction() == Direction::LeftToRight;
-                    return self.step((action == Action::TurnRight) == left_to_right, desk);
+                let left_to_right = reading.direction() == Direction::LeftToRight;
+                let forward = (action == Action::TurnRight) == left_to_right;
+                match reading.mode() {
+                    Mode::Strip => self.step(forward, desk),
+                    Mode::Page => self.turn(forward, desk),
                 }
-                let _ = self.glide.finish();
-                let step = if action == Action::TurnLeft {
-                    reading.turn_left()
-                } else {
-                    reading.turn_right()
-                };
-                self.after_step(step, desk)
             }
             Action::Start => self.jump(Position::default(), desk),
             Action::End => {
-                // The name of the next chapter is written where it was.
-                self.word = None;
                 let Some(reading) = self.reading() else {
                     return Task::none();
                 };
@@ -846,7 +1125,10 @@ impl Reader {
                         0.0
                     },
                 };
-                self.jump(end, desk)
+                let task = self.jump(end, desk);
+                // The name of the next chapter is written where it was.
+                self.word = None;
+                task
             }
             Action::Chapter(forward) => self.open_chapter(forward, desk),
             Action::SetMode(mode) => self.set_mode(mode, desk),
@@ -887,18 +1169,50 @@ impl Reader {
                 self.panel = None;
                 self.jump(position, desk)
             }
-            Action::Return => {
-                self.word = None;
-                let _ = self.glide.finish();
-                let went = match &mut self.stage {
-                    Stage::Open(open) => open.chapters.current_mut().return_back(),
-                    _ => false,
-                };
-                if went {
-                    self.after_move(true, None, desk)
-                } else {
-                    Task::none()
+            Action::Return(back) => self.return_to(back, desk),
+            Action::TogglePairs => {
+                let two = !self.choice.pairs;
+                if self
+                    .reading()
+                    .is_none_or(|reading| reading.mode() == Mode::Strip)
+                {
+                    self.say(t("pairs_pages_only").to_string(), None, desk.now);
+                    return Task::none();
                 }
+                let task = self.set_pairs(two, desk);
+                let is_narrow = self.size.width < self.size.height;
+                let word = match (two, is_narrow) {
+                    (true, true) => "pairs_narrow",
+                    (true, false) => "pairs_on",
+                    (false, _) => "pairs_off",
+                };
+                self.say(t(word).to_string(), None, desk.now);
+                task
+            }
+            Action::ShiftPairs => self.shift_pairs(desk),
+            Action::ToggleMargins => {
+                if self
+                    .reading()
+                    .is_none_or(|reading| reading.mode() == Mode::Strip)
+                {
+                    self.say(t("margins_pages_only").to_string(), None, desk.now);
+                    return Task::none();
+                }
+                let cuts = !self.choice.margins;
+                self.choice.margins = cuts;
+                let word = if cuts { "margins_cut" } else { "margins_kept" };
+                self.say(t(word).to_string(), None, desk.now);
+                self.change(desk, move |reading| reading.cut_margins(cuts))
+            }
+            Action::Steady => self.toggle_steady(desk),
+            Action::Loupe(on) => self.set_loupe(on, desk),
+            Action::DecideRepeat(skips) => {
+                self.decide(skips, desk);
+                Task::none()
+            }
+            Action::UseAsCover => {
+                self.choose_cover(desk);
+                Task::none()
             }
             Action::ToggleBookmark => {
                 self.toggle_bookmark(desk);
@@ -942,7 +1256,20 @@ impl Reader {
 
     /// Hides what is over the page. False when there was nothing.
     pub fn step_out(&mut self, now: Instant) -> bool {
-        if self.drag.take().is_some() || self.panel.take().is_some() || self.offer.take().is_some()
+        if self.loupe.is_some() {
+            self.end_loupe();
+            return true;
+        }
+        if self.is_steady() {
+            self.stop_running();
+            return true;
+        }
+        let was_dragged = self.drag.take().is_some();
+        self.thread_moved(now);
+        if was_dragged
+            || self.panel.take().is_some()
+            || self.proposal.take().is_some()
+            || self.offer.take().is_some()
         {
             return true;
         }
@@ -967,43 +1294,52 @@ impl Reader {
     }
 
     /// The page in the middle of the window, counted from 1, and how many there
-    /// are.
-    fn page_numbers(&self) -> Option<(usize, usize)> {
+    /// are: "14 / 52", or "14-15 / 52" for two of them.
+    fn page_numbers(&self) -> Option<String> {
         let Stage::Open(open) = &self.stage else {
             return None;
         };
         let which = open.chapters.in_the_middle();
         let reading = open.chapters.get(which)?;
-        let page = match which {
+        let (first, last) = match which {
             // It has just come in.
-            Which::After => 0,
-            _ => reading.current_page(),
+            Which::After => (0, 0),
+            _ => reading.current_pages(),
         };
-        Some((page + 1, reading.page_count()))
+        let count = reading.page_count();
+        Some(if first == last {
+            format!("{} / {count}", first + 1)
+        } else {
+            format!("{}-{} / {count}", first + 1, last + 1)
+        })
     }
 
-    /// What there is after the book at `which`, for the words between chapters:
-    /// the next one, and one that cannot be read in between.
-    fn following<'l>(
-        &self,
-        which: Which,
-        library: &'l Library,
-    ) -> (Option<&'l Book>, Option<&'l Book>) {
+    /// What there is after the book at `which`, for the words between chapters.
+    fn following<'l>(&self, which: Which, library: &'l Library) -> Next<'l> {
         let id = match &self.stage {
-            Stage::Open(open) => match which {
-                Which::Current => open.current.book.id,
-                Which::Before => match open.before.chapter() {
-                    Some(chapter) => chapter.book.id,
-                    None => return (None, None),
-                },
-                Which::After => match open.after.chapter() {
-                    Some(chapter) => chapter.book.id,
-                    None => return (None, None),
-                },
-            },
-            _ => self.book.id,
+            Stage::Open(open) => open.chapter(which).map(|chapter| chapter.book.id),
+            _ => Some(self.book.id),
         };
-        library.around(id, true)
+        id.map_or_else(Next::default, |id| self.next_to(id, library, true))
+    }
+
+    /// The next chapter that can be read, or the one before, and what is missing
+    /// on the way.
+    fn next_to<'l>(&self, id: BookId, library: &'l Library, forward: bool) -> Next<'l> {
+        let (book, left_out) =
+            library.around(id, forward, |book| self.unreadable.contains(&book.id));
+        let ranks = library.find(id).zip(book);
+        let absent = ranks.and_then(|((series, from), book)| {
+            let to = series.books.iter().position(|other| other.id == book.id)?;
+            let (first, last) = (from.min(to), from.max(to));
+            let mut gaps = series.gaps.iter();
+            gaps.find(|gap| first < gap.before && gap.before <= last)
+        });
+        Next {
+            book,
+            left_out,
+            absent,
+        }
     }
 
     fn series<'l>(&self, library: &'l Library) -> Option<&'l Series> {
@@ -1017,7 +1353,9 @@ impl Reader {
 
 impl Word {
     fn stays(&self) -> Duration {
-        if self.button.is_some() || self.is_long {
+        if self.is_brief {
+            BRIEF
+        } else if self.button.is_some() || self.is_long {
             BUTTON_STAYS
         } else {
             WORD_STAYS
@@ -1026,6 +1364,16 @@ impl Word {
 }
 
 impl Open {
+    /// Whether a page in the window is still to come.
+    fn is_waiting(&self) -> bool {
+        let mut pages = self.chapters.visible().into_iter();
+        pages.any(|(which, page)| {
+            let reading = self.chapters.get(which);
+            !reading.is_some_and(|reading| reading.is_skipped(page.page))
+                && matches!(self.page(which, page.page), PageState::Loading)
+        })
+    }
+
     fn which(&self, archive: u64) -> Option<Which> {
         let is = |chapter: Option<&Chapter>| {
             chapter.is_some_and(|chapter| chapter.archive.id() == archive)
@@ -1055,6 +1403,18 @@ impl Open {
             Which::Current => Some(&self.current),
             Which::Before => self.before.chapter(),
             Which::After => self.after.chapter(),
+        }
+    }
+
+    fn chapter_mut(&mut self, which: Which) -> Option<&mut Chapter> {
+        let neighbour = match which {
+            Which::Current => return Some(&mut self.current),
+            Which::Before => &mut self.before,
+            Which::After => &mut self.after,
+        };
+        match neighbour {
+            Neighbour::Open(chapter) => Some(chapter),
+            _ => None,
         }
     }
 
@@ -1131,6 +1491,7 @@ fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
         book: chapter.book.id,
         place: chapter.place(reading.position()),
         share: reading.progress().min(most),
+        is_read: reading.is_read() && !chapter.archive.is_partial(),
     });
 }
 
@@ -1147,26 +1508,36 @@ fn words_at_end(chapter: &Chapter, is_read: bool) -> String {
     t_with(key, &[("chapter", &wording::name(&chapter.book))])
 }
 
-/// "Chapter 14. Chapter 13 cannot be read." `is_alone` is for a book without a
-/// series. After a damaged chapter that nothing follows, there is no end to
-/// speak of.
-fn words_about_next(
-    chapter: &Chapter,
-    (next, left_out): (Option<&Book>, Option<&Book>),
-    is_alone: bool,
-) -> String {
-    match (next, left_out) {
+/// "Chapter 14. Chapter 13 cannot be read.", or "Chapter 14. 13 is not in the
+/// folder." `is_alone` is for a book without a series. After a damaged chapter
+/// that nothing follows, there is no end to speak of.
+fn words_about_next(chapter: &Chapter, next: &Next<'_>, is_alone: bool) -> String {
+    let missing = next.left_out.map(|book| {
+        let is_gone = book.presence != Presence::Here;
+        (wording::name(book), is_gone, false)
+    });
+    let absent = next
+        .absent
+        .map(|gap| (gap.numbers.clone(), true, gap.count > 1));
+    match (next.book, missing.or(absent)) {
         (None, None) if chapter.archive.is_partial() => String::new(),
-        (Some(next), Some(left_out)) => t_with(
-            "reading_next_after_gap",
-            &[
-                ("next", &wording::name(next)),
-                ("missing", &wording::name(left_out)),
-            ],
-        ),
-        (Some(next), None) => wording::name(next),
-        (None, Some(left_out)) => {
-            t_with("reading_only_gap", &[("missing", &wording::name(left_out))])
+        (Some(book), Some((missing, is_gone, are_many))) => {
+            let key = match (is_gone, are_many) {
+                (true, true) => "reading_next_after_many",
+                (true, false) => "reading_next_after_missing",
+                (false, _) => "reading_next_after_gap",
+            };
+            let next = wording::name(book);
+            t_with(key, &[("next", &next), ("missing", &missing)])
+        }
+        (Some(book), None) => wording::name(book),
+        (None, Some((missing, is_gone, _))) => {
+            let key = if is_gone {
+                "reading_only_missing"
+            } else {
+                "reading_only_gap"
+            };
+            t_with(key, &[("missing", &missing)])
         }
         (None, None) if is_alone => t("reading_the_end").to_string(),
         (None, None) => t("reading_up_to_date").to_string(),

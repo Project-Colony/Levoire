@@ -40,6 +40,12 @@ impl Press {
 
 impl App {
     pub(super) fn key(&mut self, event: Event) -> Task<Message> {
+        if let Event::KeyReleased {
+            key, physical_key, ..
+        } = &event
+        {
+            return self.key_released(key, *physical_key);
+        }
         let Event::KeyPressed {
             key,
             physical_key,
@@ -80,6 +86,32 @@ impl App {
             return self.reading_key(&press);
         }
         self.shelves_key(&press)
+    }
+
+    /// Ends what lasts as long as a key is held.
+    fn key_released(&mut self, key: &Key, physical: Physical) -> Task<Message> {
+        let is_loupe = key.to_latin(physical).is_some_and(is_z);
+        let is_move = matches!(
+            key,
+            Key::Named(
+                Named::Space
+                    | Named::PageDown
+                    | Named::PageUp
+                    | Named::ArrowDown
+                    | Named::ArrowUp
+                    | Named::ArrowLeft
+                    | Named::ArrowRight
+            )
+        );
+        self.with_reader(|reader, desk| {
+            if is_loupe {
+                reader.act(Action::Loupe(false), desk)
+            } else if is_move {
+                reader.release_key(desk)
+            } else {
+                Task::none()
+            }
+        })
     }
 
     fn everywhere(&mut self, press: &Press) -> Option<Task<Message>> {
@@ -216,11 +248,17 @@ impl App {
         let Some(action) = reading_action(press, reader) else {
             return Task::none();
         };
-        let is_offered = reader.is_some_and(|reader| reader.offered().is_some());
-        if press.is_held && (is_offered || !action.is_move()) {
-            return Task::none();
+        if press.is_held {
+            // In a strip, the first press moves until the key is let go.
+            let is_done = reader.is_some_and(|reader| {
+                reader.is_between_chapters(&action) || reader.is_held() || reader.is_steady()
+            });
+            if is_done || !action.is_move() {
+                return Task::none();
+            }
+            return self.reading_message(crate::reading::Message::Do(action));
         }
-        self.reading_message(crate::reading::Message::Do(action))
+        self.reading_message(crate::reading::Message::Key(action))
     }
 
     /// The panels, then the full screen, then the book.
@@ -241,6 +279,10 @@ impl App {
         }
         self.close_book()
     }
+}
+
+fn is_z(letter: char) -> bool {
+    letter.eq_ignore_ascii_case(&'z')
 }
 
 fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
@@ -281,11 +323,13 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
         Key::Named(Named::PageUp) => Action::Step(false),
         Key::Named(Named::ArrowDown) => Action::Line(true),
         Key::Named(Named::ArrowUp) => Action::Line(false),
+        Key::Named(Named::ArrowLeft) if press.modifiers.alt() => Action::Return(true),
+        Key::Named(Named::ArrowRight) if press.modifiers.alt() => Action::Return(false),
         Key::Named(Named::ArrowLeft) => Action::TurnLeft,
         Key::Named(Named::ArrowRight) => Action::TurnRight,
         Key::Named(Named::Home) => Action::Start,
         Key::Named(Named::End) => Action::End,
-        Key::Named(Named::Backspace) => Action::Return,
+        Key::Named(Named::Backspace) => Action::Return(!shift),
         Key::Named(Named::Tab) => Action::ShowControls,
         Key::Named(Named::Enter) if reader?.has_failed() => Action::Retry,
         // The second press on the offer of the next chapter.
@@ -298,6 +342,11 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
             'g' => Action::Show(Panel::GoTo(String::new())),
             'r' => Action::Retry,
             'f' => Action::Fullscreen,
+            'a' => Action::Steady,
+            't' => Action::TogglePairs,
+            'p' => Action::ShiftPairs,
+            'm' => Action::ToggleMargins,
+            'z' => Action::Loupe(true),
             _ => return None,
         },
         _ => return None,

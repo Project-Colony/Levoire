@@ -1,7 +1,7 @@
 //! What was read in a file: its facts, the table of its pages, and where the
 //! places kept in it are once it has changed.
 
-use super::codes::problem_code;
+use super::codes::{colour_code, problem_code};
 use super::{Store, follow_twin};
 use crate::archive::{self, BookError, PageKey};
 use crate::library::BookId;
@@ -25,9 +25,7 @@ impl Store {
         let problem = examined.as_ref().err().map(problem_code);
         let examined = examined.as_ref().ok();
         let facts = examined.map(|examined| &examined.facts);
-        let colour = facts
-            .and_then(|facts| facts.colour)
-            .map(|[red, green, blue]| u32::from_be_bytes([0, red, green, blue]));
+        let colour = facts.and_then(|facts| facts.colour).map(colour_code);
 
         let change = self.db.transaction()?;
         let written = change

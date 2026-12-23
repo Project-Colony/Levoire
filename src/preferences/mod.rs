@@ -7,7 +7,7 @@ use crate::app::{Copies, Message};
 use crate::i18n::{self, Locale, t, t_with};
 use crate::library::{Library, Places};
 use crate::tab_order::tab_order;
-use crate::{NAME, logging};
+use crate::{NAME, logging, reading};
 use colony_ui::preferences::StandardPreferences;
 use colony_ui::theme::Palette;
 use colony_ui::widgets::{self, ABOUT_CATEGORY, PreferencesView, STANDARD_CATEGORIES};
@@ -43,6 +43,19 @@ pub struct Prefs {
     /// The folders of the library.
     #[serde(default, deserialize_with = "lenient")]
     pub folders: Vec<PathBuf>,
+    /// How long a screen takes when a strip scrolls by itself. The reader has the
+    /// last word on what makes sense.
+    #[serde(default = "usual_pace", deserialize_with = "pace")]
+    pub seconds_per_screen: f32,
+}
+
+fn usual_pace() -> f32 {
+    reading::PACE
+}
+
+fn pace<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let pace: Option<f32> = lenient(deserializer)?;
+    Ok(pace.unwrap_or_else(usual_pace))
 }
 
 impl Default for Prefs {
@@ -56,6 +69,7 @@ impl Default for Prefs {
             },
             language: Language::default(),
             folders: Vec::new(),
+            seconds_per_screen: usual_pace(),
         }
     }
 }
@@ -293,9 +307,15 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("key_w", "keys_fit"),
             ("key_d", "keys_direction"),
             ("key_zoom", "keys_zoom"),
+            ("key_z", "keys_loupe"),
+            ("key_a", "keys_steady"),
+            ("key_t", "keys_two"),
+            ("key_p", "keys_shift"),
+            ("key_m", "keys_margins"),
             ("key_f", "keys_fullscreen"),
             ("key_g", "keys_go_to"),
             ("key_backspace", "keys_return"),
+            ("key_forward", "keys_forward"),
             ("key_ctrl_d", "keys_bookmark"),
             ("key_b", "keys_bookmarks"),
             ("key_tab", "keys_controls"),

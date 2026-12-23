@@ -111,7 +111,8 @@ impl App {
                 progress: *progress,
                 ..book
             };
-            let (reader, opening) = Reader::open(book, choice, None, self.now);
+            let (mut reader, opening) = Reader::open(book, choice, None, self.now);
+            reader.set_pace(self.prefs.seconds_per_screen);
             self.reader = Some(reader);
             task = Task::batch([opening.map(Message::Reading), self.arrange()]);
         }

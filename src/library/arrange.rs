@@ -3,7 +3,9 @@
 use super::gaps::gaps;
 use super::numbering::{self, Family, Kind, Number};
 use super::store::StoredBook;
-use super::{Book, Folder, Presence, Series, SeriesChoice, Twin, file_stem, natural};
+use super::{
+    Book, Folder, Presence, Series, SeriesChoice, Skipped, Twin, examine, file_stem, natural,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -27,12 +29,21 @@ struct Group {
     before: Option<PathBuf>,
 }
 
+/// What the reader chose for some series, besides how to show their pages.
+#[derive(Debug, Default)]
+pub struct Extras {
+    /// The file of the chosen cover, with the colour of the spines.
+    pub covers: HashMap<PathBuf, (PathBuf, Option<[u8; 3]>)>,
+    pub skipped: HashMap<PathBuf, Vec<Skipped>>,
+}
+
 /// Arranges the books of the database for the shelves. Books outside of the
 /// chosen folders are left out.
 pub fn arrange(
     books: Vec<StoredBook>,
     folders: &[Folder],
     choices: &HashMap<PathBuf, SeriesChoice>,
+    extras: &Extras,
     cover: impl Fn(&StoredBook) -> PathBuf,
 ) -> Vec<Series> {
     let in_library = |book: &StoredBook| {
@@ -50,12 +61,25 @@ pub fn arrange(
                 .get(&group.folder)
                 .or_else(|| choices.get(before?))
                 .copied();
-            let books = arrange_books(group.entries, &cover);
+            let mut books = arrange_books(group.entries, &cover);
+            let chosen = extras.covers.get(&group.folder);
+            if let Some((cover, colour)) = chosen {
+                for book in &mut books {
+                    book.cover = Some(cover.clone());
+                    book.colour = *colour;
+                }
+            }
             Series {
                 name: group.name,
                 gaps: gaps(&books),
                 books,
                 choice: choice.unwrap_or_default(),
+                skipped: extras
+                    .skipped
+                    .get(&group.folder)
+                    .cloned()
+                    .unwrap_or_default(),
+                has_chosen_cover: chosen.is_some(),
                 folder: group.folder,
             }
         })
@@ -325,11 +349,13 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
         pages: facts.map(|facts| facts.pages),
         problem,
         presence,
+        small_pages: examine::small_pages_path(&cover),
         cover: has_cover.then_some(cover),
         progress: stored.progress,
         finished_on: stored.finished_on,
         is_new: false,
         is_marked: stored.is_marked,
+        is_shifted: stored.is_shifted,
         copies,
     }
 }

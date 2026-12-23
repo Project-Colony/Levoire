@@ -402,9 +402,9 @@ fn a_garbled_book_never_brings_the_program_down() {
                 let place = random(bytes.len());
                 bytes[place] = random(256) as u8;
             }
-            let _ = picture::decode(&bytes, 30, None);
+            let _ = picture::decode(&bytes, 30);
             let page = archive.page(number);
-            shown += usize::from(page.is_ok_and(|page| picture::decode(&page, 30, None).is_ok()));
+            shown += usize::from(page.is_ok_and(|page| picture::decode(&page, 30).is_ok()));
         }
     }
     assert!(shown > 500, "the untouched pages still show: {shown}");

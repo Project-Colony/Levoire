@@ -11,9 +11,9 @@ use colony_ui::Typography;
 use colony_ui::theme::Palette;
 use iced::time::Instant;
 use iced::widget::{
-    Column, button, column, container, pin, row, scrollable, space, stack, text, text_input,
+    Column, button, column, container, image, pin, row, scrollable, space, stack, text, text_input,
 };
-use iced::{Center, Element, Fill, Length, Padding};
+use iced::{Center, ContentFit, Element, Fill, Length, Padding};
 
 const BACK: &str = "\u{f060}";
 const LESS: &str = "\u{f068}";
@@ -24,6 +24,11 @@ const BOOKMARK: &str = "\u{f02e}";
 const LIST: &str = "\u{f03a}";
 const WHOLE_SCREEN: &str = "\u{f0293}";
 const REMOVE: &str = "\u{f00d}";
+const TWO_PAGES: &str = "\u{f05da}";
+const SHIFT: &str = "\u{f0ec}";
+const MARGINS: &str = "\u{f125}";
+const PLAY: &str = "\u{f04b}";
+const COVER: &str = "\u{f03e}";
 
 /// The open book with what is over it.
 pub fn view<'a>(
@@ -65,13 +70,20 @@ pub fn view<'a>(
         layers = layers.push(pin(words).x(bounds.x).y(bounds.y));
     }
     let shown = reader.controls.value(now);
-    let margin = if shown > 0.0 { 124.0 } else { 54.0 };
+    // Page by page, the line at the bottom can widen.
+    let is_strip = reader.mode() == Some(Mode::Strip);
+    let margin = match (shown > 0.0, is_strip) {
+        (true, true) => 124.0,
+        (true, false) => 138.0,
+        (false, _) if reader.wide.is_there() && !is_strip => 78.0,
+        (false, _) => 54.0,
+    };
     if shown > 0.0 {
         layers = layers
             .push(top_bar(reader, library, &typo, shown))
-            .push(bottom_bar(reader, &typo, shown));
+            // Page by page, the wide line takes its place.
+            .push((is_strip || !reader.wide.is_there()).then(|| bottom_bar(reader, &typo, shown)));
     }
-    let is_strip = reader.mode() == Some(Mode::Strip);
     let mut messages = column![].spacing(8).align_x(Center);
     let mut margin = margin;
     if let Some(word) = &reader.word {
@@ -79,6 +91,12 @@ pub fn view<'a>(
     }
     if let Some(panel) = &reader.panel {
         messages = messages.push(self::panel(reader, panel, &typo));
+    } else if reader.is_past_end() {
+        // Page by page, what comes next has a page of its own.
+        let words = offer(reader, library, true, true, &typo);
+        layers = layers.push(container(words).center(Fill).padding(24));
+    } else if let Some(proposal) = &reader.proposal {
+        messages = messages.push(self::proposal(reader, library, proposal, &typo));
     } else if let Some(forward) = reader.offer {
         // A strip leaves a space at its end: the offer is written there, unless
         // the controls hide it.
@@ -170,7 +188,8 @@ fn top_bar<'a>(
         .unwrap_or_else(|| wording::fitted(&name, typo.sz(13), typo.bold, room));
     let title = text(title).size(typo.sz(13)).font(typo.bold);
     let chapter = |forward, glyph, name: &'static str| {
-        let is_there = library.around(reader.book.id, forward).0.is_some();
+        let next = reader.next_to(reader.book.id, library, forward);
+        let is_there = next.book.is_some();
         let go = Message::Do(Action::Chapter(forward));
         is_there.then(|| buttons::glyph(typo, glyph, t(name), false, go, shown))
     };
@@ -252,10 +271,29 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         ]
         .spacing(2)
     });
-    let (page, count) = reader.page_numbers().unwrap_or_default();
+    // How the pages of a book, or a strip, are shown.
+    let more = if is_page {
+        let two = reader.choice.pairs;
+        let shift = glyph(
+            SHIFT,
+            "control_shift",
+            reader.book.is_shifted,
+            Action::ShiftPairs,
+        );
+        row![glyph(TWO_PAGES, "control_two", two, Action::TogglePairs)]
+            .push((two && reading.has_pairs()).then_some(shift))
+            .push(glyph(
+                MARGINS,
+                "control_margins",
+                reader.choice.margins,
+                Action::ToggleMargins,
+            ))
+    } else {
+        row![glyph(PLAY, "control_steady", false, Action::Steady)]
+    };
     let numbers = buttons::choice(
         typo,
-        &format!("{page} / {count}"),
+        &reader.page_numbers().unwrap_or_default(),
         matches!(reader.panel, Some(Panel::GoTo(_))),
         does(Action::Show(Panel::GoTo(String::new()))),
         shown,
@@ -274,6 +312,7 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
             reader.panel == Some(Panel::Bookmarks),
             Action::Show(Panel::Bookmarks)
         ),
+        glyph(COVER, "control_cover", false, Action::UseAsCover),
         glyph(
             WHOLE_SCREEN,
             "control_fullscreen",
@@ -288,14 +327,15 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         .push(direction)
         .push(fit)
         .push(zoom)
+        .push(more.spacing(2).align_y(Center))
         .push(last)
         .spacing(14)
         .align_y(Center);
     let bar = container(bar.wrap().vertical_spacing(4))
         .padding(6)
         .style(move |_| buttons::card(shown));
-    // The number of the page shows between the bar and the line under it.
-    at_the_bottom(bar.into(), if is_page { 54.0 } else { 20.0 })
+    // Over the line, wide or not.
+    at_the_bottom(bar.into(), if is_page { 70.0 } else { 20.0 })
 }
 
 fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element<'a, Message> {
@@ -395,6 +435,50 @@ fn bookmarks<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> 
     .into()
 }
 
+/// A page that comes back in the chapters, and whether to skip it.
+fn proposal<'a>(
+    reader: &Reader,
+    library: &Library,
+    proposal: &super::Proposal,
+    typo: &Typography,
+) -> Element<'a, Message> {
+    let count = proposal.repeat.books;
+    let series = reader.series(library);
+    let books = series.map_or_else(
+        || count.to_string(),
+        |series| wording::count_as(series, count),
+    );
+    let words = text(t_with("repeat_offer", &[("count", &books)]))
+        .size(typo.sz(14))
+        .font(typo.regular)
+        .width(Length::Fixed(230.0 * typo.scale));
+    let decide = |key, skips| {
+        let decide = Message::Do(Action::DecideRepeat(skips));
+        if skips {
+            buttons::primary(typo, t(key), decide)
+        } else {
+            buttons::secondary(typo, t(key), decide)
+        }
+    };
+    let answers = column![
+        words,
+        row![decide("repeat_skip", true), decide("repeat_keep", false)]
+            .spacing(8)
+            .wrap()
+            .vertical_spacing(8),
+    ]
+    .spacing(12)
+    .max_width(270.0 * typo.scale);
+    let picture = image(proposal.picture.clone())
+        .width(100)
+        .height(140)
+        .content_fit(ContentFit::Contain);
+    container(row![picture, answers].spacing(16).align_y(Center))
+        .padding(14)
+        .style(|_| buttons::card(1.0))
+        .into()
+}
+
 /// At one end of a book: what comes next. `is_in_space` writes it straight on
 /// the dark, in the space at the end of a strip.
 fn offer<'a>(
@@ -409,13 +493,16 @@ fn offer<'a>(
         let color = is_in_space.then_some(QUIET_WORDS);
         words(line).color_maybe(color)
     };
-    let (book, left_out) = library.around(reader.book.id, forward);
+    let next = reader.next_to(reader.book.id, library, forward);
+    let book = next.book;
     let mut content = column![].spacing(10).align_x(Center);
     if forward && let Stage::Open(open) = &reader.stage {
-        content = content.push(quiet(words_at_end(&open.current, true)));
+        let is_read = open.chapters.current().is_read();
+        content = content.push(quiet(words_at_end(&open.current, is_read)));
         let is_alone = reader.is_alone(library);
-        let next = words_about_next(&open.current, (None, left_out), is_alone);
-        if (book.is_none() || left_out.is_some()) && !next.is_empty() {
+        let has_gap = next.left_out.is_some() || next.absent.is_some();
+        let next = words_about_next(&open.current, &next, is_alone);
+        if (book.is_none() || has_gap) && !next.is_empty() {
             let next = words(next);
             content = content.push(if is_in_space {
                 next.size(typo.sz(18)).font(typo.bold).color(WORDS)

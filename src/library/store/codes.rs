@@ -51,6 +51,16 @@ pub fn fit_from(code: String) -> Option<Fit> {
     }
 }
 
+/// A colour is a number like 0x3e90c9.
+pub fn colour_code([red, green, blue]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, red, green, blue])
+}
+
+pub fn colour_from(code: u32) -> [u8; 3] {
+    let [_, red, green, blue] = code.to_be_bytes();
+    [red, green, blue]
+}
+
 /// Only for the errors that stay as long as the file does not change. The
 /// others are never saved.
 pub fn problem_code(error: &BookError) -> &'static str {

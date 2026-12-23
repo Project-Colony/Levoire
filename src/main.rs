@@ -2,6 +2,7 @@
 
 mod app;
 mod archive;
+mod awake;
 mod buttons;
 mod i18n;
 mod library;

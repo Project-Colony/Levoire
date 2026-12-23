@@ -10,16 +10,19 @@
 //! shows between them. What comes in and goes out is in logical pixels. A strip
 //! is millions of pixels long, more than an `f32` can place to the pixel.
 
+use super::leaves::{Leaf, Pairs, leaves};
 use super::{Direction, Fit, Mode, Position};
-use crate::picture::PageSize;
+use crate::picture::{Band, Margins, PageSize, THINNEST_BAND, is_near};
 use std::ops::Range;
 
 /// Height over width of a page when no size is known yet.
 const USUAL_RATIO: f64 = 1.5;
-/// How much of the window one step moves: a bit of the previous screen stays,
-/// so the eye finds its line again.
+/// How much of the window one step moves when a drawing is in the way: a bit of
+/// the previous screen stays, so the eye finds its line again.
 const STEP: f64 = 0.88;
-/// How far back a step looks for a space between two drawings to stop at.
+/// Where a step that looks for a space between two drawings starts to.
+const STEP_TO_SPACE: f64 = 0.9;
+/// How far back it looks.
 const STEP_SEARCH: f64 = 0.35;
 /// What is left of that space above the drawing, in logical pixels.
 const SPACE_ABOVE: f64 = 8.0;
@@ -33,16 +36,22 @@ const NARROWEST_COLUMN: f64 = 480.0;
 /// notice or a credit: it is not stretched to the width of the others.
 const SMALL_PAGE: f64 = 0.6;
 const ZOOMS: (f64, f64) = (0.2, 5.0);
+/// Two pages are side by side in a window at least this wide for its height. In
+/// a narrower one they would be too small.
+const WIDE_WINDOW: f64 = 1.0;
+/// The height of the line left by a page that is skipped, in logical pixels.
+const SKIPPED_LINE: f64 = 18.0;
 /// How far the pages are loaded ahead and behind, in heights of the window.
-const AHEAD: f64 = 2.0;
+const AHEAD: f64 = 3.0;
 const BEHIND: f64 = 1.0;
 /// A pixel lost to rounding does not keep a book from being finished.
-const ALMOST: f64 = 1.0;
-/// How many places can be gone back to.
-const JUMPS: usize = 50;
+pub(super) const ALMOST: f64 = 1.0;
+/// Someone who saw the end and is still this near to it, in heights of the
+/// window, is done with the book.
+const NEAR_THE_END: f64 = 0.5;
 
-/// A page in the window, in logical pixels. Its edges are on whole pixels of
-/// the screen.
+/// A page in the window, in logical pixels, without the margins that are cut. Its
+/// edges are on whole pixels of the screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed {
     pub page: usize,
@@ -52,13 +61,16 @@ pub struct Placed {
     pub height: f32,
 }
 
-/// A page to load, and the size it has on the screen, in its real pixels.
+/// A page to load, and the size it has on the screen with its margins, in real
+/// pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wanted {
     pub page: usize,
     pub width: u32,
     pub height: u32,
     pub visible: bool,
+    /// Where the window starts and ends, counted from the top of the page.
+    pub window: (i64, i64),
 }
 
 /// What a move did.
@@ -71,9 +83,13 @@ pub enum Step {
     End,
 }
 
-/// An empty band across a page, between two drawings: where it starts and ends
-/// as shares of the height of the page.
-pub type Gutter = (f32, f32);
+/// A place in the book as it is on the screen, to come back to exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Anchor {
+    pub position: Position,
+    /// What is in the middle of the window, as a share of the page's width.
+    middle: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Shape {
@@ -94,6 +110,10 @@ pub struct Reading {
     fit: Fit,
     page_zoom: f64,
     strip_zoom: f64,
+    /// Over the zoom, for a look at a detail.
+    magnified: f64,
+    pairs: Pairs,
+    cuts_margins: bool,
     /// The size of the window, in real pixels.
     view: (f64, f64),
     /// Real pixels in a logical one.
@@ -104,23 +124,34 @@ pub struct Reading {
     /// Of the pages whose size is known, the one in the middle of the list.
     usual_ratio: f64,
     usual_width: Option<f64>,
-    gutters: Vec<Vec<Gutter>>,
+    bands: Vec<Vec<Band>>,
+    margins: Vec<Margins>,
+    /// The pages that the reader does not want to see.
+    skipped: Vec<bool>,
     /// Where each page of a strip starts and ends.
     spans: Vec<(f64, f64)>,
+    /// In page mode, what each screen shows.
+    leaves: Vec<Leaf>,
 
     position: Position,
     /// What is in the middle of the window, as a share of the page's width.
     middle: f64,
-    /// Reached by reading, not by a jump.
-    finished: bool,
-    /// The places left by a jump, the last one at the end.
-    left_places: Vec<Position>,
-    /// The steps down a strip, from and to, to undo them exactly.
-    steps: Vec<(Position, Position)>,
+    /// The end was reached by reading, not by a jump.
+    is_read: bool,
     /// What follows the last page of a strip: the space for a word about the
     /// next chapter, and whether that one is there to scroll into.
     band: f64,
     goes_on: bool,
+}
+
+impl Anchor {
+    /// The first line of a strip.
+    pub(super) fn start() -> Self {
+        Self {
+            position: Position::default(),
+            middle: 0.5,
+        }
+    }
 }
 
 impl Reading {
@@ -133,24 +164,28 @@ impl Reading {
             fit: Fit::Page,
             page_zoom: 1.0,
             strip_zoom: 1.0,
+            magnified: 1.0,
+            pairs: Pairs::Apart,
+            cuts_margins: false,
             view: (1.0, 1.0),
             scale: 1.0,
             shapes: vec![Shape::Waiting; pages],
             waiting: pages,
             usual_ratio: USUAL_RATIO,
             usual_width: None,
-            gutters: vec![Vec::new(); pages],
+            bands: vec![Vec::new(); pages],
+            margins: vec![Margins::default(); pages],
+            skipped: vec![false; pages],
             spans: Vec::new(),
+            leaves: Vec::new(),
             position: Position::default(),
             middle: 0.5,
-            finished: false,
-            left_places: Vec::new(),
-            steps: Vec::new(),
+            is_read: false,
             band: 0.0,
             goes_on: false,
         };
-        reading.go_to(position);
         reading.lay_out();
+        reading.go_to(position);
         reading
     }
 
@@ -183,59 +218,108 @@ impl Reading {
         self.position
     }
 
-    /// The page in the middle of the window, which is the one to name.
-    pub fn current_page(&self) -> usize {
-        match self.mode {
-            Mode::Page => self.position.page,
-            Mode::Strip if self.is_at_end() => self.page_count() - 1,
+    /// The pages in the middle of the window, which are the ones to name: two
+    /// when they are side by side.
+    pub fn current_pages(&self) -> (usize, usize) {
+        let page = match self.mode {
+            Mode::Page => return (self.leaf().first, self.leaf().last()),
+            Mode::Strip if self.is_at_end() => self.last_page(),
             Mode::Strip => self.locate(self.top() + self.view.1 / 2.0).page,
-        }
+        };
+        (page, page)
+    }
+
+    /// The last page that is not skipped.
+    fn last_page(&self) -> usize {
+        let last = self.page_count() - 1;
+        self.skipped
+            .iter()
+            .rposition(|skipped| !skipped)
+            .unwrap_or(last)
     }
 
     /// The share of the book that was read. It is 1 only once the reader has
-    /// come to the very end by reading.
+    /// come to the very end by reading, and stays near it.
     pub fn progress(&self) -> f64 {
-        if self.is_finished() {
+        if self.is_read && self.screens_left() < NEAR_THE_END {
             return 1.0;
         }
         let read = match self.mode {
-            Mode::Page => (self.position.page + 1) as f64 / self.page_count() as f64,
+            Mode::Page => (self.leaf().last() + 1) as f64 / self.page_count() as f64,
             Mode::Strip => (self.top() + self.view.1) / self.length().max(1.0),
         };
         read.clamp(0.0, 0.99)
     }
 
-    /// Whether the reader came to the end, and is still there.
-    pub fn is_finished(&self) -> bool {
-        self.finished && self.is_at_end()
+    /// Whether the reader came to the end by reading, wherever they are now.
+    pub fn is_read(&self) -> bool {
+        self.is_read
     }
 
     /// Whether the bottom of the last page is in the window. A size still to
     /// come could push it out, so the answer is no until all are known.
     pub fn is_at_end(&self) -> bool {
-        let last = self.page_count() - 1;
+        let last = self.last_page();
         match self.mode {
             Mode::Page => {
-                self.position.page == last
+                self.leaf().holds(last)
                     && self.shapes[last] != Shape::Waiting
                     && self.top() >= self.furthest().1 - ALMOST
             }
-            Mode::Strip => self.waiting == 0 && self.top() + self.view.1 >= self.length() - ALMOST,
+            Mode::Strip => {
+                self.waiting == 0 && self.top() + self.view.1 >= self.spans[last].1 - ALMOST
+            }
         }
     }
 
     /// To call when the window has not moved for a moment. A chapter that fits
     /// in the window is not read as soon as it opens, but it is after that.
     pub fn rest(&mut self) {
-        self.finished |= self.is_at_end();
+        let fits = self.length() <= self.view.1 + ALMOST
+            && (self.mode == Mode::Strip || self.leaves.len() == 1);
+        self.is_read |= fits && self.is_at_end();
+    }
+
+    /// The reader goes on from here. At the end, however it was reached, the
+    /// book is read.
+    pub fn go_on(&mut self) {
+        self.is_read |= self.is_at_end();
     }
 
     /// How many screens are left under this one, to open the next chapter in
     /// time.
     pub fn screens_left(&self) -> f64 {
         match self.mode {
-            Mode::Page => (self.page_count() - 1 - self.position.page) as f64,
+            Mode::Page => (self.leaves.len() - 1 - self.leaf_index()) as f64,
             Mode::Strip => ((self.length() - self.top()) / self.view.1 - 1.0).max(0.0),
+        }
+    }
+
+    /// How many screens are above this one.
+    pub fn screens_read(&self) -> f64 {
+        match self.mode {
+            Mode::Page => self.leaf_index() as f64,
+            Mode::Strip => self.top() / self.view.1,
+        }
+    }
+
+    /// The width of a strip and how far it can be scrolled, in the same unit.
+    pub fn strip_size(&self) -> (f64, f64) {
+        (self.column(), (self.length() - self.view.1).max(0.0))
+    }
+
+    /// The part of the line that the window shows of a strip.
+    pub fn shown_share(&self) -> (f64, f64) {
+        let length = self.length().max(1.0);
+        let end = (self.top() + self.view.1) / length;
+        ((self.top() / length).min(1.0), end.min(1.0))
+    }
+
+    /// The height over the width of a page.
+    pub fn page_ratio(&self, page: usize) -> f64 {
+        match self.shapes[page] {
+            Shape::Known { width, height } => height / width,
+            Shape::Waiting | Shape::Damaged => self.usual_ratio,
         }
     }
 
@@ -244,7 +328,8 @@ impl Reading {
     /// Where a place is on the line, from 0 to 1.
     pub fn share_of(&self, position: Position) -> f64 {
         let share = match self.mode {
-            Mode::Page => position.page as f64 / (self.page_count() - 1).max(1) as f64,
+            // The middle of the part of the line that stands for this page.
+            Mode::Page => (position.page as f64 + 0.5) / self.page_count() as f64,
             Mode::Strip => self.start_of(position) / (self.length() - self.view.1).max(1.0),
         };
         share.clamp(0.0, 1.0)
@@ -255,7 +340,7 @@ impl Reading {
         let share = share.clamp(0.0, 1.0);
         match self.mode {
             Mode::Page => Position {
-                page: (share * (self.page_count() - 1) as f64).round() as usize,
+                page: ((share * self.page_count() as f64) as usize).min(self.page_count() - 1),
                 offset: 0.0,
             },
             Mode::Strip => self.locate(share * (self.length() - self.view.1).max(0.0)),
@@ -301,24 +386,95 @@ impl Reading {
         self.lay_out();
     }
 
-    /// Takes the empty bands found in a page once decoded, for the steps to
-    /// stop there.
-    pub fn set_gutters(&mut self, page: usize, gutters: &[Gutter]) {
-        if let Some(known) = self.gutters.get_mut(page) {
+    /// Takes what a page showed once decoded: its empty bands, for the steps to
+    /// stop there, and its margins.
+    pub fn set_drawing(&mut self, page: usize, bands: &[Band], margins: Margins) {
+        if let Some(known) = self.bands.get_mut(page) {
             known.clear();
-            known.extend_from_slice(gutters);
+            known.extend_from_slice(bands);
+        }
+        if let Some(known) = self.margins.get_mut(page)
+            && *known != margins
+        {
+            *known = margins;
+            if self.cuts_margins {
+                self.lay_out();
+            }
+        }
+    }
+
+    /// Leaves out these pages, and shows all the others.
+    pub fn set_skipped(&mut self, pages: &[usize]) {
+        let mut skipped = vec![false; self.page_count()];
+        for page in pages {
+            if let Some(skipped) = skipped.get_mut(*page) {
+                *skipped = true;
+            }
+        }
+        // A book always shows something.
+        if skipped.contains(&false) && skipped != self.skipped {
+            self.skipped = skipped;
+            self.lay_out();
+        }
+    }
+
+    pub fn is_skipped(&self, page: usize) -> bool {
+        self.skipped.get(page).is_some_and(|skipped| *skipped)
+    }
+
+    /// The pages left out just before and just after what is shown. Page by page,
+    /// they leave no line between the others.
+    pub fn skipped_around(&self) -> (Option<usize>, Option<usize>) {
+        if self.mode == Mode::Strip {
+            return (None, None);
+        }
+        let leaf = self.leaf();
+        let is_skipped = |page: &usize| self.is_skipped(*page);
+        let before = leaf.first.checked_sub(1).filter(is_skipped);
+        (before, Some(leaf.last() + 1).filter(is_skipped))
+    }
+
+    /// Whether two pages can be side by side. A strip never has any, nor a
+    /// narrow window.
+    pub fn set_pairs(&mut self, pairs: Pairs) {
+        self.pairs = pairs;
+        self.middle = 0.5;
+        self.lay_out();
+    }
+
+    /// Whether some pages are side by side now.
+    pub fn has_pairs(&self) -> bool {
+        self.leaves.iter().any(|leaf| leaf.second.is_some())
+    }
+
+    /// Cuts the empty borders of the pages. Those of a strip stay: each would
+    /// lose another width, and the drawing would break.
+    pub fn cut_margins(&mut self, cuts: bool) {
+        self.cuts_margins = cuts;
+        self.lay_out();
+    }
+
+    /// What is cut around a page.
+    pub fn margins(&self, page: usize) -> Margins {
+        if self.cuts_margins && self.mode == Mode::Page {
+            self.margins[page]
+        } else {
+            Margins::default()
         }
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
         // The top of the window can show the last line of a page that is over.
-        let page = self.current_page();
+        let page = self.current_pages().0;
         if mode == Mode::Page && page != self.position.page {
             self.position = Position { page, offset: 0.0 };
         }
         self.mode = mode;
         self.middle = 0.5;
         self.lay_out();
+        if mode == Mode::Page {
+            self.go_to(self.position);
+        }
     }
 
     pub fn set_direction(&mut self, direction: Direction) {
@@ -336,30 +492,60 @@ impl Reading {
     /// Zooms while the point under `(x, y)` stays there: the pointer, or the
     /// middle of the window for a key. A strip never gets wider than the
     /// window.
-    pub fn set_zoom(&mut self, zoom: f64, (x, y): (f32, f32)) {
+    pub fn set_zoom(&mut self, zoom: f64, at: (f32, f32)) {
+        let zoom = zoom.clamp(ZOOMS.0, ZOOMS.1);
+        self.zoom_about(at, |reading| match reading.mode {
+            Mode::Page => reading.page_zoom = zoom,
+            Mode::Strip => {
+                reading.strip_zoom = 1.0;
+                reading.strip_zoom = zoom.min(reading.view.0 / reading.column());
+            }
+        });
+    }
+
+    /// Enlarges what is shown so many times, for a moment and over the zoom. A
+    /// strip can be wider than the window then.
+    pub(super) fn magnify(&mut self, times: f64, at: (f32, f32)) {
+        self.magnified = 1.0;
+        self.lay_out();
+        self.zoom_about(at, |reading| reading.magnified = times);
+    }
+
+    /// The same without moving, for a chapter around the one that is read.
+    pub(super) fn set_magnified(&mut self, times: f64) {
+        self.magnified = times;
+        self.lay_out();
+    }
+
+    fn zoom_about(&mut self, (x, y): (f32, f32), change: impl FnOnce(&mut Self)) {
         let (x, y) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
         let across = (x - self.left()) / self.width();
-        let down = self.locate(self.top() + y);
-
-        let zoom = zoom.clamp(ZOOMS.0, ZOOMS.1);
-        match self.mode {
-            Mode::Page => self.page_zoom = zoom,
-            Mode::Strip => {
-                self.strip_zoom = 1.0;
-                self.strip_zoom = zoom.min(self.view.0 / self.column());
-            }
-        }
+        let down = self.locate(self.top() + y - self.unused());
+        change(self);
         self.lay_out();
-
-        self.set_top(self.start_of(down) - y);
+        self.set_top(self.start_of(down) - y + self.unused());
         self.set_left(x - across * self.width());
     }
 
     // Moving.
 
-    /// Goes to a saved place. The one left is forgotten.
+    /// Goes to a place, saved or chosen.
     pub fn go_to(&mut self, position: Position) {
         self.position = self.within(position);
+        if self.mode == Mode::Page {
+            let leaf = self.leaf();
+            if leaf.first != self.position.page {
+                let offset = if leaf.holds(self.position.page) {
+                    self.position.offset
+                } else {
+                    0.0
+                };
+                self.position = Position {
+                    page: leaf.first,
+                    offset,
+                };
+            }
+        }
     }
 
     /// A place saved in another version of the book can be beyond its end.
@@ -375,39 +561,28 @@ impl Reading {
         }
     }
 
-    /// Goes to a bookmark, a page number, the start or the end, and remembers
-    /// the place left.
-    pub fn jump_to(&mut self, position: Position) {
-        let left = self.position;
-        self.go_to(position);
-        if self.position != left {
-            if self.left_places.len() == JUMPS {
-                self.left_places.remove(0);
-            }
-            self.left_places.push(left);
+    pub fn is_at_start(&self) -> bool {
+        self.position.page == 0
+    }
+
+    pub(super) fn anchor(&self) -> Anchor {
+        Anchor {
+            position: self.position,
+            middle: self.middle,
         }
     }
 
-    /// Remembers a place left before the book was opened here.
-    pub fn came_from(&mut self, position: Position) {
-        let position = self.within(position);
-        if position != self.position {
-            self.left_places.push(position);
+    /// The place of a strip with the top of the window at `top`.
+    pub(super) fn anchor_at(&self, top: f64) -> Anchor {
+        Anchor {
+            position: self.locate(top),
+            middle: self.middle,
         }
     }
 
-    /// Returns to the place left by the last jump. False when there is none.
-    pub fn return_back(&mut self) -> bool {
-        let place = self.left_places.pop();
-        if let Some(place) = place {
-            self.position = place;
-        }
-        place.is_some()
-    }
-
-    /// The place [`Reading::return_back`] goes to, to show it.
-    pub fn left_place(&self) -> Option<Position> {
-        self.left_places.last().copied()
+    pub(super) fn return_to(&mut self, anchor: Anchor) {
+        self.position = anchor.position;
+        self.middle = anchor.middle;
     }
 
     /// Moves down, or up when `distance` is negative. False when the edge of
@@ -424,63 +599,43 @@ impl Reading {
         self.left() != before
     }
 
-    /// One screen further, for the space bar: across a page wider than the
-    /// window, then down, then to the next page. In a strip, it stops where a
-    /// drawing starts.
-    pub fn advance(&mut self) -> Step {
-        self.step(true)
-    }
-
-    /// One screen back.
-    pub fn back(&mut self) -> Step {
-        self.step(false)
-    }
-
     /// The top of the next page.
     pub fn next_page(&mut self) -> Step {
-        if self.position.page + 1 >= self.page_count() {
+        let next = match self.mode {
+            Mode::Page => self
+                .leaves
+                .get(self.leaf_index() + 1)
+                .map(|leaf| leaf.first),
+            Mode::Strip => Some(self.position.page + 1).filter(|page| *page < self.page_count()),
+        };
+        let Some(next) = next else {
             return Step::End;
-        }
-        self.open_page(self.position.page + 1, true);
+        };
+        self.open_page(next, true);
         Step::Moved
     }
 
     /// The end of the page before, where the reading stopped. In a strip, its
     /// top.
     pub fn previous_page(&mut self) -> Step {
-        if self.position.page == 0 {
+        let previous = match self.mode {
+            Mode::Page => self.leaf_index().checked_sub(1),
+            Mode::Strip => self.position.page.checked_sub(1),
+        };
+        let Some(previous) = previous else {
             return Step::Start;
-        }
-        self.open_page(self.position.page - 1, self.mode == Mode::Strip);
+        };
+        let page = match self.mode {
+            Mode::Page => self.leaves[previous].first,
+            Mode::Strip => previous,
+        };
+        self.open_page(page, self.mode == Mode::Strip);
         Step::Moved
     }
 
-    /// The left arrow: back, or forward in a book read from right to left.
-    pub fn turn_left(&mut self) -> Step {
-        self.turn(self.direction == Direction::RightToLeft)
-    }
-
-    pub fn turn_right(&mut self) -> Step {
-        self.turn(self.direction == Direction::LeftToRight)
-    }
-
-    fn turn(&mut self, forward: bool) -> Step {
-        match (self.mode, forward) {
-            // A strip goes down, whatever the direction of the book.
-            (Mode::Strip, _) => self.step(forward == (self.direction == Direction::LeftToRight)),
-            (Mode::Page, true) => self.next_page(),
-            (Mode::Page, false) => self.previous_page(),
-        }
-    }
-
-    fn step(&mut self, forward: bool) -> Step {
-        let edge = if forward { Step::End } else { Step::Start };
-        if self.mode == Mode::Strip {
-            let length = self.step_length(forward);
-            let moved = self.scroll_pixels(length);
-            return if moved { Step::Moved } else { edge };
-        }
-
+    /// One screen further or back in a page, for the space bar: across one wider
+    /// than the window, then down, then to the next.
+    pub fn step(&mut self, forward: bool) -> Step {
         let sign = if forward { STEP } else { -STEP };
         let to_the_right = (self.direction == Direction::LeftToRight) == forward;
         let before = self.left();
@@ -492,66 +647,87 @@ impl Reading {
             self.middle = self.side(forward);
             return Step::Moved;
         }
-        let page = self.position.page;
-        if forward && page + 1 < self.page_count() {
-            self.open_page(page + 1, true);
-        } else if !forward && page > 0 {
-            self.open_page(page - 1, false);
+        if forward {
+            self.next_page()
         } else {
-            self.finished |= forward && self.is_at_end();
-            return edge;
+            self.previous_page()
         }
-        Step::Moved
     }
 
-    /// How far a step goes in a strip. Going back undoes the last step when
-    /// nothing else moved since.
-    pub(super) fn step_length(&mut self, forward: bool) -> f64 {
-        let (top, height) = (self.top(), self.view.1);
-        if !forward {
-            if let Some((from, to)) = self.steps.pop()
-                && (self.start_of(to) - top).abs() < ALMOST
-            {
-                return self.start_of(from).max(0.0) - top;
-            }
-            self.steps.clear();
-        }
-
+    /// Where a screen further or back stops in a strip, with the top of the
+    /// window at `top`, and whether a space between two drawings is there.
+    pub(super) fn step_from(&self, top: f64, forward: bool) -> (f64, bool) {
+        let height = self.view.1;
         let margin = |start: f64, end: f64| (end - start).min(SPACE_ABOVE * self.scale);
-        let target = if forward {
-            let ideal = top + STEP * height;
-            self.gutters_between(ideal - STEP_SEARCH * height, ideal)
+        let (found, otherwise) = if forward {
+            let ideal = top + STEP_TO_SPACE * height;
+            let found = self
+                .gutters(ideal - STEP_SEARCH * height, ideal)
+                .into_iter()
                 .map(|(start, end)| (end - margin(start, end)).min(top + height))
-                .reduce(f64::max)
-                .unwrap_or(ideal)
+                .reduce(f64::max);
+            (found, top + STEP * height)
         } else {
-            let ideal = top - STEP * height;
-            self.gutters_between(ideal, ideal + STEP_SEARCH * height)
+            let ideal = top - STEP_TO_SPACE * height;
+            let found = self
+                .gutters(ideal, ideal + STEP_SEARCH * height)
+                .into_iter()
                 .map(|(start, end)| end - margin(start, end))
                 .filter(|target| *target >= ideal && *target < top)
-                .reduce(f64::min)
-                .unwrap_or(ideal)
+                .reduce(f64::min);
+            (found, top - STEP * height)
         };
-        if forward {
-            let from = self.position;
-            let to = self.locate(target.clamp(0.0, self.furthest().1));
-            self.steps.push((from, to));
-        }
-        target - top
+        (found.unwrap_or(otherwise), found.is_some())
     }
 
-    /// The empty bands of the strip that end after `top` and start before
-    /// `bottom`.
-    fn gutters_between(&self, top: f64, bottom: f64) -> impl Iterator<Item = (f64, f64)> {
-        self.pages_between(top, bottom)
-            .flat_map(|page| {
-                let (start, end) = self.spans[page];
-                let place = move |share: f32| start + f64::from(share) * (end - start);
-                self.gutters[page]
-                    .iter()
-                    .map(move |(from, to)| (place(*from), place(*to)))
-            })
-            .filter(move |(start, end)| *end > top && *start <= bottom)
+    /// The spaces between the drawings that end after `top` and start before
+    /// `bottom`. One can go on from a page to the next.
+    fn gutters(&self, top: f64, bottom: f64) -> Vec<(f64, f64)> {
+        struct Run {
+            start: f64,
+            end: f64,
+            rows: u32,
+            colour: [u8; 3],
+            /// It goes down to the end of its page.
+            is_open: bool,
+        }
+        let mut runs: Vec<Run> = Vec::new();
+        let pages = self.pages_between(top, bottom);
+        // The start or the end of a space can be on the page around.
+        let around = pages.start.saturating_sub(1)..(pages.end + 1).min(self.page_count());
+        for page in around.filter(|page| !self.is_skipped(*page)) {
+            let (start, end) = self.spans[page];
+            let place = |share: f32| start + f64::from(share) * (end - start);
+            if let Some(last) = runs.last_mut() {
+                // Only the page just above can go on in this one.
+                last.is_open &= self.bands[page]
+                    .first()
+                    .is_some_and(|band| band.start == 0.0);
+            }
+            for band in &self.bands[page] {
+                if let Some(last) = runs.last_mut()
+                    && last.is_open
+                    && band.start == 0.0
+                    && is_near(last.colour, band.colour)
+                {
+                    last.end = place(band.end);
+                    last.rows += band.rows;
+                    last.is_open = band.end == 1.0;
+                    continue;
+                }
+                runs.push(Run {
+                    start: place(band.start),
+                    end: place(band.end),
+                    rows: band.rows,
+                    colour: band.colour,
+                    is_open: band.end == 1.0,
+                });
+            }
+        }
+        runs.into_iter()
+            .filter(|run| run.rows >= THINNEST_BAND && run.end > top && run.start <= bottom)
+            .map(|run| (run.start, run.end))
+            .collect()
     }
 
     /// Opens a page at its beginning, or at its end when coming back.
@@ -565,7 +741,7 @@ impl Reading {
             // Bounds the offset now that the height of the page is known.
             self.set_top(self.top());
         }
-        self.finished |= beginning && self.is_at_end();
+        self.is_read |= beginning && self.is_at_end();
     }
 
     /// The side where the reading of a wide page begins, or ends.
@@ -594,28 +770,42 @@ impl Reading {
     /// The same as [`Reading::visible`] with the top of the window at any
     /// distance from the start of the strip, even before it.
     pub(super) fn visible_from(&self, top: f64) -> Vec<Placed> {
-        // A book smaller than the window is in the middle of it, unless
-        // something follows.
-        let unused = if self.band > 0.0 || self.goes_on {
-            0.0
-        } else {
-            ((self.view.1 - self.length()) / 2.0).max(0.0)
-        };
-        let top = (top - unused).round();
+        let top = (top - self.unused()).round();
         self.pages_between(top, top + self.view.1)
+            .filter(|page| self.mode == Mode::Strip || !self.is_skipped(*page))
             .map(|page| {
                 let (width, height) = self.page_size(page);
-                let x = (self.left() + (self.width() - width) / 2.0).round();
+                let x = match self.mode {
+                    Mode::Strip => self.left() + (self.width() - width) / 2.0,
+                    Mode::Page => self.left() + self.place_in_leaf(page),
+                };
                 let logical = |length: f64| (length / self.scale) as f32;
                 Placed {
                     page,
-                    x: logical(x),
+                    x: logical(x.round()),
                     y: logical(self.start_of(Position { page, offset: 0.0 }) - top),
                     width: logical(width),
                     height: logical(height),
                 }
             })
             .collect()
+    }
+
+    /// How far a page is from the left edge of the two that are side by side.
+    fn place_in_leaf(&self, page: usize) -> f64 {
+        let leaf = self.leaf();
+        let Some(second) = leaf.second else {
+            return 0.0;
+        };
+        let (left, right) = match self.direction {
+            Direction::LeftToRight => (leaf.first, second),
+            Direction::RightToLeft => (second, leaf.first),
+        };
+        if page == right {
+            self.page_size(left).0
+        } else {
+            0.0
+        }
     }
 
     pub(super) fn wanted_from(&self, top: f64) -> Vec<Wanted> {
@@ -627,11 +817,18 @@ impl Reading {
                 self.pages_between(top - BEHIND * self.view.1, top),
             ),
             Mode::Page => {
-                let page = self.position.page;
-                let count = self.page_count();
+                let index = self.leaf_index();
+                let pages = |leaves: Range<usize>| {
+                    let leaves = &self.leaves[leaves];
+                    match (leaves.first(), leaves.last()) {
+                        (Some(first), Some(last)) => first.first..last.last() + 1,
+                        _ => 0..0,
+                    }
+                };
+                let count = self.leaves.len();
                 (
-                    page + 1..(page + 3).min(count).max(page + 1),
-                    page.saturating_sub(1)..page,
+                    pages((index + 1).min(count)..(index + 3).min(count)),
+                    pages(index.saturating_sub(1)..index),
                 )
             }
         };
@@ -639,13 +836,26 @@ impl Reading {
             .clone()
             .chain(after.filter(|page| !visible.contains(page)))
             .chain(before.rev().filter(|page| !visible.contains(page)))
+            .filter(|page| !self.is_skipped(*page))
             .map(|page| {
+                let margins = self.margins(page);
                 let (width, height) = self.page_size(page);
+                let (width, height) = (
+                    (width / f64::from(margins.width())).round(),
+                    (height / f64::from(margins.height())).round(),
+                );
+                // A page that is not shown yet starts at its top.
+                let above = match self.mode {
+                    Mode::Strip => top - self.spans[page].0,
+                    Mode::Page if visible.contains(&page) => top + f64::from(margins.top) * height,
+                    Mode::Page => 0.0,
+                };
                 Wanted {
                     page,
                     width: width as u32,
                     height: height as u32,
                     visible: visible.contains(&page),
+                    window: (above as i64, (above + self.view.1) as i64),
                 }
             })
             .collect()
@@ -653,7 +863,7 @@ impl Reading {
 
     fn pages_between(&self, top: f64, bottom: f64) -> Range<usize> {
         match self.mode {
-            Mode::Page => self.position.page..self.position.page + 1,
+            Mode::Page => self.leaf().first..self.leaf().last() + 1,
             Mode::Strip => {
                 let first = self.spans.partition_point(|(_, end)| *end <= top);
                 let after = self.spans.partition_point(|(start, _)| *start < bottom);
@@ -686,9 +896,9 @@ impl Reading {
 
     /// The end of this chapter was read, and the reader is now in the next.
     pub(super) fn finish(&mut self) {
-        self.finished = true;
+        self.is_read = true;
         self.position = Position {
-            page: self.page_count() - 1,
+            page: self.last_page(),
             offset: 1.0,
         };
     }
@@ -696,25 +906,50 @@ impl Reading {
     // The arithmetic behind all of it.
 
     fn lay_out(&mut self) {
+        // Both ways of showing a page are ready: going from one to the other asks
+        // where the page is in each.
         self.spans.clear();
-        if self.mode == Mode::Page {
-            return;
-        }
+        self.leaves = self.make_leaves();
         // The exact lengths are added up and each edge is then rounded, so
         // that the rounding never adds up.
         let mut exact = 0.0;
         for page in 0..self.page_count() {
             let start = exact;
-            exact += self.strip_page_width(page) * self.ratio(page);
+            exact += if self.is_skipped(page) {
+                SKIPPED_LINE * self.scale
+            } else {
+                self.strip_page_width(page) * self.ratio(page)
+            };
             self.spans.push((f64::round(start), f64::round(exact)));
         }
     }
 
+    fn make_leaves(&self) -> Vec<Leaf> {
+        let is_wide_window = self.view.0 >= self.view.1 * WIDE_WINDOW;
+        let pairs = if is_wide_window {
+            self.pairs
+        } else {
+            Pairs::Apart
+        };
+        let pages = (0..self.page_count()).filter(|page| !self.is_skipped(*page));
+        leaves(pages, |page| self.ratio(page) < 1.0, pairs)
+    }
+
+    /// The place of the leaf that is shown. That of a skipped page is the next.
+    fn leaf_index(&self) -> usize {
+        let page = self.position.page;
+        let index = self.leaves.partition_point(|leaf| leaf.last() < page);
+        index.min(self.leaves.len() - 1)
+    }
+
+    fn leaf(&self) -> Leaf {
+        self.leaves[self.leaf_index()]
+    }
+
+    /// The height over the width of what is shown of a page.
     fn ratio(&self, page: usize) -> f64 {
-        match self.shapes[page] {
-            Shape::Known { width, height } => height / width,
-            Shape::Waiting | Shape::Damaged => self.usual_ratio,
-        }
+        let margins = self.margins(page);
+        self.page_ratio(page) * f64::from(margins.height()) / f64::from(margins.width())
     }
 
     /// The width of a strip.
@@ -731,7 +966,9 @@ impl Reading {
                     .max(window.min(NARROWEST_COLUMN * self.scale))
             }
         };
-        (column * self.strip_zoom).min(window).round().max(1.0)
+        ((column * self.strip_zoom).min(window) * self.magnified)
+            .round()
+            .max(1.0)
     }
 
     fn strip_page_width(&self, page: usize) -> f64 {
@@ -749,18 +986,28 @@ impl Reading {
             let (start, end) = self.spans[page];
             return (self.strip_page_width(page), (end - start).max(1.0));
         }
-        let ratio = self.ratio(page);
-        let width = match self.fit {
-            Fit::Width => self.view.0,
-            Fit::Page => self.view.0.min(self.view.1 / ratio),
-        } * self.page_zoom;
-        (width.round().max(1.0), (width * ratio).round().max(1.0))
+        // Two pages side by side have the same height.
+        let leaf = self.leaf();
+        let pages = if leaf.holds(page) {
+            leaf
+        } else {
+            let index = self.leaves.partition_point(|leaf| leaf.last() < page);
+            self.leaves[index.min(self.leaves.len() - 1)]
+        };
+        let widths: f64 = pages.pages().map(|page| 1.0 / self.ratio(page)).sum();
+        let height = match self.fit {
+            Fit::Width => self.view.0 / widths,
+            Fit::Page => self.view.1.min(self.view.0 / widths),
+        } * self.page_zoom
+            * self.magnified;
+        let width = height / self.ratio(page);
+        (width.round().max(1.0), height.round().max(1.0))
     }
 
     /// The width of what is shown.
     fn width(&self) -> f64 {
         match self.mode {
-            Mode::Page => self.page_size(self.position.page).0,
+            Mode::Page => self.leaf().pages().map(|page| self.page_size(page).0).sum(),
             Mode::Strip => self.column(),
         }
     }
@@ -768,13 +1015,22 @@ impl Reading {
     /// The height of what can be scrolled: a page, or all of the strip.
     fn length(&self) -> f64 {
         match self.mode {
-            Mode::Page => self.page_size(self.position.page).1,
+            Mode::Page => self.page_size(self.leaf().first).1,
             Mode::Strip => self.spans.last().map_or(0.0, |(_, end)| *end),
         }
     }
 
+    /// The space above a book smaller than the window, which is in the middle of
+    /// it unless something follows.
+    fn unused(&self) -> f64 {
+        if self.band > 0.0 || self.goes_on {
+            return 0.0;
+        }
+        ((self.view.1 - self.length()) / 2.0).max(0.0)
+    }
+
     /// How far the top left corner of the window can go.
-    fn furthest(&self) -> (f64, f64) {
+    pub(super) fn furthest(&self) -> (f64, f64) {
         let down = match self.mode {
             Mode::Strip if self.goes_on => self.length_with_band(),
             Mode::Strip => self.length_with_band() - self.view.1,
@@ -794,13 +1050,17 @@ impl Reading {
     fn scroll_pixels(&mut self, distance: f64) -> bool {
         let before = self.top();
         self.set_top(before + distance);
-        self.finished |= distance > 0.0 && self.is_at_end();
+        self.is_read |= distance > 0.0 && self.is_at_end();
         self.top() != before
     }
 
     /// Where the left edge of the pages is in the window.
     fn left(&self) -> f64 {
         let width = self.width();
+        if self.magnified != 1.0 {
+            // What is under the pointer stays there, next to an edge too.
+            return self.view.0 / 2.0 - self.middle * width;
+        }
         if width <= self.view.0 {
             return (self.view.0 - width) / 2.0;
         }
@@ -809,473 +1069,40 @@ impl Reading {
 
     fn set_left(&mut self, left: f64) {
         let width = self.width();
-        if width > self.view.0 {
+        if self.magnified != 1.0 {
+            self.middle = (self.view.0 / 2.0 - left) / width;
+        } else if width > self.view.0 {
             let left = left.clamp(-self.furthest().0, 0.0);
             self.middle = (self.view.0 / 2.0 - left) / width;
         }
     }
 
     /// The distance from the top of the content to a place in it.
-    fn start_of(&self, position: Position) -> f64 {
+    pub(super) fn start_of(&self, position: Position) -> f64 {
         let page = position.page.min(self.page_count() - 1);
-        let start = match self.mode {
-            Mode::Page => 0.0,
-            Mode::Strip => self.spans[page].0,
-        };
-        start + position.offset * self.page_size(page).1
+        match self.mode {
+            Mode::Page => position.offset * self.length(),
+            Mode::Strip => self.spans[page].0 + position.offset * self.page_size(page).1,
+        }
     }
 
     /// The place at this distance from the top. The space under a page belongs
     /// to it, so an offset can be over 1.
-    fn locate(&self, distance: f64) -> Position {
-        let (page, start) = match self.mode {
-            Mode::Page => (self.position.page, 0.0),
-            Mode::Strip => {
-                let after = self.spans.partition_point(|(start, _)| *start <= distance);
-                let page = after.saturating_sub(1);
-                (page, self.spans[page].0)
-            }
-        };
+    pub(super) fn locate(&self, distance: f64) -> Position {
+        if self.mode == Mode::Page {
+            return Position {
+                page: self.leaf().first,
+                offset: distance / self.length(),
+            };
+        }
+        let after = self.spans.partition_point(|(start, _)| *start <= distance);
+        let page = after.saturating_sub(1);
         Position {
             page,
-            offset: (distance - start) / self.page_size(page).1,
+            offset: (distance - self.spans[page].0) / self.page_size(page).1,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VIEW: (f32, f32) = (1_000.0, 800.0);
-
-    fn size(width: u32, height: u32) -> Option<PageSize> {
-        Some(PageSize { width, height })
-    }
-
-    /// In this window, a strip of pages 400 wide has a column of 600.
-    fn reading(mode: Mode, sizes: &[(u32, u32)]) -> Reading {
-        let mut reading = Reading::new(
-            sizes.len(),
-            mode,
-            Direction::LeftToRight,
-            Position::default(),
-        );
-        reading.set_view(VIEW.0, VIEW.1, 1.0);
-        reading.set_sizes(
-            sizes
-                .iter()
-                .enumerate()
-                .map(|(page, (width, height))| (page, size(*width, *height))),
-        );
-        reading
-    }
-
-    fn at(page: usize, offset: f64) -> Position {
-        Position { page, offset }
-    }
-
-    fn placed(page: usize, x: f32, y: f32, width: f32, height: f32) -> Placed {
-        Placed {
-            page,
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    fn close(left: Position, right: Position) {
-        assert_eq!(left.page, right.page);
-        assert!(
-            (left.offset - right.offset).abs() < 1e-3,
-            "{left:?} {right:?}"
-        );
-    }
-
-    #[test]
-    fn a_strip_joins_its_pages() {
-        let strip = reading(
-            Mode::Strip,
-            &[(400, 200), (800, 400), (100, 50), (400, 4_000), (400, 10)],
-        );
-        assert_eq!(
-            strip.visible(),
-            [
-                placed(0, 200.0, 0.0, 600.0, 300.0),
-                placed(1, 200.0, 300.0, 600.0, 300.0),
-                placed(2, 425.0, 600.0, 150.0, 75.0),
-                placed(3, 200.0, 675.0, 600.0, 6_000.0),
-            ],
-            "the notice on the third page is not stretched"
-        );
-    }
-
-    /// The hairlines seen in other readers come from edges between two pixels.
-    #[test]
-    fn joined_pages_share_a_whole_pixel_at_every_width_and_scale() {
-        let sizes: Vec<_> = (0..40).map(|page| (400, 151 + page * 7)).collect();
-        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
-            let mut strip = reading(Mode::Strip, &sizes);
-            for width in (300..1_500).step_by(41) {
-                strip.set_view(width as f32, 555.0, scale);
-                strip.go_to(Position::default());
-                while strip.scroll_by(123.4) {
-                    let pages = strip.visible();
-                    for page in &pages {
-                        for edge in [page.x, page.y, page.width, page.height] {
-                            let pixels = edge * scale;
-                            assert!((pixels - pixels.round()).abs() < 0.01, "{page:?}");
-                        }
-                    }
-                    for pair in pages.windows(2) {
-                        let edge = (pair[0].y + pair[0].height - pair[1].y) * scale;
-                        assert!(edge.abs() < 0.01, "a line of {edge} px at {width}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// A page that changed height by a pixel while moving would shimmer.
-    #[test]
-    fn a_page_keeps_its_size_while_the_strip_moves() {
-        let mut strip = reading(Mode::Strip, &[(400, 333); 10]);
-        strip.set_view(777.0, 500.0, 1.25);
-        let heights: Vec<f32> = (0..200)
-            .filter_map(|_| {
-                strip.scroll_by(1.3);
-                let page = strip.visible().into_iter().find(|placed| placed.page == 1);
-                page.map(|page| page.height)
-            })
-            .collect();
-        assert!(heights.windows(2).all(|pair| pair[0] == pair[1]));
-    }
-
-    #[test]
-    fn a_size_that_arrives_late_does_not_move_the_page_being_read() {
-        let mut strip = Reading::new(100, Mode::Strip, Direction::LeftToRight, at(50, 0.25));
-        strip.set_view(VIEW.0, VIEW.1, 1.0);
-        strip.set_sizes([(50, size(400, 600))]);
-        let before = strip.visible()[0];
-
-        strip.set_sizes((0..50).map(|page| (page, size(400, 6_000))));
-        strip.set_sizes([(51, size(400, 100)), (99, None)]);
-
-        assert_eq!(strip.visible()[0], before);
-        assert_eq!(strip.position(), at(50, 0.25));
-    }
-
-    #[test]
-    fn the_place_survives_the_window_the_zoom_and_the_mode() {
-        let mut book = reading(Mode::Strip, &[(400, 2_000); 10]);
-        book.go_to(at(4, 0.5));
-        book.set_view(300.0, 500.0, 2.0);
-        book.set_fit(Fit::Width);
-        assert_eq!(book.position(), at(4, 0.5));
-        book.set_mode(Mode::Page);
-        book.set_mode(Mode::Strip);
-        assert_eq!(book.position(), at(4, 0.5));
-    }
-
-    #[test]
-    fn leaving_the_strip_opens_the_page_in_the_middle_of_the_window() {
-        let mut book = reading(Mode::Strip, &[(400, 600); 5]);
-        book.go_to(at(1, 0.9));
-        book.set_mode(Mode::Page);
-        assert_eq!(book.position(), at(2, 0.0));
-    }
-
-    #[test]
-    fn a_strip_has_a_comfortable_width_and_stays_in_the_window() {
-        let width = |view: f32, native: u32, fit| {
-            let mut strip = reading(Mode::Strip, &[(native, 1_000); 3]);
-            strip.set_view(view, 800.0, 1.0);
-            strip.set_fit(fit);
-            strip.visible()[0].width
-        };
-        assert_eq!(width(1_000.0, 800, Fit::Page), 680.0);
-        assert_eq!(width(3_840.0, 800, Fit::Page), 1_200.0, "not too blurred");
-        assert_eq!(width(600.0, 800, Fit::Page), 480.0);
-        assert_eq!(width(200.0, 800, Fit::Page), 200.0);
-        assert_eq!(width(3_840.0, 800, Fit::Width), 3_840.0);
-
-        let mut strip = reading(Mode::Strip, &[(800, 1_000); 3]);
-        strip.set_zoom(4.0, (0.0, 0.0));
-        assert_eq!(strip.visible()[0].width, 1_000.0);
-        assert!(strip.zoom() < 1.5, "so that one step back shows");
-    }
-
-    #[test]
-    fn the_zoom_keeps_the_point_under_the_pointer() {
-        for (mode, zooms) in [
-            (Mode::Strip, [0.5, 1.4, 0.9]),
-            (Mode::Page, [1.5, 3.0, 1.2]),
-        ] {
-            let mut book = reading(mode, &[(400, 600); 6]);
-            if mode == Mode::Page {
-                book.set_fit(Fit::Width);
-            }
-            book.scroll_by(2_500.0);
-            let point = |book: &Reading| {
-                let pages = book.visible();
-                let page = pages.iter().rfind(|page| page.y <= 400.0).unwrap();
-                (
-                    (500.0 - page.x) / page.width,
-                    (400.0 - page.y) / page.height,
-                )
-            };
-            let before = point(&book);
-            for zoom in zooms {
-                book.set_zoom(zoom, (500.0, 400.0));
-                let after = point(&book);
-                assert!((after.0 - before.0).abs() < 0.01, "{mode:?} {zoom}");
-                assert!((after.1 - before.1).abs() < 0.01, "{mode:?} {zoom}");
-            }
-        }
-    }
-
-    #[test]
-    fn each_mode_keeps_its_own_zoom() {
-        let mut book = reading(Mode::Strip, &[(400, 600); 3]);
-        book.set_zoom(0.5, (0.0, 0.0));
-        book.set_mode(Mode::Page);
-        assert_eq!(book.zoom(), 1.0);
-        book.set_zoom(3.0, (0.0, 0.0));
-        book.next_page();
-        assert_eq!(book.zoom(), 3.0, "from one page to the next");
-        book.set_mode(Mode::Strip);
-        assert_eq!(book.zoom(), 0.5);
-    }
-
-    #[test]
-    fn a_page_is_shown_whole_or_as_wide_as_the_window() {
-        let mut book = reading(Mode::Page, &[(800, 1_600), (1_600, 800)]);
-        assert_eq!(book.visible(), [placed(0, 300.0, 0.0, 400.0, 800.0)]);
-        book.set_fit(Fit::Width);
-        assert_eq!(book.visible(), [placed(0, 0.0, 0.0, 1_000.0, 2_000.0)]);
-        book.next_page();
-        assert_eq!(book.visible(), [placed(1, 0.0, 150.0, 1_000.0, 500.0)]);
-    }
-
-    #[test]
-    fn the_space_bar_goes_through_a_tall_page_and_back() {
-        let mut book = reading(Mode::Page, &[(1_000, 1_500), (1_000, 1_500)]);
-        book.set_fit(Fit::Width);
-
-        assert_eq!(book.advance(), Step::Moved);
-        assert_eq!(book.position().page, 0);
-        assert_eq!(book.advance(), Step::Moved);
-        assert_eq!(book.position(), at(1, 0.0));
-        assert_eq!(book.advance(), Step::Moved);
-        assert_eq!(book.progress(), 1.0);
-        assert_eq!(book.advance(), Step::End);
-
-        while book.position().page == 1 {
-            assert_eq!(book.back(), Step::Moved);
-        }
-        assert_eq!(book.visible()[0].y, -700.0, "the bottom of the page before");
-        assert_eq!(book.back(), Step::Moved);
-        assert_eq!(book.back(), Step::Start);
-        assert_eq!(book.position(), at(0, 0.0));
-    }
-
-    #[test]
-    fn a_zoomed_page_is_crossed_in_the_reading_direction() {
-        let mut book = reading(Mode::Page, &[(1_000, 800), (1_000, 800), (1_000, 800)]);
-        book.set_direction(Direction::RightToLeft);
-        book.set_zoom(2.0, (500.0, 400.0));
-        book.next_page();
-        let corner = |book: &Reading| (book.visible()[0].x, book.visible()[0].y);
-        assert_eq!(corner(&book), (-1_000.0, 0.0), "the top right one");
-
-        let mut corners = Vec::new();
-        while book.position().page == 1 {
-            book.advance();
-            corners.push(corner(&book));
-        }
-        assert_eq!(
-            corners,
-            [
-                (-120.0, 0.0),
-                (0.0, 0.0),
-                (-1_000.0, -704.0),
-                (-120.0, -704.0),
-                (0.0, -704.0),
-                (-1_000.0, -800.0),
-                (-120.0, -800.0),
-                (0.0, -800.0),
-                (-1_000.0, 0.0),
-            ]
-        );
-        book.previous_page();
-        assert_eq!(corner(&book), (0.0, -800.0), "where the reading stopped");
-    }
-
-    #[test]
-    fn a_step_down_a_strip_stops_where_a_drawing_starts_and_comes_back() {
-        let mut strip = reading(Mode::Strip, &[(400, 2_000); 3]);
-        // A page is 3 000 high: this space is from 600 to 660.
-        strip.set_gutters(0, &[(0.0, 0.01), (0.2, 0.22)]);
-        assert_eq!(strip.advance(), Step::Moved);
-        assert_eq!(strip.visible()[0].y, -652.0);
-        assert_eq!(strip.advance(), Step::Moved);
-        assert_eq!(strip.visible()[0].y, -1_356.0, "no space to stop at");
-
-        assert_eq!(strip.back(), Step::Moved);
-        assert_eq!(strip.visible()[0].y, -652.0);
-        assert_eq!(strip.back(), Step::Moved);
-        assert_eq!(strip.visible()[0].y, 0.0);
-        assert_eq!(strip.back(), Step::Start);
-
-        // After another move, back is a step of its own.
-        strip.advance();
-        strip.scroll_by(500.0);
-        strip.back();
-        assert_eq!(strip.visible()[0].y, -652.0);
-    }
-
-    /// Nothing can be skipped, even by a space higher than the window.
-    #[test]
-    fn a_step_never_goes_past_what_was_on_the_screen() {
-        let mut strip = reading(Mode::Strip, &[(400, 2_000); 3]);
-        strip.set_gutters(0, &[(0.1, 0.9)]);
-        strip.advance();
-        assert_eq!(strip.visible()[0].y, -800.0);
-    }
-
-    #[test]
-    fn the_arrows_follow_the_direction_of_the_book() {
-        let mut book = reading(Mode::Page, &[(800, 1_200); 3]);
-        assert_eq!(book.turn_left(), Step::Start);
-        assert_eq!(book.turn_right(), Step::Moved);
-        book.set_direction(Direction::RightToLeft);
-        assert_eq!(book.turn_left(), Step::Moved);
-        assert_eq!(book.position().page, 2);
-        assert_eq!(book.turn_left(), Step::End);
-        assert_eq!(book.turn_right(), Step::Moved);
-
-        book.set_mode(Mode::Strip);
-        let top = book.position();
-        book.turn_right();
-        assert_ne!(
-            book.position(),
-            top,
-            "a strip always goes down to the right"
-        );
-    }
-
-    #[test]
-    fn a_book_is_read_by_reading_it_and_not_by_opening_or_jumping() {
-        let end = at(1, 1.0);
-        let mut strip = Reading::new(2, Mode::Strip, Direction::LeftToRight, end);
-        strip.set_view(VIEW.0, VIEW.1, 1.0);
-        strip.scroll_by(10.0);
-        assert!(strip.progress() < 1.0, "a size to come can push the end");
-        strip.set_sizes([(0, size(400, 600)), (1, None)]);
-        assert!(!strip.is_finished(), "only opened there");
-        assert_eq!(strip.current_page(), 1);
-        strip.scroll_by(10.0);
-        assert_eq!(strip.progress(), 1.0);
-
-        let mut strip = reading(Mode::Strip, &[(400, 2_000); 4]);
-        strip.jump_to(at(3, 1.0));
-        assert!(strip.is_at_end() && !strip.is_finished());
-        strip.jump_to(at(0, 0.0));
-        while strip.scroll_by(5_000.0) {}
-        assert!(strip.is_finished(), "however fast");
-    }
-
-    #[test]
-    fn a_chapter_shorter_than_the_window_is_read_after_a_rest() {
-        let mut strip = reading(Mode::Strip, &[(400, 200)]);
-        assert_eq!(strip.visible()[0].y, 250.0, "in the middle");
-        assert!(strip.is_at_end() && !strip.is_finished());
-        strip.rest();
-        assert_eq!(strip.progress(), 1.0);
-        assert_eq!(strip.back(), Step::Start);
-        assert_eq!(strip.advance(), Step::End);
-    }
-
-    #[test]
-    fn a_jump_can_be_undone() {
-        let mut book = reading(Mode::Strip, &[(400, 600); 9]);
-        assert!(!book.return_back());
-        book.go_to(at(2, 0.5));
-        book.jump_to(at(8, 0.0));
-        book.jump_to(at(0, 0.0));
-        book.jump_to(at(0, 0.0));
-        assert_eq!(book.left_place(), Some(at(8, 0.0)));
-        assert!(book.return_back());
-        assert!(book.return_back());
-        assert_eq!(book.position(), at(2, 0.5));
-        assert!(!book.return_back());
-
-        for page in 0..200 {
-            book.jump_to(at(page % 9, 0.0));
-        }
-        assert_eq!(book.left_places.len(), JUMPS);
-    }
-
-    #[test]
-    fn the_line_leads_to_the_place_it_shows() {
-        for mode in [Mode::Strip, Mode::Page] {
-            let book = reading(mode, &[(400, 3_000), (400, 300), (400, 900)]);
-            for share in [0.0, 0.5, 1.0] {
-                let place = book.at_share(share);
-                assert!((book.share_of(place) - share).abs() < 1e-9, "{mode:?}");
-            }
-            assert_eq!(book.at_share(-3.0), at(0, 0.0));
-        }
-        let short = reading(Mode::Strip, &[(400, 100)]);
-        assert_eq!(short.at_share(1.0), at(0, 0.0));
-    }
-
-    #[test]
-    fn only_the_pages_near_the_window_are_wanted_and_the_visible_ones_first() {
-        let mut strip = reading(Mode::Strip, &[(600, 700); 1_000]);
-        // The column is 680 wide, so a page is 793 high.
-        strip.go_to(at(500, 0.5));
-        let wanted = strip.wanted();
-        let pages: Vec<usize> = wanted.iter().map(|wanted| wanted.page).collect();
-        assert_eq!(pages, [500, 501, 502, 503, 499]);
-        assert_eq!(wanted.iter().filter(|page| page.visible).count(), 2);
-        assert_eq!(strip.screens_left().round(), 494.0);
-
-        let mut book = reading(Mode::Page, &[(600, 700); 10]);
-        book.set_view(600.0, 700.0, 2.0);
-        let first = book.wanted()[0];
-        assert_eq!((first.width, first.height), (1_200, 1_400), "real pixels");
-        for (page, expected) in [(0, vec![0, 1, 2]), (5, vec![5, 6, 7, 4]), (9, vec![9, 8])] {
-            book.go_to(at(page, 0.0));
-            let pages: Vec<usize> = book.wanted().iter().map(|wanted| wanted.page).collect();
-            assert_eq!(pages, expected);
-        }
-    }
-
-    #[test]
-    fn a_saved_place_that_makes_no_sense_is_brought_back_in_the_book() {
-        let mut book = reading(Mode::Strip, &[(400, 700); 3]);
-        for (position, expected) in [
-            (at(99, 0.5), at(2, 0.5)),
-            (at(1, f64::NAN), at(1, 0.0)),
-            (at(1, -4.0), at(1, 0.0)),
-        ] {
-            book.go_to(position);
-            assert_eq!(book.position(), expected);
-        }
-        let empty = Reading::new(0, Mode::Page, Direction::LeftToRight, at(3, 0.0));
-        assert_eq!(empty.page_count(), 1);
-    }
-
-    /// Ten thousand very long pages: 180 million pixels.
-    #[test]
-    fn the_end_of_a_huge_strip_is_still_placed_to_the_pixel() {
-        let mut strip = reading(Mode::Strip, &[(400, 12_000); 10_000]);
-        strip.go_to(at(9_999, 0.5));
-        let before = strip.visible()[0].y;
-        strip.scroll_by(1.0);
-        assert_eq!(strip.visible()[0].y, before - 1.0);
-        close(strip.position(), at(9_999, 9_001.0 / 18_000.0));
-    }
-}
+mod tests;

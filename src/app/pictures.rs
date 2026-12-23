@@ -7,6 +7,8 @@
 //! The books in them are drawn here: a few shapes, in the colours of the
 //! approved drawing.
 
+mod strip;
+
 use super::tests::Bench;
 use super::*;
 use crate::archive::tests::Cbz;
@@ -359,6 +361,7 @@ fn pictures() {
     drop(bench);
 
     truth_pictures();
+    strip::strip_pictures();
 }
 
 fn empty_pictures() {
@@ -1052,7 +1055,12 @@ fn lost_pictures() {
     let mut place = Place::default();
     place.position.page = 6;
     let share = 0.8;
-    bench.app.send(Command::SavePlace { book, place, share });
+    bench.app.send(Command::SavePlace {
+        book,
+        place,
+        share,
+        is_read: false,
+    });
     bench.settle();
     bench.type_text("l");
     bench.app.reader = None;

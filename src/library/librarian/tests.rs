@@ -164,6 +164,7 @@ fn a_place_in_a_book_survives_a_restart_and_a_move_made_meanwhile() {
         book: id,
         place: at(3),
         share: 0.7,
+        is_read: false,
     });
 
     let folder = desk.books();
@@ -192,6 +193,7 @@ fn an_edited_book_keeps_its_place_and_shows_its_new_title() {
         book: id,
         place: at(2),
         share: 0.9,
+        is_read: false,
     });
 
     let mut book = Cbz::new().file(
@@ -221,6 +223,7 @@ fn files_that_come_and_go_are_noticed() {
         book: id,
         place: at(0),
         share: 0.5,
+        is_read: false,
     });
 
     desk.add("new/b/2.cbz", 1);
@@ -280,6 +283,7 @@ fn a_folder_taken_out_of_the_library_takes_its_books_but_not_the_places() {
         book: id,
         place: at(2),
         share: 0.5,
+        is_read: false,
     });
 
     desk.librarian.send(Command::SetFolders(vec![]));
@@ -300,6 +304,7 @@ fn a_file_outside_the_library_keeps_its_place_too() {
         book: book.id,
         place: at(4),
         share: 0.9,
+        is_read: false,
     });
     let moved = path.with_file_name("renamed.cbz");
     fs::rename(path, &moved).unwrap();
@@ -364,6 +369,7 @@ fn marking_as_read_can_be_undone() {
         book: id,
         place: at(2),
         share: 0.5,
+        is_read: false,
     });
     let progress = |library: &Library| library.series[0].books[0].progress;
     let before = progress(&desk.library(|library| progress(library).share == 0.5));
@@ -455,6 +461,7 @@ fn a_file_given_another_way_is_the_same_book() {
         book: id,
         place: at(3),
         share: 0.6,
+        is_read: false,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();
@@ -476,6 +483,7 @@ fn a_folder_reached_through_a_link_finds_the_places_of_its_books() {
         book,
         place: at(3),
         share: 0.6,
+        is_read: false,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();

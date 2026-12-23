@@ -86,4 +86,31 @@ pub const MIGRATIONS: &[&str] = &[
     -- The file is damaged, and only a part of its pages could be read.
     ALTER TABLE books ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- Two pages side by side, and the margins cut, for a series.
+    ALTER TABLE series ADD COLUMN pairs INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE series ADD COLUMN margins INTEGER NOT NULL DEFAULT 0;
+    -- The first page of this book goes with the second one.
+    ALTER TABLE books ADD COLUMN shifted INTEGER NOT NULL DEFAULT 0;
+
+    -- The pages that come back in the books of a series, once the reader said
+    -- whether to skip them.
+    CREATE TABLE repeats (
+        folder BLOB NOT NULL,
+        checksum INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        skipped INTEGER NOT NULL,
+        -- A small JPEG, to recognise it.
+        picture BLOB NOT NULL,
+        PRIMARY KEY (folder, checksum, size)
+    );
+    CREATE INDEX pages_by_contents ON pages (checksum, size);
+
+    -- The cover chosen for a series: a JPEG and the colour of the spines.
+    CREATE TABLE covers (
+        folder BLOB PRIMARY KEY,
+        picture BLOB NOT NULL,
+        colour INTEGER
+    );
+",
 ];

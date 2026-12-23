@@ -96,7 +96,8 @@ pub fn choice<'a, M: Clone + 'a>(
     message: M,
     shown: Shown,
 ) -> Element<'a, M> {
-    button(text(label.to_string()).size(typo.sz(12)).font(typo.regular))
+    let label = text(label.to_string()).size(typo.sz(12)).font(typo.regular);
+    button(label.wrapping(text::Wrapping::None))
         .on_press(message)
         .padding([6, 10])
         .style(move |_, status| quiet_style(status, selected, shown))

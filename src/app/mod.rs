@@ -443,10 +443,16 @@ impl App {
                 self.scale = scale;
                 self.arrange()
             }
-            window::Event::Unfocused => self.with_reader(|reader, desk| {
-                reader.save(desk);
-                Task::none()
-            }),
+            window::Event::Unfocused => {
+                let saved = self.with_reader(|reader, desk| {
+                    // The key can be let go in another window.
+                    reader.stop_running();
+                    reader.save(desk);
+                    Task::none()
+                });
+                self.keep_pace();
+                saved
+            }
             window::Event::CloseRequested => self.close(),
             window::Event::FileDropped(path) => {
                 if path.is_dir() {
@@ -462,6 +468,7 @@ impl App {
 
     /// Saves what is left to save, then ends the program.
     fn close(&mut self) -> Task<Message> {
+        self.keep_pace();
         let _ = self.with_reader(|reader, desk| {
             reader.save(desk);
             Task::none()
@@ -470,6 +477,16 @@ impl App {
             librarian.close();
         }
         iced::exit()
+    }
+
+    /// Keeps the speed of the scroll by itself, once it was changed.
+    fn keep_pace(&mut self) {
+        if let Some(reader) = &self.reader
+            && reader.pace() != self.prefs.seconds_per_screen
+        {
+            self.prefs.seconds_per_screen = reader.pace();
+            self.save_preferences();
+        }
     }
 
     /// Gives the shelves and the open book their place, after anything that
@@ -507,6 +524,10 @@ impl App {
             .reader
             .as_ref()
             .map_or(0.0, |reader| reader.whole_share(self.now));
+        if whole >= 1.0 {
+            // On a screen with a scale like 1.5, this is not a whole number.
+            return self.size.width;
+        }
         (beside + (self.size.width - beside) * whole).round()
     }
 
@@ -590,9 +611,10 @@ impl App {
                 {
                     self.sheet = None;
                 }
-                if let Some(reader) = &mut self.reader {
-                    reader.set_library(self.shelves.library());
-                }
+                let _ = self.with_reader(|reader, desk| {
+                    reader.set_library(desk);
+                    Task::none()
+                });
                 Task::batch([shelves, header, self.fill_beside(), self.go_on()])
             }
             LibraryEvent::Opened { book, choice } => {
@@ -622,6 +644,9 @@ impl App {
                     sheet.bookmarks.clone_from(&bookmarks);
                 }
                 self.with_reader(|reader, _| reader.set_bookmarks(book, bookmarks, added))
+            }
+            LibraryEvent::Repeats { book, repeats } => {
+                self.with_reader(|reader, _| reader.set_repeats(book, repeats))
             }
             LibraryEvent::Refreshed { new, gone } => {
                 let found = [("found_new", new), ("found_gone", gone)];
@@ -758,7 +783,9 @@ impl App {
             return self.arrange();
         };
         let choice = self.choice_of(book.id);
-        let (reader, task) = Reader::open(book, choice, None, self.now);
+        self.keep_pace();
+        let (mut reader, task) = Reader::open(book, choice, None, self.now);
+        reader.set_pace(self.prefs.seconds_per_screen);
         self.reader = Some(reader);
         Task::batch([self.arrange(), task.map(Message::Reading)])
     }
@@ -803,7 +830,9 @@ impl App {
                 reader.save(desk);
                 Task::none()
             });
+            self.keep_pace();
             let (mut reader, task) = Reader::open(book, choice, at, self.now);
+            reader.set_pace(self.prefs.seconds_per_screen);
             if is_secret {
                 reader.leave_no_trace();
             }
@@ -875,11 +904,12 @@ impl App {
             reading::Message::Do(Action::Close) => return self.close_book(),
             reading::Message::Do(Action::Fullscreen) => return self.toggle_fullscreen(),
             // The button of the offer at the end says so.
-            reading::Message::Do(Action::Chapter(true) | Action::Step(true))
-                if self
-                    .reader
-                    .as_ref()
-                    .is_some_and(|reader| reader.is_over(self.library())) =>
+            reading::Message::Do(action) | reading::Message::Key(action)
+                if matches!(action, Action::Chapter(true) | Action::Step(true))
+                    && self
+                        .reader
+                        .as_ref()
+                        .is_some_and(|reader| reader.is_over(self.library())) =>
             {
                 return self.close_book();
             }
@@ -930,7 +960,12 @@ impl App {
         if let Some(volume) = self.shelves.volume_at(&spot) {
             return self.shelves.open_volume(volume).map(Message::Shelves);
         }
-        self.sheet = Some(Sheet::new(spot.book));
+        let series = self.library().find(spot.book).map(|(series, _)| series);
+        let sheet = Sheet::new(spot.book);
+        self.sheet = Some(match series {
+            Some(series) => sheet.with_pictures(series),
+            None => sheet,
+        });
         self.send(Command::ListBookmarks(spot.book));
         let focus = self.shelves.set_focus(Some(spot));
         self.shelves.hide_card();
@@ -997,6 +1032,18 @@ impl App {
                     ));
                 }
             }
+            SheetAction::ShowAgain(page) => {
+                self.send(Command::DecideRepeat {
+                    folder,
+                    page,
+                    skips: false,
+                });
+                self.say(t("sheet_shown_again").to_string(), false);
+            }
+            SheetAction::OwnCovers => {
+                self.send(Command::ForgetCover(folder));
+                self.say(t("cover_forgotten").to_string(), false);
+            }
             SheetAction::WholeSeries => {
                 return self.shelves.open_series(Some(folder)).map(Message::Shelves);
             }
@@ -1045,6 +1092,9 @@ impl App {
                     ..
                 },
             ) => Some(Message::Key(event)),
+            Event::Keyboard(event @ keyboard::Event::KeyReleased { .. }) => {
+                Some(Message::Key(event))
+            }
             Event::Keyboard(event @ keyboard::Event::KeyPressed { .. })
                 if status == event::Status::Ignored =>
             {

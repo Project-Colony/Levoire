@@ -3,10 +3,13 @@
 use crate::i18n::{t, t_with};
 use fast_image_resize::{ResizeOptions, Resizer};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+    DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, RgbImage, RgbaImage,
+};
 use std::io::Cursor;
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The most pixels in a page. A3 scanned at 600 dpi is 70 million, a whole
 /// manhwa chapter in one picture around 80 million.
@@ -18,11 +21,6 @@ const MAX_SIDE: u32 = 100_000;
 const MAX_DECODED: u64 = 400_000_000;
 /// Above this, only one page is decoded at a time in the whole program.
 const LARGE: u64 = 100_000_000;
-/// The most pixels kept once reduced, which is 160 MB.
-/// shortcut: a page above this is shown a little less sharp than the screen
-/// allows. Cut such pages into bands if single-picture chapters are common.
-const MAX_SHOWN: f64 = 40_000_000.0;
-
 static ONE_LARGE_PAGE: Mutex<()> = Mutex::new(());
 
 /// Why a page cannot be shown.
@@ -69,14 +67,76 @@ pub fn size(bytes: &[u8]) -> Result<PageSize, PageError> {
     })
 }
 
+/// A decoded page, or some of its rows, at the size it is shown.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// The size of the whole page.
+    pub width: u32,
+    pub height: u32,
+    /// The rows that `pixels` has.
+    pub rows: Range<u32>,
+    pub pixels: RgbaImage,
+    pub bands: Vec<Band>,
+    pub margins: Margins,
+}
+
 /// Decodes a page and reduces it to `width` pixels. A page already narrower
 /// keeps its size: enlarging it here would only cost memory.
+pub fn decode(bytes: &[u8], width: u32) -> Result<RgbaImage, PageError> {
+    guarded(|| {
+        let (page, _alone) = decoded(bytes)?;
+        let (width, height) = shown_size(&page, width.min(page.width()), None);
+        resized(&page, (width, height), 0..height)
+    })
+}
+
+/// Decodes a page to show it `width` pixels wide, more or less than it has, with
+/// what its drawing tells.
 ///
 /// `height` is the one the page has on the screen, which can be a pixel off
 /// the exact proportion. A picture of that very size needs no resampling to be
 /// drawn, which would blur small letters.
-pub fn decode(bytes: &[u8], width: u32, height: Option<u32>) -> Result<RgbaImage, PageError> {
-    guarded(|| decode_now(bytes, width, height))
+///
+/// `rows` chooses the rows to keep from the height of the whole page. They are
+/// the same, to the pixel, as those of the page reduced at once.
+pub fn show(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    rows: impl FnOnce(u32) -> Range<u32>,
+) -> Result<Shown, PageError> {
+    guarded(|| {
+        let (page, _alone) = decoded(bytes)?;
+        let (width, height) = shown_size(&page, width, Some(height));
+        let wanted = rows(height);
+        let end = wanted.end.clamp(1, height);
+        let rows = wanted.start.min(end - 1)..end;
+        Ok(Shown {
+            width,
+            height,
+            pixels: resized(&page, (width, height), rows.clone())?,
+            rows,
+            bands: empty_bands(&page),
+            margins: margins(&page),
+        })
+    })
+}
+
+/// The first and the last row of a page, in greys, to tell whether a drawing
+/// goes on from a page to the next.
+pub fn edges(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), PageError> {
+    guarded(|| {
+        let (page, _alone) = decoded(bytes)?;
+        let grey = |row: u32| {
+            let row = page.crop_imm(0, row, page.width(), 1).into_rgb8();
+            let greys = row.pixels().map(|pixel| {
+                let [red, green, blue] = pixel.0.map(u32::from);
+                ((3 * red + 6 * green + blue) / 10) as u8
+            });
+            greys.collect()
+        };
+        Ok((grey(0), grey(page.height() - 1)))
+    })
 }
 
 /// A decoder that panics on a hostile file only loses that page.
@@ -84,39 +144,55 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, PageError>) -> Result<T, PageErro
     panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(PageError::Damaged))
 }
 
-fn decode_now(bytes: &[u8], width: u32, height: Option<u32>) -> Result<RgbaImage, PageError> {
-    let (decoder, orientation, size) = decoder(bytes)?;
-
-    let _alone = (decoder.total_bytes() > LARGE).then(|| {
+/// The pixels of a page the way they are shown, in 8-bit greys or colours. The
+/// second value keeps the other large pages waiting.
+fn decoded(bytes: &[u8]) -> Result<(DynamicImage, Option<MutexGuard<'static, ()>>), PageError> {
+    let (decoder, orientation, _) = decoder(bytes)?;
+    let alone = (decoder.total_bytes() > LARGE).then(|| {
         ONE_LARGE_PAGE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     });
-    let page = DynamicImage::from_decoder(decoder).map_err(page_error)?;
-
-    let mut shown = shown_size(size, width);
-    if let Some(height) = height
-        && shown.width < size.width
-        && shown.height.abs_diff(height) == 1
-    {
-        shown.height = height;
-    }
-    let target = if is_quarter_turn(orientation) {
-        turned(shown)
-    } else {
-        shown
-    };
-    let mut page = if (target.width, target.height) == (page.width(), page.height()) {
-        page
-    } else {
-        let mut reduced = DynamicImage::new(target.width, target.height, page.color());
-        Resizer::new()
-            .resize(&page, &mut reduced, &ResizeOptions::default())
-            .map_err(|_| PageError::Unsupported)?;
-        reduced
-    };
+    let mut page = DynamicImage::from_decoder(decoder).map_err(page_error)?;
     page.apply_orientation(orientation);
-    Ok(on_white(page))
+    let page = match page {
+        page @ (DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_)) => page,
+        page if page.color().has_alpha() => on_white(&page.into_rgba8()).into(),
+        page if page.color().has_color() => page.into_rgb8().into(),
+        page => page.into_luma8().into(),
+    };
+    Ok((page, alone))
+}
+
+/// How many rows of the page the filter looks at on each side of one.
+const FILTER: f64 = 3.0;
+
+/// Some rows of a page resized to `width` by `height`.
+fn resized(
+    page: &DynamicImage,
+    (width, height): (u32, u32),
+    rows: Range<u32>,
+) -> Result<RgbaImage, PageError> {
+    let kept = rows.end - rows.start;
+    if (width, height) == (page.width(), page.height()) {
+        return Ok(page.crop_imm(0, rows.start, width, kept).into_rgba8());
+    }
+    let step = f64::from(page.height()) / f64::from(height);
+    let around = (FILTER / step.min(1.0)).ceil() as u32 + 1;
+    let start = rows.start.saturating_sub(around);
+    let end = (rows.end + around).min(height);
+    let from = f64::from(start) * step;
+    let length = (f64::from(end - start) * step).min(f64::from(page.height()) - from);
+    let options = ResizeOptions::new().crop(0.0, from, f64::from(page.width()), length);
+    let mut small = DynamicImage::new(width, end - start, page.color());
+    Resizer::new()
+        .resize(page, &mut small, &options)
+        .map_err(|_| PageError::Unsupported)?;
+    if start == rows.start && end == rows.end {
+        return Ok(small.into_rgba8());
+    }
+    let above = rows.start - start;
+    Ok(small.crop_imm(0, above, width, kept).into_rgba8())
 }
 
 fn decoder(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, Orientation, PageSize), PageError> {
@@ -175,79 +251,217 @@ fn turned(size: PageSize) -> PageSize {
     }
 }
 
-fn shown_size(size: PageSize, width: u32) -> PageSize {
-    let (full_width, full_height) = (f64::from(size.width), f64::from(size.height));
-    let wanted = f64::from(width.max(1)) / full_width;
-    let largest = (MAX_SHOWN / (full_width * full_height)).sqrt();
-    let scale = wanted.min(largest);
-    if scale >= 1.0 {
-        return size;
+/// The size of a page resized to `width`. `height` is the one it has on the
+/// screen.
+fn shown_size(page: &DynamicImage, width: u32, height: Option<u32>) -> (u32, u32) {
+    let full = (page.width(), page.height());
+    if width == full.0 {
+        return full;
     }
-    let reduced = |side: f64| ((side * scale).round() as u32).max(1);
-    PageSize {
-        width: reduced(full_width),
-        height: reduced(full_height),
-    }
+    let width = width.max(1);
+    let exact = f64::from(full.1) * f64::from(width) / f64::from(full.0);
+    let exact = (exact.round() as u32).max(1);
+    let height = height.filter(|height| height.abs_diff(exact) == 1);
+    (width, height.unwrap_or(exact).max(1))
 }
 
 /// Line art saved without a background would vanish on a dark one, so the
 /// transparent parts of a page become paper.
-fn on_white(page: DynamicImage) -> RgbaImage {
-    let transparent = page.color().has_alpha();
-    let mut page = page.into_rgba8();
-    if transparent {
-        for pixel in page.pixels_mut() {
-            let [red, green, blue, alpha] = pixel.0;
-            let blend = |channel: u8| {
-                let (channel, alpha) = (u32::from(channel), u32::from(alpha));
-                ((channel * alpha + 255 * (255 - alpha) + 127) / 255) as u8
-            };
-            pixel.0 = [blend(red), blend(green), blend(blue), 255];
-        }
+fn on_white(page: &RgbaImage) -> RgbImage {
+    let mut opaque = RgbImage::new(page.width(), page.height());
+    for (pixel, seen) in opaque.pixels_mut().zip(page.pixels()) {
+        let [red, green, blue, alpha] = seen.0;
+        let blend = |channel: u8| {
+            let (channel, alpha) = (u32::from(channel), u32::from(alpha));
+            ((channel * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+        };
+        pixel.0 = [blend(red), blend(green), blend(blue)];
     }
-    page
+    opaque
 }
 
 /// How different the pixels of an empty row can be: the noise of a JPEG.
 const NOISE: u8 = 14;
+/// The thinnest space between two drawings, in pixels of the file. One that
+/// touches the edge of a page can be thinner: the next page can have the rest.
+pub const THINNEST_BAND: u32 = 12;
 
-/// Whether a row has a single colour. One pixel in four is enough: a line of
-/// a drawing that crosses a row is wider than that once it touches it.
-fn is_empty_row(row: &[u8]) -> bool {
-    let mut least = [u8::MAX; 3];
-    let mut most = [u8::MIN; 3];
-    for pixel in row.as_chunks::<4>().0.iter().step_by(4) {
-        for channel in 0..3 {
-            least[channel] = least[channel].min(pixel[channel]);
-            most[channel] = most[channel].max(pixel[channel]);
-        }
-    }
-    (0..3).all(|channel| most[channel].saturating_sub(least[channel]) <= NOISE)
+/// An empty band that crosses a page from side to side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Band {
+    /// Where it starts and ends, as shares of the height of the page.
+    pub start: f32,
+    pub end: f32,
+    /// How many rows it has in the file.
+    pub rows: u32,
+    pub colour: [u8; 3],
 }
 
-/// The empty bands that cross a page from side to side, as the rows where each
-/// starts and ends. `thinnest` leaves out the space between two lines of text.
-pub fn empty_bands(page: &RgbaImage, thinnest: u32) -> Vec<(u32, u32)> {
-    let row_bytes = page.width() as usize * 4;
-    if row_bytes == 0 {
-        return Vec::new();
-    }
-    let mut bands = Vec::new();
-    let mut start = None;
-    let rows = page.as_raw().chunks_exact(row_bytes).map(is_empty_row);
-    for (row, empty) in (0..).zip(rows.chain([false])) {
-        match (empty, start) {
-            (true, None) => start = Some(row),
-            (false, Some(first)) => {
-                if row - first >= thinnest {
-                    bands.push((first, row));
-                }
-                start = None;
-            }
-            _ => {}
+/// The empty borders of a page, as shares of its width and of its height.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Margins {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// The colours met in a part of a page.
+#[derive(Clone, Copy)]
+struct Colours {
+    least: [u8; 3],
+    most: [u8; 3],
+}
+
+impl Colours {
+    const NONE: Self = Self {
+        least: [u8::MAX; 3],
+        most: [u8::MIN; 3],
+    };
+
+    fn add(&mut self, pixel: &[u8]) {
+        for channel in 0..3 {
+            // A page in greys has one channel.
+            let value = pixel[channel.min(pixel.len() - 1)];
+            self.least[channel] = self.least[channel].min(value);
+            self.most[channel] = self.most[channel].max(value);
         }
     }
+
+    /// The colour, when there is only one.
+    fn single(&self) -> Option<[u8; 3]> {
+        let is_single =
+            (0..3).all(|channel| self.most[channel].saturating_sub(self.least[channel]) <= NOISE);
+        is_single.then(|| [0, 1, 2].map(|channel| self.least[channel].midpoint(self.most[channel])))
+    }
+}
+
+pub fn is_near(left: [u8; 3], right: [u8; 3]) -> bool {
+    (0..3).all(|channel| left[channel].abs_diff(right[channel]) <= NOISE)
+}
+
+/// The pixels of a page of [`decoded`], with the length of a row and of a pixel
+/// in bytes.
+fn pixels(page: &DynamicImage) -> (&[u8], usize, usize) {
+    let pixel = usize::from(page.color().bytes_per_pixel());
+    (page.as_bytes(), page.width() as usize * pixel, pixel)
+}
+
+/// The colour of a row that has a single one. One pixel in four is enough: a line
+/// of a drawing that crosses a row is wider than that once it touches it.
+fn colour_of_row(row: &[u8], pixel: usize) -> Option<[u8; 3]> {
+    let mut colours = Colours::NONE;
+    for seen in row.chunks_exact(pixel).step_by(4) {
+        colours.add(seen);
+    }
+    colours.single()
+}
+
+/// The empty bands that cross a page.
+fn empty_bands(page: &DynamicImage) -> Vec<Band> {
+    let (bytes, row, pixel) = pixels(page);
+    let height = page.height();
+    let mut bands = Vec::new();
+    // The first row of the band, and its colour.
+    let mut open: Option<(u32, [u8; 3])> = None;
+    let colours = bytes.chunks_exact(row).map(|row| colour_of_row(row, pixel));
+    for (number, colour) in (0..).zip(colours.chain([None])) {
+        if let (Some((_, band)), Some(colour)) = (open, colour)
+            && is_near(band, colour)
+        {
+            continue;
+        }
+        if let Some((start, colour)) = open.take() {
+            let rows = number - start;
+            if rows >= THINNEST_BAND || start == 0 || number == height {
+                let share = |row: u32| row as f32 / height as f32;
+                bands.push(Band {
+                    start: share(start),
+                    end: share(number),
+                    rows,
+                    colour,
+                });
+            }
+        }
+        open = colour.map(|colour| (number, colour));
+    }
     bands
+}
+
+/// How many rows of one colour a page starts with.
+pub fn empty_start(page: &RgbaImage) -> u32 {
+    let mut first = None;
+    let mut rows = page.as_raw().chunks_exact(page.width().max(1) as usize * 4);
+    let is_drawn = |row: &[u8]| {
+        let colour = colour_of_row(row, 4);
+        colour.is_none_or(|colour| !is_near(colour, *first.get_or_insert(colour)))
+    };
+    let start = rows.position(is_drawn);
+    start.map_or(page.height(), |row| row as u32)
+}
+
+/// The most that is cut on each side.
+const WIDEST_MARGIN: f32 = 0.15;
+/// A page that would lose more than this is left whole: it is a drawing alone on
+/// a large sheet.
+const MOST_CUT: f32 = 0.5;
+/// What is left of the paper around the drawing.
+const LEFT_OF_MARGIN: f32 = 0.01;
+
+/// The borders of one colour around a page.
+fn margins(page: &DynamicImage) -> Margins {
+    let (bytes, row, pixel) = pixels(page);
+    let (width, height) = (page.width() as usize, page.height() as usize);
+    let most = |length: usize| (length as f32 * WIDEST_MARGIN) as usize;
+    let count = |colours: &mut dyn Iterator<Item = Option<[u8; 3]>>| {
+        let mut first = None;
+        colours
+            .take_while(|colour| {
+                colour.is_some_and(|colour| is_near(colour, *first.get_or_insert(colour)))
+            })
+            .count()
+    };
+    let row_colour = |number: usize| colour_of_row(&bytes[number * row..][..row], pixel);
+    let top = count(&mut (0..most(height)).map(row_colour));
+    let bottom = count(&mut (0..most(height)).map(|number| row_colour(height - 1 - number)));
+    let column_colour = |number: usize| {
+        let mut colours = Colours::NONE;
+        for line in (top..height - bottom).step_by(4) {
+            colours.add(&bytes[line * row + number * pixel..][..pixel]);
+        }
+        colours.single()
+    };
+    let left = count(&mut (0..most(width)).map(column_colour));
+    let right = count(&mut (0..most(width)).map(|number| column_colour(width - 1 - number)));
+
+    let share = |count: usize, length: usize| count as f32 / length as f32;
+    let cut = Margins {
+        left: share(left, width),
+        top: share(top, height),
+        right: share(right, width),
+        bottom: share(bottom, height),
+    };
+    if cut.width() * cut.height() < MOST_CUT {
+        return Margins::default();
+    }
+    let less = |share: f32| (share - LEFT_OF_MARGIN).max(0.0);
+    Margins {
+        left: less(cut.left),
+        top: less(cut.top),
+        right: less(cut.right),
+        bottom: less(cut.bottom),
+    }
+}
+
+impl Margins {
+    /// The share of the width of the page that is left without them.
+    pub fn width(&self) -> f32 {
+        1.0 - self.left - self.right
+    }
+
+    pub fn height(&self) -> f32 {
+        1.0 - self.top - self.bottom
+    }
 }
 
 fn page_error(error: ImageError) -> PageError {
@@ -312,12 +526,14 @@ pub mod tests {
             };
             assert_eq!(size(&bytes), Ok(full), "{format:?}");
 
-            let reduced = decode(&bytes, 40, None).unwrap();
+            let reduced = decode(&bytes, 40).unwrap();
             assert_eq!(reduced.dimensions(), (40, 60), "{format:?}");
             let Rgba([red, _, blue, alpha]) = *reduced.get_pixel(5, 30);
             assert!(red > 150 && blue < 80 && alpha == 255, "{format:?}");
 
-            assert_eq!(decode(&bytes, 500, None).unwrap().dimensions(), (80, 120));
+            assert_eq!(decode(&bytes, 500).unwrap().dimensions(), (80, 120));
+            let larger = show(&bytes, 200, 300, |height| 0..height).unwrap();
+            assert_eq!(larger.pixels.dimensions(), (200, 300));
         }
     }
 
@@ -331,7 +547,7 @@ pub mod tests {
         ] {
             let bytes = announced(width, height);
             assert_eq!(size(&bytes), Err(PageError::TooLarge), "{width}x{height}");
-            assert_eq!(decode(&bytes, 800, None), Err(PageError::TooLarge));
+            assert_eq!(decode(&bytes, 800), Err(PageError::TooLarge));
         }
         assert!(size(&announced(800, 100_000)).is_ok(), "a whole chapter");
         assert_eq!(size(&announced(0, 10)), Err(PageError::Damaged));
@@ -342,47 +558,152 @@ pub mod tests {
         for format in [ImageFormat::Png, ImageFormat::WebP, ImageFormat::Gif] {
             let bytes = page(80, 120, format);
             let cut = &bytes[..bytes.len() * 2 / 3];
-            assert_eq!(decode(cut, 80, None), Err(PageError::Damaged), "{format:?}");
+            assert_eq!(decode(cut, 80), Err(PageError::Damaged), "{format:?}");
         }
         for bytes in [&b""[..], b"not an image", b"\xff\xd8\xff\xe0cut"] {
-            assert_eq!(decode(bytes, 80, None), Err(PageError::Damaged));
+            assert_eq!(decode(bytes, 80), Err(PageError::Damaged));
         }
         assert_eq!(
-            decode(b"BM\0\0\0\0\0\0\0\0", 80, None),
+            decode(b"BM\0\0\0\0\0\0\0\0", 80),
             Err(PageError::Unsupported)
         );
+    }
+
+    fn whole(bytes: &[u8], width: u32, height: u32) -> Shown {
+        show(bytes, width, height, |height| 0..height).unwrap()
     }
 
     #[test]
     fn a_page_gets_the_very_height_it_has_on_the_screen() {
         let bytes = page(80, 121, ImageFormat::Png);
-        let height = |asked| decode(&bytes, 40, Some(asked)).unwrap().height();
-        assert_eq!(decode(&bytes, 40, None).unwrap().height(), 61);
-        assert_eq!(height(60), 60);
-        assert_eq!(height(61), 61);
-        assert_eq!(height(90), 61, "a guess made before the size was known");
-        assert_eq!(decode(&bytes, 80, Some(120)).unwrap().height(), 121);
+        assert_eq!(decode(&bytes, 40).unwrap().height(), 61);
+        assert_eq!(whole(&bytes, 40, 60).height, 60);
+        assert_eq!(whole(&bytes, 40, 61).height, 61);
+        let guess = whole(&bytes, 40, 90).height;
+        assert_eq!(guess, 61, "a guess made before the size was known");
+        assert_eq!(whole(&bytes, 80, 120).height, 121);
+    }
+
+    /// Something in every pixel, as in a scan.
+    fn drawing(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let wave = |by: u32| (((x * by) ^ (y * 7)) % 251) as u8;
+            Rgb([wave(3), wave(5), wave(11)])
+        })
+    }
+
+    /// The pieces of a very long page are reduced at different moments. A line
+    /// between two of them would show.
+    #[test]
+    fn some_rows_of_a_page_are_those_of_the_whole_page() {
+        let bytes = encode(drawing(90, 900).into(), ImageFormat::Png);
+        for width in [31, 64, 89, 90, 130, 311] {
+            let page = whole(&bytes, width, 0);
+            for (start, end) in [(0, 40), (33, 90), (100, 300), (290, 9_000)] {
+                let part = show(&bytes, width, 0, |_| start..end).unwrap();
+                assert_eq!((part.width, part.height), (page.width, page.height));
+                for (x, y, seen) in part.pixels.enumerate_pixels() {
+                    let expected = page.pixels.get_pixel(x, part.rows.start + y);
+                    for channel in 0..4 {
+                        let apart = seen.0[channel].abs_diff(expected.0[channel]);
+                        assert!(apart <= 1, "{width}: {x} {y}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn the_empty_bands_of_a_page_are_found() {
-        let mut page = RgbaImage::from_pixel(40, 100, Rgba([250, 250, 250, 255]));
+        let mut page = RgbImage::from_pixel(40, 100, Rgb([250; 3]));
         for (x, y) in [(3, 20), (20, 50), (35, 55), (8, 58)] {
             for near in 0..4 {
-                page.put_pixel(x + near, y, Rgba([0, 0, 0, 255]));
+                page.put_pixel(x + near, y, Rgb([0; 3]));
             }
         }
-        page.put_pixel(4, 80, Rgba([245, 252, 240, 255]));
-        assert_eq!(empty_bands(&page, 10), [(0, 20), (21, 50), (59, 100)]);
-        assert!(empty_bands(&page, 200).is_empty());
-        assert!(empty_bands(&RgbaImage::new(0, 0), 1).is_empty());
+        page.put_pixel(4, 80, Rgb([245, 252, 240]));
+        let rows = |page: &RgbImage| -> Vec<(u32, u32)> {
+            let bands = empty_bands(&page.clone().into());
+            let row = |share: f32| (share * page.height() as f32).round() as u32;
+            let bands = bands.iter();
+            bands.map(|band| (row(band.start), row(band.end))).collect()
+        };
+        assert_eq!(rows(&page), [(0, 20), (21, 50), (59, 100)]);
+
+        // At the edges, the next page can have the rest of a thin one.
+        let mut thin = drawing(40, 100);
+        for (row, x) in [0, 1, 2, 50, 51, 99].into_iter().flat_map(|row| {
+            let row_of = move |x| (row, x);
+            (0..40).map(row_of)
+        }) {
+            thin.put_pixel(x, row, Rgb([9; 3]));
+        }
+        assert_eq!(rows(&thin), [(0, 3), (99, 100)]);
+
+        // White, then black: two bands.
+        let halves = RgbImage::from_fn(40, 100, |_, y| Rgb([if y < 40 { 255 } else { 0 }; 3]));
+        let bands = empty_bands(&halves.into());
+        assert_eq!((bands[0].rows, bands[1].rows), (40, 60));
+        assert_eq!((bands[0].colour, bands[1].colour), ([255; 3], [0; 3]));
+    }
+
+    /// Two drawings with a white space between them, saved as people do.
+    #[test]
+    fn the_noise_of_a_jpeg_does_not_hide_a_band() {
+        for quality in [60, 80, 95] {
+            let mut page = drawing(200, 600);
+            for y in 250..300 {
+                for x in 0..200 {
+                    page.put_pixel(x, y, Rgb([255; 3]));
+                }
+            }
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+                .encode_image(&page)
+                .unwrap();
+            let bands = whole(&bytes, 100, 300).bands;
+            assert_eq!(bands.len(), 1, "{quality}: {bands:?}");
+            // The blocks of 8 pixels at its edges have some of the drawing.
+            assert!((34..=50).contains(&bands[0].rows), "{quality}: {bands:?}");
+        }
+    }
+
+    #[test]
+    fn the_borders_of_a_page_are_measured_and_bounded() {
+        let framed = |left: u32, top: u32, right: u32, bottom: u32| {
+            let mut page = RgbImage::from_pixel(200, 300, Rgb([252; 3]));
+            for (x, y, seen) in drawing(200, 300).enumerate_pixels() {
+                if (left..200 - right).contains(&x) && (top..300 - bottom).contains(&y) {
+                    page.put_pixel(x, y, *seen);
+                }
+            }
+            margins(&page.into())
+        };
+        let cut = framed(20, 30, 10, 0);
+        let near = |share: f32, expected: f32| (share - expected).abs() < 0.001;
+        assert!(near(cut.left, 0.09) && near(cut.top, 0.09), "{cut:?}");
+        assert!(near(cut.right, 0.04) && near(cut.bottom, 0.0), "{cut:?}");
+        assert!(near(framed(90, 0, 0, 0).left, 0.14), "15 % at most");
+        assert_eq!(
+            framed(60, 90, 60, 90),
+            Margins::default(),
+            "a small drawing alone on a large page"
+        );
+        assert_eq!(framed(200, 0, 0, 0), Margins::default(), "an empty page");
+    }
+
+    #[test]
+    fn the_edges_of_a_page_are_its_first_and_last_rows() {
+        let shades = RgbImage::from_fn(9, 40, |_, y| Rgb([y as u8; 3]));
+        let (first, last) = edges(&encode(shades.into(), ImageFormat::Png)).unwrap();
+        assert_eq!((first, last), (vec![0; 9], vec![39; 9]));
     }
 
     #[test]
     fn transparent_line_art_gets_a_paper_background() {
         let mut page = GrayAlphaImage::from_pixel(4, 4, LumaA([0, 0]));
         page.put_pixel(1, 1, LumaA([0, 255]));
-        let shown = decode(&encode(page.into(), ImageFormat::Png), 4, None).unwrap();
+        let shown = decode(&encode(page.into(), ImageFormat::Png), 4).unwrap();
 
         assert_eq!(*shown.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
         assert_eq!(*shown.get_pixel(1, 1), Rgba([0, 0, 0, 255]));
@@ -402,19 +723,7 @@ pub mod tests {
             height: 80,
         };
         assert_eq!(size(&bytes), Ok(upright));
-        assert_eq!(decode(&bytes, 40, None).unwrap().dimensions(), (40, 80));
-        assert_eq!(decode(&bytes, 20, None).unwrap().dimensions(), (20, 40));
-    }
-
-    #[test]
-    fn a_very_long_page_stays_under_the_memory_limit() {
-        let size = PageSize {
-            width: 1_000,
-            height: 90_000,
-        };
-        let shown = shown_size(size, 1_000);
-        let pixels = u64::from(shown.width) * u64::from(shown.height);
-        assert!(pixels <= 40_100_000, "{shown:?}");
-        assert_eq!(shown_size(size, 300).width, 300);
+        assert_eq!(decode(&bytes, 40).unwrap().dimensions(), (40, 80));
+        assert_eq!(decode(&bytes, 20).unwrap().dimensions(), (20, 40));
     }
 }

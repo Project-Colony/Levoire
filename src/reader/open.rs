@@ -6,7 +6,6 @@ use crate::library::{KnownSizes, Place};
 use crate::picture::{self, PageError, PageSize};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc;
-use image::RgbaImage;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +17,7 @@ use std::time::Duration;
 const SAMPLED_PAGES: usize = 12;
 /// How many places where one page follows another are looked at when the shapes
 /// do not tell. Each means decoding two pages.
-const SAMPLED_SEAMS: usize = 4;
+const SAMPLED_SEAMS: usize = 6;
 /// Sizes are sent in groups: each one makes the window lay the pages out
 /// again. The first is small, to draw the first screen at once.
 const FIRST_GROUP: usize = 4;
@@ -153,7 +152,7 @@ pub fn page_sizes(
     receiver
 }
 
-fn page_size(archive: &Archive, page: usize) -> Result<PageSize, PageError> {
+pub(super) fn page_size(archive: &Archive, page: usize) -> Result<PageSize, PageError> {
     let size = archive
         .page_head(page)
         .and_then(|head| picture::size(&head));
@@ -167,7 +166,9 @@ fn page_size(archive: &Archive, page: usize) -> Result<PageSize, PageError> {
 /// Whether the pages are the pieces of a long strip. A manhwa is cut into
 /// pictures that are very long, or that have one width and all sorts of
 /// heights. When the shapes could be those of a printed book, the cuts decide:
-/// a drawing that goes on from one picture to the next was a strip.
+/// a drawing that goes on from one picture to the next was a strip. A cut in an
+/// empty space says nothing, and half of the others have to agree: two drawings
+/// of a printed book can look alike once.
 fn guess_mode(archive: &Archive) -> Mode {
     // The first and last pages are often a cover and credits.
     let count = archive.page_count();
@@ -186,15 +187,21 @@ fn guess_mode(archive: &Archive) -> Mode {
 
     let seams = pages.len().saturating_sub(1);
     let step = seams.div_ceil(SAMPLED_SEAMS).max(1);
-    let is_cut = thread::scope(|scope| {
+    let found: Vec<Option<bool>> = thread::scope(|scope| {
         let seams: Vec<_> = pages
             .take(seams)
             .step_by(step)
             .map(|page| scope.spawn(move || goes_on(archive, page)))
             .collect();
-        seams.into_iter().any(|seam| seam.join().unwrap_or(false))
+        let found = seams.into_iter().map(|seam| seam.join().ok().flatten());
+        found.collect()
     });
-    if is_cut { Mode::Strip } else { Mode::Page }
+    let (cut, apart): (Vec<bool>, Vec<bool>) = found.into_iter().flatten().partition(|cut| *cut);
+    if !cut.is_empty() && cut.len() >= apart.len() {
+        Mode::Strip
+    } else {
+        Mode::Page
+    }
 }
 
 /// `None` when the shapes do not settle it.
@@ -211,43 +218,39 @@ fn guess_from_shapes(sizes: &[PageSize]) -> Option<Mode> {
     (sizes.len() >= 4 && one_width && uneven).then_some(Mode::Strip)
 }
 
-/// Whether the drawing of a page continues on the next one.
-fn goes_on(archive: &Archive, page: usize) -> bool {
-    let decode = |page| {
-        let bytes = archive.page(page).ok()?;
-        picture::decode(&bytes, u32::MAX, None).ok()
-    };
-    let (Some(above), Some(below)) = (decode(page), decode(page + 1)) else {
-        return false;
-    };
-    above.width() == below.width() && is_same_drawing(&above, &below)
+/// Whether the drawing of a page continues on the next one. `None` when nothing
+/// is drawn on one side of the cut.
+fn goes_on(archive: &Archive, page: usize) -> Option<bool> {
+    let edges = |page| picture::edges(&archive.page(page).ok()?).ok();
+    let ((_, last), (first, _)) = (edges(page)?, edges(page + 1)?);
+    is_same_drawing(&last, &first)
 }
 
-fn is_same_drawing(above: &RgbaImage, below: &RgbaImage) -> bool {
-    let row = |page: &RgbaImage, row: u32| -> Vec<f64> {
-        (0..page.width())
-            .map(|x| {
-                let [red, green, blue, _] = page.get_pixel(x, row).0;
-                0.3 * f64::from(red) + 0.6 * f64::from(green) + 0.1 * f64::from(blue)
-            })
-            .collect()
-    };
-    let last = row(above, above.height() - 1);
-    let first = row(below, 0);
+/// The same for the last row of a page and the first one of the next.
+fn is_same_drawing(last: &[u8], first: &[u8]) -> Option<bool> {
     let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
-    let spread = |values: &[f64]| {
-        let mean = mean(values);
-        let squares = values.iter().map(|value| (value - mean).powi(2));
-        (squares.sum::<f64>() / values.len() as f64).sqrt()
+    let spread = |row: &[u8]| {
+        let row: Vec<f64> = row.iter().copied().map(f64::from).collect();
+        let mean_of_row = mean(&row);
+        let squares: Vec<f64> = row
+            .iter()
+            .map(|grey| (grey - mean_of_row).powi(2))
+            .collect();
+        mean(&squares).sqrt()
     };
-    let apart: Vec<f64> = last
-        .iter()
-        .zip(&first)
-        .map(|(last, first)| (last - first).abs())
-        .collect();
     // Two blank margins are alike too, and prove nothing.
-    let drawn = spread(&last).min(spread(&first));
-    drawn > SAME_DRAWING && mean(&apart) < SAME_DRAWING && mean(&apart) < drawn / 2.0
+    let drawn = spread(last).min(spread(first));
+    if drawn <= SAME_DRAWING {
+        return None;
+    }
+    if last.len() != first.len() {
+        return Some(false);
+    }
+    let pairs = last.iter().zip(first);
+    let apart: Vec<f64> = pairs
+        .map(|(last, first)| f64::from(last.abs_diff(*first)))
+        .collect();
+    Some(mean(&apart) < SAME_DRAWING && mean(&apart) < drawn / 2.0)
 }
 
 #[cfg(test)]
@@ -324,6 +327,18 @@ mod tests {
         assert_eq!(pieces(true, 0), Mode::Strip);
         assert_eq!(pieces(false, 0), Mode::Page, "drawings up to the edge");
         assert_eq!(pieces(true, 20), Mode::Page, "white margins prove nothing");
+    }
+
+    #[test]
+    fn one_cut_that_looks_like_a_drawing_is_not_enough() {
+        let waves = |shift: f64| -> Vec<u8> {
+            let wave = |x: u32| 128.0 + 100.0 * (f64::from(x) / 9.0 + shift).sin();
+            (0..200).map(|x| wave(x) as u8).collect()
+        };
+        assert_eq!(is_same_drawing(&waves(0.0), &waves(0.05)), Some(true));
+        assert_eq!(is_same_drawing(&waves(0.0), &waves(3.0)), Some(false));
+        assert_eq!(is_same_drawing(&waves(0.0), &[255; 200]), None);
+        assert_eq!(is_same_drawing(&waves(0.0), &waves(0.0)[..90]), Some(false));
     }
 
     #[test]

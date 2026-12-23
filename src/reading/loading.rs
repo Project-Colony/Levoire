@@ -1,5 +1,6 @@
 //! Opening the book, the chapters around it and their pages.
 
+use super::history::Spot;
 use super::{
     Action, Chapter, Desk, Message, Neighbour, Open, Reader, Stage, Word, open_file, save_place,
     set_view,
@@ -8,11 +9,12 @@ use crate::archive::BookError;
 use crate::i18n::{t, t_with};
 use crate::library::{Book, BookId, Command, Library};
 use crate::reader::{
-    self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Position, Reading, Which,
+    self, Chapters, Crossed, Direction, Mode, OpenBook, Pages, Pairs, Position, Reading, Which,
 };
 use crate::wording;
 use iced::time::Instant;
 use iced::{Size, Task};
+use std::collections::HashMap;
 use std::sync::mpsc;
 
 /// The next chapter is opened when this many screens are left.
@@ -48,7 +50,7 @@ impl Reader {
         };
         let position = book.find(at);
         self.guess = Some(book.mode);
-        let (chapter, mut reading, sizes) =
+        let (chapter, reading, sizes) =
             self.start_chapter(self.book.clone(), &book, position, desk);
         let progress = &self.book.progress;
         if progress.is_under_way() && at == progress.start() {
@@ -57,10 +59,22 @@ impl Reader {
             self.beyond = book.ends_before(at).then_some((at, progress.share));
         }
         if let Some(left) = left.filter(|left| *left != position) {
-            reading.came_from(left);
+            // The file can end before that place.
+            let left = Position {
+                page: left.page.min(chapter.archive.page_count() - 1),
+                ..left
+            };
+            self.history.leave(Spot {
+                book: self.book.id,
+                place: chapter.place(left),
+            });
             let page = (left.page + 1).to_string();
             let text = t_with("reading_place_left", &[("page", &page)]);
-            self.say(text, Some(("reading_return", Action::Return)), desk.now);
+            self.say(
+                text,
+                Some(("reading_return", Action::Return(true))),
+                desk.now,
+            );
         } else if self.is_whole() && self.is_new && self.choice.mode.is_none() {
             self.present(book.mode, desk);
         }
@@ -78,7 +92,9 @@ impl Reader {
             self.say_what_is_missing(desk.now);
         }
         (desk.send)(Command::ListBookmarks(self.book.id));
-        Task::batch([sizes, self.load()])
+        // Page by page, the chapters around are ready from the start.
+        let around = self.open_neighbours(desk.library);
+        Task::batch([sizes, around, self.load()])
     }
 
     /// Says how a book is shown, the first time one of its series is opened, and
@@ -135,6 +151,7 @@ impl Reader {
             },
             button: said.and_then(|said| said.button),
             is_long: true,
+            is_brief: false,
             since: now,
         });
     }
@@ -157,12 +174,16 @@ impl Reader {
         if let Some(fit) = self.choice.fit {
             reading.set_fit(fit);
         }
+        reading.set_pairs(pairs(self.choice.pairs, book.is_shifted));
+        reading.cut_margins(self.choice.margins);
+        reading.go_to(position);
         let zoom = self.choice.strip_zoom.filter(|_| self.inset == 0.0);
         set_view(&mut reading, self.view_size(), self.scale, zoom);
 
         let id = archive.id();
         let (to, known) = mpsc::channel();
         (desk.send)(Command::TellSizes { book: book.id, to });
+        self.look_for_repeats(book.id, desk);
         let (sizes, handle) = Task::run(
             reader::page_sizes(archive.clone(), position.page, known),
             move |sizes| Message::Sizes(id, sizes),
@@ -172,6 +193,11 @@ impl Reader {
             book,
             archive,
             parts: opened.parts.clone(),
+            repeats: Default::default(),
+            revealed: Vec::new(),
+            has_proposed: false,
+            small_pages: HashMap::new(),
+            making: None,
             _sizes: handle.abort_on_drop(),
         };
         (chapter, reading, sizes)
@@ -182,17 +208,15 @@ impl Reader {
         if !self.is_whole() {
             return Task::none();
         }
+        let next = self.next_to(self.book.id, library, true).book;
+        let previous = self.next_to(self.book.id, library, false).book;
         let mode = self.mode();
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
         let reading = open.chapters.current();
-        if reading.mode() == Mode::Page {
-            return Task::none();
-        }
         let near_end = reading.screens_left() < NEXT_CHAPTER;
-        let near_start = reading.position().page == 0;
-        let id = open.current.book.id;
+        let near_start = reading.is_at_start();
         let open_one = |which, neighbour: &mut Neighbour, book: Option<&Book>| {
             if !matches!(neighbour, Neighbour::Unknown) {
                 return Task::none();
@@ -212,11 +236,9 @@ impl Reader {
         };
         let mut tasks = Vec::new();
         if near_end {
-            let next = library.around(id, true).0;
             tasks.push(open_one(Which::After, &mut open.after, next));
         }
         if near_start {
-            let previous = library.around(id, false).0;
             tasks.push(open_one(Which::Before, &mut open.before, previous));
         }
         Task::batch(tasks)
@@ -262,8 +284,10 @@ impl Reader {
             }
             Err(error) => {
                 tracing::warn!("the chapter around cannot be opened: {error:?}");
-                *neighbour = Neighbour::None;
-                Task::none()
+                // It is named in the band, with the one after it.
+                *neighbour = Neighbour::Unknown;
+                self.unreadable.insert(id);
+                self.open_neighbours(desk.library)
             }
         }
     }
@@ -292,9 +316,47 @@ impl Reader {
         self.book = open.current.book.clone();
         self.bookmarks.clear();
         self.noting = false;
+        self.offer = None;
         if crossed == Crossed::Next {
             self.say_what_is_missing(desk.now);
         }
         (desk.send)(Command::ListBookmarks(self.book.id));
+    }
+
+    /// Makes the small pages of the chapter, once it is quiet: everything else
+    /// goes first.
+    pub(super) fn make_small_pages(&mut self) -> Task<Message> {
+        let is_secret = self.is_secret;
+        let Stage::Open(open) = &mut self.stage else {
+            return Task::none();
+        };
+        if open.current.making.is_some() {
+            return Task::none();
+        }
+        let chapter = &open.current;
+        let id = chapter.archive.id();
+        // Read without a trace, nothing of it goes to the disk.
+        let cache = (!is_secret).then(|| chapter.book.small_pages.clone());
+        let (pages, handle) = Task::run(
+            reader::small_pages(chapter.archive.clone(), cache, open.pages.at_work()),
+            move |pages| Message::Small(id, pages),
+        )
+        .abortable();
+        open.current.making = Some(handle.abort_on_drop());
+        pages
+    }
+
+    /// Whether they are still to be started.
+    pub(super) fn needs_small_pages(&self) -> bool {
+        self.is_whole() && matches!(&self.stage, Stage::Open(open) if open.current.making.is_none())
+    }
+}
+
+/// How the pages of a book go together.
+pub(super) fn pairs(two: bool, is_shifted: bool) -> Pairs {
+    match (two, is_shifted) {
+        (false, _) => Pairs::Apart,
+        (true, false) => Pairs::Together,
+        (true, true) => Pairs::Shifted,
     }
 }

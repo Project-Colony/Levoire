@@ -18,6 +18,8 @@ const COVER_WIDTH: u32 = 400;
 const PROPORTION: f64 = 0.7;
 /// From this height over width, a page has several drawings.
 const LONG: f64 = 1.9;
+/// How the name of the small pages of a book ends.
+pub const SMALL_PAGES: &str = "-pages.jpg";
 /// How many pages are tried until one can be decoded.
 const TRIED_PAGES: usize = 3;
 
@@ -47,6 +49,29 @@ pub struct Examined {
 /// file moves, and a file that changes gets a new one.
 pub fn cover_path(covers: &Path, size: u64, fingerprint: u32) -> PathBuf {
     covers.join(format!("{size:x}-{fingerprint:08x}.jpg"))
+}
+
+/// The small pages of a book, next to its cover.
+pub fn small_pages_path(cover: &Path) -> PathBuf {
+    let name = cover.file_stem().unwrap_or_default().to_string_lossy();
+    cover.with_file_name(format!("{name}{SMALL_PAGES}"))
+}
+
+/// Makes the cover of a series from a page of one of its books. `from` is the
+/// line of a strip that is at the top of the window.
+pub fn cover_from(
+    book: &Path,
+    page: usize,
+    from: Option<f64>,
+) -> Result<(Vec<u8>, Option<[u8; 3]>), PageError> {
+    let failed = |error: BookError| PageError::Unreadable(error.message());
+    let archive = Archive::open(book).map_err(failed)?;
+    if page >= archive.page_count() {
+        return Err(PageError::Damaged);
+    }
+    let picture = cover_of(&archive.page(page)?, from)?;
+    let bytes = encode(&picture).map_err(|error| PageError::Unreadable(error.to_string()))?;
+    Ok((bytes, colour::dominant(&picture)))
 }
 
 pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
@@ -86,7 +111,7 @@ fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, 
     let (notices, first): (Vec<usize>, Vec<usize>) =
         (0..count.min(TRIED_PAGES)).partition(|page| is_notice(archive.page_name(*page)));
     for page in marked.into_iter().chain(first).chain(notices) {
-        match archive.page(page).and_then(|bytes| cover_of(&bytes)) {
+        match archive.page(page).and_then(|bytes| cover_of(&bytes, None)) {
             Ok(cover) => return Ok(Some(cover)),
             Err(PageError::Unreadable(reason)) => return Err(BookError::Unreadable(reason)),
             Err(error) => {
@@ -104,12 +129,13 @@ fn is_notice(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
-fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
+/// Cuts a cover out of a page: from this line on, or where it looks best.
+fn cover_of(bytes: &[u8], from: Option<f64>) -> Result<RgbaImage, PageError> {
     let size = picture::size(bytes)?;
     let (width, height) = (f64::from(size.width), f64::from(size.height));
     let kept_width = width.min(height * PROPORTION);
     let page_width = (width * f64::from(COVER_WIDTH) / kept_width).ceil();
-    let page = picture::decode(bytes, page_width as u32, None)?;
+    let page = picture::decode(bytes, page_width as u32)?;
 
     let (width, height) = page.dimensions();
     let kept_width = width
@@ -121,27 +147,39 @@ fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
     // The middle of a wide page.
     let left = (width - kept_width) / 2;
     // The first drawing of a long one, which can start with an empty space.
-    let top = match picture::empty_bands(&page, 1).first() {
-        Some((0, end)) if height > kept_height => (*end).min(height - kept_height),
+    let top = match picture::empty_start(&page) {
+        _ if from.is_some() => {
+            let line = from.unwrap_or_default().clamp(0.0, 1.0) * f64::from(height);
+            (line as u32).min(height - kept_height)
+        }
+        start if start > 0 && height > kept_height => start.min(height - kept_height),
         _ if f64::from(height) > f64::from(width) * LONG => 0,
         _ => (height - kept_height) / 2,
     };
     Ok(image::imageops::crop_imm(&page, left, top, kept_width, kept_height).to_image())
 }
 
-/// Writes under another name first: an interrupted write leaves no half cover.
 fn save(picture: &RgbaImage, path: &Path) -> io::Result<()> {
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    write(path, &encode(picture)?)
+}
 
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
+fn encode(picture: &RgbaImage) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let rgb = image::DynamicImage::ImageRgba8(picture.clone()).into_rgb8();
     JpegEncoder::new_with_quality(&mut bytes, 88)
         .encode_image(&rgb)
         .map_err(io::Error::other)?;
+    Ok(bytes)
+}
 
+/// Writes a file of the cache. An interrupted write leaves no half of it: it has
+/// another name first.
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
     // Two copies of a book share a cover and can be examined at the same time.
     let turn = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("{turn}.tmp"));
@@ -219,8 +257,14 @@ mod tests {
         });
         let mut bytes = std::io::Cursor::new(Vec::new());
         strip.write_to(&mut bytes, ImageFormat::Png).unwrap();
-        let cover = cover_of(&bytes.into_inner()).unwrap();
+        let bytes = bytes.into_inner();
+        let cover = cover_of(&bytes, None).unwrap();
         assert_eq!(cover.get_pixel(1, 0).0, [0, 0, 0, 255]);
+        // The reader chose another line.
+        let cover = cover_of(&bytes, Some(0.3)).unwrap();
+        assert_eq!(cover.get_pixel(1, 90).0, [255; 4]);
+        assert_eq!(cover.get_pixel(1, 110).0, [0, 0, 0, 255]);
+        assert_eq!(cover_of(&bytes, Some(1.0)).unwrap().height(), 143);
     }
 
     #[test]
@@ -238,7 +282,7 @@ mod tests {
     #[test]
     fn very_long_and_very_wide_pages_are_cropped() {
         let cover = |width, height| {
-            cover_of(&page(width, height, ImageFormat::Png))
+            cover_of(&page(width, height, ImageFormat::Png), None)
                 .unwrap()
                 .dimensions()
         };

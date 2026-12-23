@@ -18,6 +18,8 @@ fn book(id: i64, name: &str) -> Book {
         finished_on: None,
         is_new: false,
         is_marked: false,
+        is_shifted: false,
+        small_pages: std::path::PathBuf::new(),
         copies: Vec::new(),
     }
 }
@@ -48,6 +50,8 @@ fn series(name: &str, first_id: i64, chapters: usize, read: usize) -> Series {
         books,
         gaps: Vec::new(),
         choice: SeriesChoice::default(),
+        skipped: Vec::new(),
+        has_chosen_cover: false,
     }
 }
 
@@ -59,6 +63,8 @@ fn alone(id: i64) -> Series {
         name,
         gaps: Vec::new(),
         choice: SeriesChoice::default(),
+        skipped: Vec::new(),
+        has_chosen_cover: false,
     }
 }
 

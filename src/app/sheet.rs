@@ -3,13 +3,14 @@
 use super::Message;
 use crate::buttons;
 use crate::i18n::{t, t_with};
-use crate::library::{BookId, Bookmark, Library, Place, Presence, Series};
+use crate::library::{BookId, Bookmark, Library, Place, Presence, Series, Skipped};
 use crate::shelves::Shelves;
 use crate::wording;
 use colony_ui::Typography;
 use colony_ui::theme::Palette;
 use iced::widget::{Column, column, container, image, row, scrollable, space, text};
 use iced::{ContentFit, Element, Fill, Length, Size};
+use std::collections::HashMap;
 
 /// How many other places of a file are named.
 const MOST_COPIES: usize = 4;
@@ -17,6 +18,8 @@ const MOST_COPIES: usize = 4;
 pub struct Sheet {
     pub book: BookId,
     pub bookmarks: Vec<Bookmark>,
+    /// The pages skipped in the series, by checksum and size.
+    pictures: HashMap<(u32, u64), image::Handle>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +39,10 @@ pub enum SheetAction {
     ForgetSeries,
     ShowFile,
     WholeSeries,
+    /// Shows again a page that is skipped in the series.
+    ShowAgain(Skipped),
+    /// Gives the books of the series their own covers again.
+    OwnCovers,
 }
 
 /// "Everything before is read (59 chapters)".
@@ -48,7 +55,21 @@ impl Sheet {
         Self {
             book,
             bookmarks: Vec::new(),
+            pictures: HashMap::new(),
         }
+    }
+
+    /// Prepares the pictures of the skipped pages: one made at each frame would
+    /// be decoded again each time.
+    pub fn with_pictures(mut self, series: &Series) -> Self {
+        let pages = series.skipped.iter();
+        self.pictures = pages
+            .map(|page| {
+                let picture = image::Handle::from_bytes(page.picture.clone());
+                ((page.checksum, page.size), picture)
+            })
+            .collect();
+        self
     }
 
     pub fn view<'a>(
@@ -148,6 +169,14 @@ impl Sheet {
             let words = t_with("action_whole_series", &[("count", &count)]);
             actions.push((words, SheetAction::WholeSeries));
         }
+        if series.has_chosen_cover {
+            let key = if series.is_alone() {
+                "action_own_cover"
+            } else {
+                "action_own_covers"
+            };
+            actions.push((t(key).into(), SheetAction::OwnCovers));
+        }
         match book.presence {
             Presence::Here => {
                 if book.problem.is_none() {
@@ -176,6 +205,9 @@ impl Sheet {
         content = content.push(Column::with_children(actions).spacing(1));
         if !self.bookmarks.is_empty() && is_here {
             content = content.push(self.bookmarks(typo));
+        }
+        if !series.skipped.is_empty() {
+            content = content.push(self.skipped(&series.skipped, typo));
         }
         let content = scrollable(container(content).padding(20)).height(Length::Shrink);
 
@@ -222,6 +254,36 @@ impl Sheet {
             space().height(2),
             Column::with_children(lines).spacing(1),
         ]
+        .into()
+    }
+
+    /// The pages skipped in the series, each with a way to show it again.
+    fn skipped<'a>(&self, pages: &'a [Skipped], typo: &Typography) -> Element<'a, Message> {
+        let lines = pages.iter().map(|page| {
+            let picture = self.pictures.get(&(page.checksum, page.size));
+            let picture = picture.map(|picture| {
+                image(picture.clone())
+                    .width(44)
+                    .height(60)
+                    .content_fit(ContentFit::Contain)
+            });
+            let show = SheetAction::ShowAgain(page.clone());
+            let show = buttons::line(typo, t("sheet_show_again"), Message::Sheet(show));
+            row![]
+                .push(picture)
+                .push(show)
+                .spacing(8)
+                .align_y(iced::Center)
+                .into()
+        });
+        column![
+            text(t("sheet_skipped"))
+                .size(typo.sz(13))
+                .font(typo.bold)
+                .color(Palette::TEXT_PRIMARY()),
+            Column::with_children(lines).spacing(6),
+        ]
+        .spacing(8)
         .into()
     }
 }

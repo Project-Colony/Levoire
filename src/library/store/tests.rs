@@ -87,7 +87,9 @@ fn facts() -> Facts {
 fn chapters_renamed_in_a_row_keep_their_own_place() {
     let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz", "/l/3.cbz"]);
     for (page, id) in ids.iter().enumerate() {
-        store.save_place(*id, at(page + 1, 0.5), 0.5).unwrap();
+        store
+            .save_place(*id, at(page + 1, 0.5), 0.5, false)
+            .unwrap();
     }
 
     store
@@ -127,6 +129,8 @@ fn a_choice_follows_a_renamed_series_but_not_over_another_one() {
         mode: Some(Mode::Strip),
         fit: Some(Fit::Width),
         strip_zoom: Some(1.1),
+        pairs: true,
+        margins: true,
         direction: None,
     };
     let manga = SeriesChoice {
@@ -164,7 +168,7 @@ fn facts_are_kept_until_the_file_changes() {
     store.set_facts(id, 0, &Ok(examined(&[1, 2]))).unwrap();
     assert_eq!(book(&store, id).facts, Some(Ok(facts())));
 
-    store.save_place(id, at(3, 0.0), 0.2).unwrap();
+    store.save_place(id, at(3, 0.0), 0.2, false).unwrap();
     store
         .apply(&Changes {
             updated: vec![Update {
@@ -194,8 +198,8 @@ fn facts_are_kept_until_the_file_changes() {
 #[test]
 fn a_finished_book_stays_finished_when_it_is_read_again() {
     let (mut store, ids) = with_books(&["/l/1.cbz"]);
-    store.save_place(ids[0], at(9, 0.25), 1.0).unwrap();
-    store.save_place(ids[0], at(1, 0.0), 0.2).unwrap();
+    store.save_place(ids[0], at(9, 0.25), 1.0, true).unwrap();
+    store.save_place(ids[0], at(1, 0.0), 0.2, false).unwrap();
 
     let read = book(&store, ids[0]).progress;
     assert!(read.finished && read.opened.is_some());
@@ -269,7 +273,7 @@ fn a_database_from_a_newer_version_is_left_alone() {
 #[test]
 fn a_forgotten_book_leaves_the_shelves_until_its_file_is_back() {
     let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz"]);
-    store.save_place(ids[0], at(4, 0.0), 0.5).unwrap();
+    store.save_place(ids[0], at(4, 0.0), 0.5, false).unwrap();
     gone(&mut store, &ids[..1]);
     assert!(book(&store, ids[0]).missing, "still on its shelf");
 
@@ -408,7 +412,7 @@ fn the_last_book_read_is_the_last_one_whatever_the_clock_was() {
         ..Progress::default()
     };
     store.set_progress(&[(ids[0], ahead)]).unwrap();
-    store.save_place(ids[1], at(1, 0.0), 0.5).unwrap();
+    store.save_place(ids[1], at(1, 0.0), 0.5, false).unwrap();
     let opened = |id| book(&store, id).progress.opened;
     assert!(opened(ids[1]) > opened(ids[0]));
 }
@@ -474,23 +478,16 @@ fn a_copy_is_made_each_day_and_a_week_is_kept() {
 #[test]
 fn a_migration_adds_to_what_is_there_or_does_nothing() {
     let (mut store, _) = with_books(&["/l/1.cbz"]);
-    let more = [
-        MIGRATIONS[0],
-        MIGRATIONS[1],
-        "ALTER TABLE books ADD COLUMN rating INTEGER;",
-    ];
+    let next = MIGRATIONS.len() + 1;
+    let mut more = MIGRATIONS.to_vec();
+    more.push("ALTER TABLE books ADD COLUMN rating INTEGER;");
+    let state = |store: &Store| (store.version().unwrap(), store.known().unwrap().len());
     store.migrate(&more).unwrap();
-    assert_eq!(
-        (store.version().unwrap(), store.known().unwrap().len()),
-        (3, 1)
-    );
+    assert_eq!(state(&store), (next, 1));
 
-    let broken = [more[0], more[1], more[2], "DELETE FROM books; NOT SQL;"];
-    assert!(store.migrate(&broken).is_err());
-    assert_eq!(
-        (store.version().unwrap(), store.known().unwrap().len()),
-        (3, 1)
-    );
+    more.push("DELETE FROM books; NOT SQL;");
+    assert!(store.migrate(&more).is_err());
+    assert_eq!(state(&store), (next, 1));
 }
 
 #[test]
@@ -606,7 +603,7 @@ fn a_place_and_its_bookmarks_follow_an_edited_file() {
         checksum: Some(checksum),
         size: Some(100 + u64::from(checksum)),
     };
-    store.save_place(id, at(2, 3), 0.6).unwrap();
+    store.save_place(id, at(2, 3), 0.6, false).unwrap();
     store.add_bookmark(id, at(0, 1), "début").unwrap();
     store.add_bookmark(id, at(3, 4), "fin").unwrap();
     let size = PageSize {
@@ -666,7 +663,7 @@ fn a_place_and_its_bookmarks_follow_an_edited_file() {
     edit(&mut store, 8, &[1, 2, 3, 4]);
     assert_eq!(pages(&store), (2, vec![0, 3]));
     assert_eq!(book(&store, id).progress.moved_from, Some(2));
-    store.save_place(id, at(1, 1), 0.5).unwrap();
+    store.save_place(id, at(1, 1), 0.5, false).unwrap();
     assert_eq!(book(&store, id).progress.moved_from, None);
 }
 
@@ -683,7 +680,7 @@ fn gone(store: &mut Store, ids: &[BookId]) {
 fn a_missing_file_keeps_its_place_only_when_the_reader_did_something_with_it() {
     let paths = ["/l/1.cbz", "/l/2.cbz", "/l/3.cbz", "/l/4.cbz"];
     let (mut store, ids) = with_books(&paths);
-    store.save_place(ids[0], at(1, 0.0), 0.2).unwrap();
+    store.save_place(ids[0], at(1, 0.0), 0.2, false).unwrap();
     store.set_progress(&[(ids[1], Progress::read())]).unwrap();
     store.add_bookmark(ids[2], at(1, 0.0), "").unwrap();
     gone(&mut store, &ids);
@@ -705,7 +702,7 @@ fn a_missing_file_keeps_its_place_only_when_the_reader_did_something_with_it() {
 #[test]
 fn two_copies_share_what_the_reader_did() {
     let (mut store, ids) = with_books(&["/l/a/1.cbz"]);
-    store.save_place(ids[0], at(3, 0.5), 0.4).unwrap();
+    store.save_place(ids[0], at(3, 0.5), 0.4, false).unwrap();
     store.add_bookmark(ids[0], at(1, 0.0), "ici").unwrap();
     store
         .apply(&Changes {
@@ -717,7 +714,7 @@ fn two_copies_share_what_the_reader_did() {
     assert_eq!(book(&store, copy).progress, book(&store, ids[0]).progress);
     assert_eq!(store.bookmarks(copy).unwrap().len(), 1);
 
-    store.save_place(copy, at(9, 0.0), 1.0).unwrap();
+    store.save_place(copy, at(9, 0.0), 1.0, true).unwrap();
     let first = book(&store, ids[0]);
     assert_eq!(first.progress, book(&store, copy).progress);
     assert!(first.progress.finished && first.finished_on.is_some());
@@ -738,19 +735,19 @@ fn two_copies_share_what_the_reader_did() {
             ..Changes::default()
         })
         .unwrap();
-    store.save_place(copy, at(2, 0.0), 0.3).unwrap();
+    store.save_place(copy, at(2, 0.0), 0.3, false).unwrap();
     assert_eq!(book(&store, ids[0]).progress, Progress::default());
 }
 
 #[test]
 fn the_day_a_book_was_finished_is_the_first_one() {
     let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz"]);
-    store.save_place(ids[0], at(9, 0.0), 1.0).unwrap();
+    store.save_place(ids[0], at(9, 0.0), 1.0, true).unwrap();
     let end = book(&store, ids[0]).progress.finished_at;
     assert!(end.is_some());
     std::thread::sleep(Duration::from_millis(3));
-    store.save_place(ids[0], at(1, 0.0), 0.1).unwrap();
-    store.save_place(ids[0], at(9, 0.0), 1.0).unwrap();
+    store.save_place(ids[0], at(1, 0.0), 0.1, false).unwrap();
+    store.save_place(ids[0], at(9, 0.0), 1.0, true).unwrap();
     assert_eq!(book(&store, ids[0]).progress.finished_at, end);
 
     store.set_progress(&[(ids[1], Progress::read())]).unwrap();
@@ -765,7 +762,7 @@ fn the_day_a_book_was_finished_is_the_first_one() {
 fn a_forgotten_book_is_deleted_only_when_nothing_can_bring_it_back() {
     let (mut store, ids) = with_books(&["/l/1.cbz", "/l/2.cbz", "/l/3.cbz"]);
     for id in &ids {
-        store.save_place(*id, at(1, 0.0), 0.5).unwrap();
+        store.save_place(*id, at(1, 0.0), 0.5, false).unwrap();
         store.add_bookmark(*id, at(1, 0.0), "").unwrap();
     }
     gone(&mut store, &ids[..2]);
@@ -808,7 +805,7 @@ fn a_saved_copy_says_what_it_holds_and_takes_the_place_of_the_library() {
     let path = folder.path().join("data").join("library.db");
     let mut store = saved(&path, &["/l/a/1.cbz", "/l/a/2.cbz", "/l/b/1.cbz"]);
     let first = store.known().unwrap()[0].id;
-    store.save_place(first, at(7, 0.5), 0.5).unwrap();
+    store.save_place(first, at(7, 0.5), 0.5, false).unwrap();
     let copy = folder.path().join("été #1 50%.db");
     store.save_copy(&copy).unwrap();
     let facts = look_at(&copy).unwrap();
@@ -823,7 +820,7 @@ fn a_saved_copy_says_what_it_holds_and_takes_the_place_of_the_library() {
     assert!(store.save_copy(&path).is_err());
     assert!(store.restore(&path).is_err());
 
-    store.save_place(first, at(9, 0.0), 0.9).unwrap();
+    store.save_place(first, at(9, 0.0), 0.9, false).unwrap();
     gone(&mut store, &[first]);
     store.restore(&copy).unwrap();
     let back = book(&store, first);
@@ -836,7 +833,7 @@ fn a_saved_copy_says_what_it_holds_and_takes_the_place_of_the_library() {
     });
     store.restore(&before.unwrap().path).unwrap();
     assert_eq!(book(&store, first).progress.place, at(9, 0.0));
-    store.save_place(first, at(1, 0.0), 0.1).unwrap();
+    store.save_place(first, at(1, 0.0), 0.1, false).unwrap();
     drop(store);
     assert_eq!(
         book(&Store::open(&path).0, first).progress.place,
@@ -927,7 +924,7 @@ fn another_window_stops_a_restore_and_an_update_but_not_the_reading() {
     let (mut second, problem) = Store::open(&path);
     assert_eq!(problem, None);
     let id = second.known().unwrap()[0].id;
-    second.save_place(id, at(3, 0.0), 0.3).unwrap();
+    second.save_place(id, at(3, 0.0), 0.3, false).unwrap();
     assert_eq!(book(&first, id).progress.place, at(3, 0.0));
     assert_eq!(first.restore(&copy), Err(CopyProblem::OtherWindow));
     assert_eq!(second.restore(&copy), Err(CopyProblem::OtherWindow));
@@ -975,7 +972,7 @@ fn a_file_cut_or_damaged_anywhere_gives_the_library_or_its_copy() {
     let mut store = saved(&model, &names);
     let ids: Vec<BookId> = store.known().unwrap().iter().map(|book| book.id).collect();
     for id in &ids {
-        store.save_place(*id, at(4, 0.5), 0.5).unwrap();
+        store.save_place(*id, at(4, 0.5), 0.5, false).unwrap();
         store
             .set_facts(
                 *id,
@@ -1047,7 +1044,7 @@ fn a_full_disk_loses_nothing() {
     let path = disk.join("data").join("library.db");
     let mut store = saved(&path, &["/l/1.cbz", "/l/2.cbz"]);
     let id = store.known().unwrap()[0].id;
-    store.save_place(id, at(5, 0.5), 0.5).unwrap();
+    store.save_place(id, at(5, 0.5), 0.5, false).unwrap();
     for copy in daily(&path).unwrap() {
         fs::remove_file(copy).unwrap();
     }
@@ -1097,4 +1094,104 @@ fn nobody_else_can_read_the_library() {
     }
     assert_eq!(mode(&daily(&path).unwrap()[0]), 0o600);
     drop(store);
+}
+
+fn skipped(checksum: u32) -> Skipped {
+    Skipped {
+        checksum,
+        size: 100 + u64::from(checksum),
+        picture: vec![1, 2, 3],
+    }
+}
+
+/// Six chapters: page 7 comes at their end, page 9 is the cover of all of them,
+/// page 5 is in two.
+fn with_repeats() -> (Store, Vec<BookId>) {
+    let names = ["1", "2", "3", "4", "5", "6"].map(|name| format!("/l/s/{name}.cbz"));
+    let (mut store, ids) = with_books(&names.each_ref().map(String::as_str));
+    for (rank, id) in ids.iter().enumerate() {
+        let own = 100 + 10 * rank as u32;
+        let mut pages = vec![9, own, own + 1, 7];
+        if rank < 2 {
+            pages.push(5);
+        }
+        store
+            .set_facts(*id, rank as u32, &Ok(examined(&pages)))
+            .unwrap();
+    }
+    (store, ids)
+}
+
+#[test]
+fn a_page_that_comes_back_is_found_once_and_a_cover_is_not() {
+    let (store, ids) = with_repeats();
+    let folder = Path::new("/l/s");
+    let look = |among: &[BookId]| store.repeats(ids[1], among, folder).unwrap();
+    let repeat = Repeat {
+        page: 3,
+        checksum: 7,
+        size: 107,
+        books: 6,
+    };
+    assert_eq!(look(&ids).found, [repeat]);
+    assert!(look(&ids).skipped.is_empty());
+    assert_eq!(look(&ids[..3]).found[0].books, 3);
+    assert!(look(&ids[..2]).found.is_empty(), "two are not enough");
+
+    store.decide(folder, &skipped(7), true).unwrap();
+    assert_eq!(
+        look(&ids),
+        Repeats {
+            skipped: vec![3],
+            found: vec![]
+        }
+    );
+    let other = store.repeats(ids[1], &ids, Path::new("/l/other")).unwrap();
+    assert_eq!((other.skipped.len(), other.found.len()), (0, 1));
+
+    // Shown again, and never asked about again.
+    store.decide(folder, &skipped(7), false).unwrap();
+    assert_eq!(look(&ids), Repeats::default());
+    assert!(store.skipped().unwrap().is_empty());
+}
+
+#[test]
+fn a_chosen_cover_and_the_skipped_pages_follow_a_renamed_series() {
+    let (mut store, ids) = with_books(&["/l/old/1.cbz"]);
+    let (old, new) = (Path::new("/l/old"), Path::new("/l/new"));
+    let cover = ChosenCover {
+        picture: vec![0xff, 0xd8],
+        colour: Some([1, 2, 200]),
+    };
+    store.set_cover(old, Some(&cover)).unwrap();
+    store.decide(old, &skipped(7), true).unwrap();
+    store
+        .apply(&Changes {
+            updated: vec![moved(ids[0], "/l/old/1.cbz", "/l/new/1.cbz", 0)],
+            ..Changes::default()
+        })
+        .unwrap();
+    let covers: HashMap<_, _> = store.chosen_covers().unwrap().into_iter().collect();
+    assert_eq!(covers[new], cover);
+    assert_eq!(store.skipped().unwrap()[new], [skipped(7)]);
+    store.set_cover(new, None).unwrap();
+    assert_eq!(store.chosen_covers().unwrap().len(), 1);
+}
+
+#[test]
+fn the_shift_of_the_pairs_is_kept_for_one_book() {
+    let (store, ids) = with_books(&["/l/s/1.cbz", "/l/s/2.cbz"]);
+    store.set_shifted(ids[0], true).unwrap();
+    let shifted = |id| book(&store, id).is_shifted;
+    assert!(shifted(ids[0]) && !shifted(ids[1]));
+}
+
+/// Someone reached the end, then went back up for a drawing.
+#[test]
+fn a_book_is_finished_wherever_the_reader_is_after_the_end() {
+    let (store, ids) = with_books(&["/l/s/1.cbz"]);
+    store.save_place(ids[0], at(4, 0.5), 0.6, true).unwrap();
+    let progress = book(&store, ids[0]).progress;
+    assert!(progress.finished && progress.finished_at.is_some());
+    assert_eq!((progress.share, progress.place.position.page), (0.6, 4));
 }
