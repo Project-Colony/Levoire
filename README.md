@@ -82,20 +82,27 @@ progress.
   about 70 letters, one chapter at a time, in the colours of the theme. The space
   bar starts the next screen with the first line that did not show whole. The
   size of the letters, the space between the lines, the width of the column, the
-  alignment and the font are kept for all your novels. The font is the first of
+  alignment and the font are kept for all your novels. With the dyslexia-friendly
+  font, only the left side is straight until you change it. The font is the first of
   these that your system has: Literata, Source Serif, Noto Serif, Liberation
   Serif, DejaVu Serif, Charter, Georgia, Times New Roman. Without any, or with
   `S`, it is the font of the window.
 - Your place in a novel is a letter of the text, saved with the 40 letters that
   follow it. It stays there when the size of the window or of the letters
-  changes, and Levoire looks for these letters in a corrected edition. The same
-  goes for bookmarks, which also keep their sentence. "Copy all" puts them on the
-  clipboard as Markdown.
+  changes, and Levoire looks for these letters in a corrected edition. A search,
+  a link or the contents do not move it: it stays where you were reading until you
+  have read a screen and a half at the other place. When you close the book before
+  that, a button keeps the other place instead.
+- A right click puts a bookmark on a sentence, which is tinted on the page. On a
+  sentence that has one, it opens the note, with a button to remove the bookmark.
+  Bookmarks follow their sentence in a corrected edition too. "Copy all" puts them
+  on the clipboard as Markdown.
 - `Ctrl+F` searches in the novel, without accents or capitals, and `F3` goes to
   the next place. The line at the edge is the whole novel there, with a mark for
   each chapter and each place found. `C` writes the names of the chapters beside
-  it. A note opens over the page. A link to a web page is only shown, with a
-  button to copy it.
+  it. A note opens over the page. Notes written in the middle of the text go to
+  the end of their chapter. A link to a web page is only shown, with a button to
+  copy it.
 - On the shelves, each novel has its own colour and height, and is as thick as it
   is long. Novels in one folder stand together under its name. Those that name the
   same series in their description, or have the same title with another number, are
@@ -116,11 +123,12 @@ an archive is cut or broken, Levoire reads the pages it finds, says that the res
 is missing, and does not count the book as read by itself.
 Files are read with limits: 8 GB and 20,000 entries for an archive, 4 GB once a
 CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. The text of a
-novel can have 20 MB for a chapter and 64 MB in all. An archive with a password,
-or a novel locked by its shop, is not opened. From the style sheets of a novel,
-Levoire takes what is bold, in italics, centred or hidden. A table is written row
-by row, and SVG drawings are replaced by their description. The text cannot be
-selected, because iced 0.14 has no way to do it.
+novel can have 20 MB and 200,000 paragraphs for a chapter, 64 MB in all, and take
+256 MB of memory. An archive with a password, or a novel locked by its shop, is
+not opened. From the style sheets of a novel, Levoire takes what is bold, in
+italics, centred, raised or hidden. A table is written row by row, and SVG
+drawings are replaced by their description. The text cannot be selected, because
+iced 0.14 has no way to do it.
 
 `levoire resume` opens the last book at your place, also when it is not in one of
 your folders. On Linux, Preferences, General shows the line that gives this
