@@ -1045,6 +1045,19 @@ fn lost_pictures() {
     bench.key(Named::End);
     bench.settle();
     bench.picture("98-damaged-end-of-strip");
+
+    // The page of the place is in the part that is lost.
+    bench.app.reader = None;
+    let book = bench.book_id("Tome 5.cbz");
+    let mut place = Place::default();
+    place.position.page = 6;
+    let share = 0.8;
+    bench.app.send(Command::SavePlace { book, place, share });
+    bench.settle();
+    bench.type_text("l");
+    bench.app.reader = None;
+    bench.open("Tome 5.cbz");
+    bench.picture("99-page-lost");
 }
 
 fn plan_shelf(bench: &Bench, book: BookId) -> shelves::Shelf {

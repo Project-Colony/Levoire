@@ -350,6 +350,7 @@ fn looking_at_half_a_folder_loses_nothing() {
     let before = bench.book("Tome 3").progress;
     bench.act_on("Tome 3", SheetAction::Open);
     assert_eq!(bench.page_shown(), 3);
+    assert!(bench.says(&t_with("reading_beyond", &[("was", "7")])));
     bench.wait_a_while();
     bench.key(Named::Escape);
     bench.settle();

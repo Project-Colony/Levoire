@@ -103,11 +103,16 @@ impl Reader {
         self.say(text, Some((other, Action::ToggleMode)), desk.now);
     }
 
-    /// The file changed since the last time, and the page has another number.
+    /// The file changed since the last time, and the page has another number, or
+    /// is not there.
     pub(super) fn say_what_moved(&mut self, now: Instant) {
         if let Some((was, is)) = self.moved.take() {
             let page = |page: usize| (page + 1).to_string();
-            let text = t_with("reading_moved", &[("was", &page(was)), ("is", &page(is))]);
+            let text = if self.beyond.is_some() {
+                t_with("reading_beyond", &[("was", &page(was))])
+            } else {
+                t_with("reading_moved", &[("was", &page(was)), ("is", &page(is))])
+            };
             self.say(text, None, now);
         }
     }

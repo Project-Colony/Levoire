@@ -216,6 +216,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "reading_moved",
         "Ce fichier a changé. Vous étiez à la page {was}, devenue la page {is}.",
     ),
+    (
+        "reading_beyond",
+        "La page {was}, où vous étiez, n’est plus dans ce livre. Voici la dernière qui reste.",
+    ),
     ("secret_reading", "sans trace"),
     (
         "secret_no_bookmark",
