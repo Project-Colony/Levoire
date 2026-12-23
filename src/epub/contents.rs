@@ -35,6 +35,15 @@ pub fn from_nav(name: &str, document: &str) -> Vec<Line> {
             Token::Close(tag) if tag == "nav" => depth = None,
             Token::Open(tag) => match (tag.name.as_str(), &mut depth) {
                 ("ol" | "ul", Some(depth)) => *depth = depth.saturating_add(1),
+                // The name of a part that has no page of its own.
+                ("span", Some(depth)) if line.is_none() => {
+                    line = Some(Line {
+                        title: String::new(),
+                        level: depth.saturating_sub(1).min(DEEPEST),
+                        file: String::new(),
+                        anchor: String::new(),
+                    });
+                }
                 ("a", Some(depth)) => {
                     let link = tag.get("href").and_then(|link| target(name, &link));
                     line = link.map(|(file, anchor)| Line {
@@ -48,7 +57,20 @@ pub fn from_nav(name: &str, document: &str) -> Vec<Line> {
             },
             Token::Close(tag) => match (tag.as_str(), &mut depth) {
                 ("ol" | "ul", Some(depth)) => *depth = depth.saturating_sub(1),
-                ("a", _) => lines.extend(line.take().and_then(finished)),
+                ("span", _) if line.as_ref().is_some_and(|line| line.file.is_empty()) => {
+                    lines.extend(line.take().and_then(finished));
+                }
+                ("a", _) => {
+                    if let Some(line) = line.take().and_then(finished) {
+                        // The parts that start with this one.
+                        let before = lines.iter_mut().rev();
+                        for part in before.take_while(|line| line.file.is_empty()) {
+                            part.file.clone_from(&line.file);
+                            part.anchor.clone_from(&line.anchor);
+                        }
+                        lines.push(line);
+                    }
+                }
                 _ => {}
             },
             Token::Text(text) => {
@@ -58,6 +80,7 @@ pub fn from_nav(name: &str, document: &str) -> Vec<Line> {
             }
         }
     }
+    lines.retain(|line| !line.file.is_empty());
     lines
 }
 
@@ -131,7 +154,7 @@ mod tests {
             <nav epub:type='toc'><h1>Table</h1><ol>
                 <li><a href='a.xhtml'>Un <i>début</i></a><ol><li><a href='a.xhtml#s'>Suite</a></li></ol></li>
                 <li><span>Partie</span><ol><li><a href='b.xhtml'>Deux</a></li></ol></li>
-                <li><a href='https://example.org'>Site</a></li><li><a href='c'> </a></li>
+                <li><a href='https://example.org'>Site</a></li><li><a href='c'> </a></li><li><span>Rien</span></li>
             </ol></nav><nav epub:type='page-list'><ol><li><a href='a.xhtml#p1'>1</a></li></ol></nav>",
         );
         assert_eq!(
@@ -139,6 +162,7 @@ mod tests {
             [
                 (0, "Un début", "O/a.xhtml", ""),
                 (1, "Suite", "O/a.xhtml", "s"),
+                (0, "Partie", "O/b.xhtml", ""),
                 (1, "Deux", "O/b.xhtml", ""),
             ]
         );

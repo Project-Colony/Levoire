@@ -102,6 +102,15 @@ pub fn volume_facts(books: &[Book], absent: usize) -> Option<String> {
     (!facts.is_empty()).then(|| facts.join(", "))
 }
 
+/// A sentence between quotes, unless it has its own.
+pub fn quoted(words: &str) -> String {
+    if words.starts_with(['«', '“', '"', '„', '「', '『']) {
+        words.to_string()
+    } else {
+        t_with("novel_quote", &[("words", words)])
+    }
+}
+
 /// A page of a paperback has around so many letters.
 pub const LETTERS_OF_A_PAGE: u64 = 1_800;
 

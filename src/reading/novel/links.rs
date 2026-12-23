@@ -18,6 +18,8 @@ pub struct Note {
     pub paragraphs: Vec<String>,
     /// Where it is in the book.
     pub spot: Spot,
+    /// Its mark is in the lower half of the window: the note is written above it.
+    pub is_above: bool,
 }
 
 impl OpenNovel {
@@ -68,6 +70,19 @@ impl OpenNovel {
         links
     }
 
+    /// Whether a link is in the lower half of the window.
+    fn is_low(&self, (block, link): (usize, usize), page: f32) -> bool {
+        let block_runs = &self.novel.chapters[self.spot.chapter].blocks[block].runs;
+        let run = block_runs.iter().find(|run| run.link == Some(link));
+        let place = run.zip(self.letters.get(&block)).zip(self.layout());
+        let parts = place.map(|((run, letters), layout)| {
+            let parts = letters.parts(run.range.clone()).into_iter();
+            let bottoms = parts.map(|part| layout.blocks[block].top + part.top + part.height);
+            bottoms.fold(0.0, f32::max)
+        });
+        parts.is_some_and(|bottom| bottom - self.scroll > page / 2.0)
+    }
+
     /// The words of a link.
     fn words_of(&self, (block, link): (usize, usize)) -> String {
         let block = &self.novel.chapters[self.spot.chapter].blocks[block];
@@ -102,7 +117,11 @@ impl OpenNovel {
             (!words.is_empty()).then_some(words)
         });
         let paragraphs: Vec<String> = paragraphs.collect();
-        (!paragraphs.is_empty()).then_some(Note { paragraphs, spot })
+        (!paragraphs.is_empty()).then_some(Note {
+            paragraphs,
+            spot,
+            is_above: false,
+        })
     }
 }
 
@@ -162,7 +181,8 @@ impl Reader {
             }
             To::Inside { file, anchor } => {
                 if let Some(note) = open.note((block, link), file, anchor, known.is_note) {
-                    self.panel = Some(Panel::FootNote(note));
+                    let is_above = open.is_low((block, link), self.page_height());
+                    self.panel = Some(Panel::FootNote(Note { is_above, ..note }));
                     return Task::none();
                 }
                 match open.novel.find(file, anchor) {
@@ -196,6 +216,11 @@ impl Reader {
         if links.is_empty() {
             self.say(t("novel_no_link").to_string(), None, desk.now);
         }
+    }
+
+    /// Whether a note is written at the top of the window.
+    pub fn has_note_above(&self) -> bool {
+        matches!(&self.panel, Some(Panel::FootNote(note)) if note.is_above)
     }
 
     /// The link that the keyboard is on.

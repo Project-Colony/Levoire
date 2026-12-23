@@ -242,7 +242,7 @@ impl Sheet {
             let page = (bookmark.place.position.page + 1).to_string();
             let mut words = t_with("reading_page", &[("page", &page)]);
             if !bookmark.sentence.is_empty() {
-                words = t_with("novel_quote", &[("words", &bookmark.sentence)]);
+                words = wording::quoted(&bookmark.sentence);
             }
             if !bookmark.note.is_empty() {
                 words = t_with(

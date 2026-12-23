@@ -94,7 +94,13 @@ pub fn view<'a>(
         messages = messages.push(word_card(word, reader.size.width, &typo));
     }
     if let Some(panel) = &reader.panel {
-        messages = messages.push(self::panel(reader, panel, &typo));
+        let panel = self::panel(reader, panel, &typo);
+        if reader.has_note_above() {
+            let panel = container(panel).center_x(Fill).padding([54, 16]);
+            layers = layers.push(panel);
+        } else {
+            messages = messages.push(panel);
+        }
     } else {
         if let Some(proposal) = &reader.proposal {
             messages = messages.push(self::proposal(reader, library, proposal, &typo));
@@ -486,7 +492,7 @@ fn bookmarks<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> 
             .unwrap_or_else(|| t_with("reading_page", &[("page", &page)]));
         let mut words = column![text(name).size(typo.sz(13)).font(typo.regular)].spacing(2);
         if !bookmark.sentence.is_empty() {
-            let sentence = t_with("novel_quote", &[("words", &bookmark.sentence)]);
+            let sentence = wording::quoted(&bookmark.sentence);
             let sentence = text(sentence)
                 .size(typo.sz(14))
                 .font(reader.novel_font().unwrap_or(typo.regular))
