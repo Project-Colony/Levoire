@@ -210,6 +210,12 @@ fn name_of(folder: &Path) -> String {
         .into_owned()
 }
 
+/// What stands for the folder of a series right in a chosen folder. No file can
+/// have this name, so it is never that of a real one.
+pub fn family_folder(folder: &Path, key: &str) -> PathBuf {
+    folder.join(format!("{key}\0"))
+}
+
 /// The series that the names of the books right in a chosen folder make, and
 /// the books that are on their own.
 fn families(folder: &Path, entries: Vec<Entry>) -> Vec<Group> {
@@ -243,8 +249,7 @@ fn families(folder: &Path, entries: Vec<Entry>) -> Vec<Group> {
         } else {
             let words = names.into_iter().map(|family| family.words).min();
             groups.push(Group {
-                // No file can have this name, so it is never that of a folder.
-                folder: folder.join(format!("{key}\0")),
+                folder: family_folder(folder, &key),
                 name: words.unwrap_or_default(),
                 entries,
                 before: Some(folder.to_path_buf()),

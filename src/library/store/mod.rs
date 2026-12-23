@@ -7,6 +7,7 @@
 mod chosen;
 mod codes;
 mod copies;
+mod forget;
 mod lock;
 mod open;
 mod pages;
@@ -184,46 +185,6 @@ impl Store {
                 .execute(params![id.0, forgotten])?;
         }
         change.commit()
-    }
-
-    /// Deletes for good the books that were forgotten and whose file is gone,
-    /// with their bookmarks: these ones with their copies, or all of them. Gives
-    /// the size and the fingerprint of the files that no book has any more.
-    pub fn remove_forgotten(&self, books: Option<&[BookId]>) -> rusqlite::Result<Vec<(u64, u32)>> {
-        const GONE: &str = "forgotten AND missing";
-        const FILE: &str = "RETURNING size, fingerprint";
-        let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
-        let mut files: Vec<(u64, u32)> = Vec::new();
-        match books {
-            None => {
-                let mut delete = self
-                    .db
-                    .prepare(&format!("DELETE FROM books WHERE {GONE} {FILE}"))?;
-                for file in delete.query_map([], read)? {
-                    files.push(file?);
-                }
-            }
-            Some(books) => {
-                let mut delete = self.db.prepare(&format!(
-                    "DELETE FROM books WHERE {GONE} AND {TWINS} {FILE}"
-                ))?;
-                for id in books {
-                    for file in delete.query_map([id.0], read)? {
-                        files.push(file?);
-                    }
-                }
-            }
-        }
-        let mut used = self
-            .db
-            .prepare("SELECT 1 FROM books WHERE size = ?1 AND fingerprint = ?2")?;
-        let mut unused = Vec::new();
-        for (size, fingerprint) in files {
-            if !used.exists(params![size, fingerprint])? {
-                unused.push((size, fingerprint));
-            }
-        }
-        Ok(unused)
     }
 
     /// Puts the book of this file back on the shelves.

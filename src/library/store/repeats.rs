@@ -62,9 +62,14 @@ impl Store {
         let found = self
             .db
             .prepare_cached(
-                "SELECT min(here.page), here.checksum, here.size, count(DISTINCT there.book) AS books
-                    FROM pages AS here JOIN pages AS there USING (checksum, size)
-                    WHERE here.book = ?1 AND there.book IN (SELECT value FROM json_each(?2))
+                // Each contents once: a book can have thousands of pages that are
+                // the same, and each would meet all those of the other books.
+                "WITH here AS MATERIALIZED (
+                    SELECT min(page) AS page, checksum, size FROM pages
+                        WHERE book = ?1 AND checksum IS NOT NULL GROUP BY checksum, size)
+                SELECT here.page, here.checksum, here.size, count(DISTINCT there.book) AS books
+                    FROM here CROSS JOIN pages AS there USING (checksum, size)
+                    WHERE there.book IN (SELECT value FROM json_each(?2))
                         AND NOT EXISTS (SELECT 1 FROM repeats
                             WHERE folder = ?3 AND checksum = here.checksum AND size = here.size)
                     GROUP BY here.checksum, here.size

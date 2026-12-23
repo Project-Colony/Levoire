@@ -1195,3 +1195,70 @@ fn a_book_is_finished_wherever_the_reader_is_after_the_end() {
     assert!(progress.finished && progress.finished_at.is_some());
     assert_eq!((progress.share, progress.place.position.page), (0.6, 4));
 }
+
+/// Three archives of thousands of white pages cut from the same file made the
+/// database look at each pair of them.
+#[test]
+fn pages_that_are_all_the_same_are_counted_at_once() {
+    let paths = ["/a/1.cbz", "/a/2.cbz", "/a/3.cbz"];
+    let (mut store, ids) = with_books(&paths);
+    for (rank, id) in ids.iter().enumerate() {
+        let rank = rank as u32;
+        // A cover of its own, a notice, then the white pages.
+        let mut pages = vec![100 + rank, 8];
+        pages.resize(20_000, 7);
+        store.set_facts(*id, rank, &Ok(examined(&pages))).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let found = store.repeats(ids[0], &ids, Path::new("/a")).unwrap().found;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let found: Vec<_> = found
+        .iter()
+        .map(|found| (found.page, found.checksum, found.books))
+        .collect();
+    assert_eq!(found, [(1, 8, 3), (2, 7, 3)]);
+}
+
+#[test]
+fn nothing_of_a_forgotten_series_is_left_in_the_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("library.db");
+    let mut store = saved(&path, &["/l/Tower/1.cbz", "/l/Tower/2.cbz", "/l/Sea/1.cbz"]);
+    let ids: Vec<BookId> = store.known().unwrap().iter().map(|book| book.id).collect();
+    let picture = b"the picture of the tower".repeat(400);
+    let cover = ChosenCover {
+        picture: picture.clone(),
+        colour: None,
+    };
+    let page = Skipped {
+        checksum: 1,
+        size: 2,
+        picture,
+    };
+    for name in ["/l/Tower", "/l/Sea"] {
+        store.set_cover(Path::new(name), Some(&cover)).unwrap();
+        store.decide(Path::new(name), &page, true).unwrap();
+        store
+            .set_choice(Path::new(name), SeriesChoice::default())
+            .unwrap();
+    }
+    let left = |store: &Store| {
+        let covers = store.chosen_covers().unwrap().len();
+        let skipped = store.skipped().unwrap().len();
+        (covers, skipped, store.choices().unwrap().len())
+    };
+    store.save_place(ids[0], at(1, 0.0), 0.5, false).unwrap();
+    gone(&mut store, &ids[..2]);
+    store.set_forgotten(&ids[..1], true).unwrap();
+    assert_eq!(store.remove_forgotten(None).unwrap().len(), 2);
+    assert_eq!(left(&store), (1, 1, 1));
+
+    gone(&mut store, &ids[2..]);
+    store.set_forgotten(&ids[2..], true).unwrap();
+    store.remove_forgotten(None).unwrap();
+    assert_eq!(left(&store), (0, 0, 0));
+    drop(store);
+    let file = fs::read(&path).unwrap();
+    let tower = b"picture of the tower";
+    assert!(!file.windows(tower.len()).any(|part| part == tower));
+}

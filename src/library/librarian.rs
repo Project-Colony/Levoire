@@ -46,6 +46,8 @@ const BETWEEN_LIBRARIES: Duration = Duration::from_millis(250);
 /// How many books are examined at once: enough to be quick, few enough to
 /// leave the processor to the page being read.
 const EXAMINERS: usize = 3;
+/// What the name of a chosen cover starts with, in the folder of the covers.
+const CHOSEN: &str = "chosen-";
 /// How long closing the program waits for the last position to be saved.
 const LAST_SAVE: Duration = Duration::from_secs(3);
 
@@ -404,6 +406,9 @@ impl Keeper {
     /// Nobody can take it back any more.
     fn remove_forgotten(&mut self) {
         let books: Vec<BookId> = self.forgotten.drain().collect();
+        if books.is_empty() {
+            return;
+        }
         match self.store.remove_forgotten(Some(&books)) {
             Ok(files) => {
                 for (size, fingerprint) in files {
@@ -413,6 +418,10 @@ impl Keeper {
                 }
             }
             Err(error) => tracing::error!("the forgotten books are still there: {error}"),
+        }
+        // The covers chosen for the series that went with them.
+        if let Err(error) = self.read_extras() {
+            tracing::warn!("the chosen covers were not looked at: {error}");
         }
     }
 
@@ -860,11 +869,12 @@ impl Keeper {
     }
 
     /// Reads what was chosen for the series. The shelves load a cover from its
-    /// file, which is made again when the cache was cleared.
+    /// file, which is made again when the cache was cleared, and deleted when no
+    /// series has it any more.
     fn read_extras(&self) -> rusqlite::Result<Extras> {
         let mut covers = HashMap::new();
         for (folder, ChosenCover { picture, colour }) in self.store.chosen_covers()? {
-            let name = format!("chosen-{:08x}.jpg", crc32fast::hash(&picture));
+            let name = format!("{CHOSEN}{:08x}.jpg", crc32fast::hash(&picture));
             let path = self.covers.join(name);
             if !path.exists()
                 && let Err(error) = examine::write(&path, &picture)
@@ -872,6 +882,16 @@ impl Keeper {
                 tracing::warn!("cannot save the cover {}: {error}", path.display());
             }
             covers.insert(folder, (path, colour));
+        }
+        for entry in fs::read_dir(&self.covers).into_iter().flatten().flatten() {
+            let is_chosen = entry.file_name().to_string_lossy().starts_with(CHOSEN);
+            let path = entry.path();
+            if is_chosen
+                && covers.values().all(|(used, _)| *used != path)
+                && let Err(error) = fs::remove_file(&path)
+            {
+                tracing::warn!("cannot delete {}: {error}", path.display());
+            }
         }
         let skipped = self.store.skipped()?;
         Ok(Extras { covers, skipped })

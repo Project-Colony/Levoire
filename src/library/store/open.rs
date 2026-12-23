@@ -84,7 +84,7 @@ impl Store {
     fn first(path: &Path) -> (Self, Option<StoreProblem>) {
         // Copies without a database: it was lost, this is not a first start.
         let can_be_new = daily(path).is_ok_and(|copies| copies.is_empty());
-        let (store, problem) = match Self::at(path, can_be_new) {
+        let (mut store, problem) = match Self::at(path, can_be_new) {
             Ok(store) => (store, None),
             Err(OpenError::Newer) => return (Self::in_memory(), Some(StoreProblem::Newer)),
             Err(OpenError::Damaged) => match Self::repair(path) {
@@ -231,6 +231,8 @@ impl Store {
         // disk.
         store.db.pragma_update(None, "journal_mode", "WAL")?;
         store.db.pragma_update(None, "synchronous", "NORMAL")?;
+        // What is forgotten is not left in the free parts of the file.
+        store.db.pragma_update(None, "secure_delete", true)?;
         store.migrate(MIGRATIONS)?;
         Ok(store)
     }
