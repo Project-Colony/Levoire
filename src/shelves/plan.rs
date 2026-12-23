@@ -56,6 +56,12 @@ const NARROWEST_RUN: f32 = 190.0;
 /// free above them.
 pub const SPINE_FOOT: f32 = 25.0;
 const ABOVE_WORDS: f32 = 25.0;
+/// The same for a title that has nothing above it but the band of the spine.
+const UNDER_BAND: f32 = 18.0;
+/// The letters of a title that is too long, next to the usual ones, and the height
+/// of a line then.
+const SMALL_TITLE: f32 = 0.82;
+pub const TITLE_LINE: f32 = 1.1;
 /// Between the number of a spine and the name after it.
 pub const AFTER_NUMBER: f32 = 6.0;
 /// The words of a cover, from its edges.
@@ -160,7 +166,10 @@ pub enum Words {
     /// From the foot of the spine up. Either can be empty, not both.
     Spine {
         number: String,
-        title: String,
+        /// Two lines at most, side by side.
+        title: Vec<String>,
+        /// The size of the letters of the title.
+        size: f32,
         /// The height left above them.
         free: f32,
     },
@@ -558,8 +567,14 @@ impl Builder<'_> {
                 continue;
             }
             let name = folder.file_name().unwrap_or(folder.as_os_str());
-            let count = wording::counted("count_novels", novels.len());
-            let label = format!("{}, {count}", name.to_string_lossy());
+            let name = name.to_string_lossy();
+            // "Novels, 12 novels" would say it twice.
+            let label = if fold(&name) == fold(t("shelf_novels")) {
+                name.into_owned()
+            } else {
+                let count = wording::counted("count_novels", novels.len());
+                format!("{name}, {count}")
+            };
             let shelf = Shelf::Novels(folder);
             candidates.push(self.candidate(shelf, label, books_of(&novels), false));
         }
@@ -859,16 +874,23 @@ impl Builder<'_> {
                 used += AFTER_NUMBER * self.unit;
             }
         }
-        let room = size.height - used - ABOVE_WORDS * self.unit;
-        let title = if is_upright(title) {
-            upright(title, (room / (letters * UPRIGHT_LINE)) as usize)
+        // The ribbon and the band of paper need this room.
+        let is_free = number.is_empty() && !book.is_new && !book.progress.is_under_way();
+        let above = if is_free { UNDER_BAND } else { ABOVE_WORDS };
+        let room = size.height - used - above * self.unit;
+        let (title, title_size) = if is_upright(title) {
+            let most = (room / (letters * UPRIGHT_LINE)) as usize;
+            (vec![upright(title, most)], letters)
         } else {
-            wording::fitted(title, letters, font, room)
+            self.title_on_spine(title, Size::new(size.width, room))
         };
-        used += if is_upright(&title) {
-            title.chars().count() as f32 * letters * UPRIGHT_LINE
-        } else {
-            width(&title)
+        used += match &title[..] {
+            [title] if is_upright(title) => title.chars().count() as f32 * letters * UPRIGHT_LINE,
+            lines => {
+                let widths = lines.iter();
+                let widths = widths.map(|line| wording::width(line, title_size, font));
+                widths.fold(0.0, f32::max)
+            }
         };
         Standing {
             id: book.id,
@@ -878,11 +900,31 @@ impl Builder<'_> {
             words: Words::Spine {
                 number,
                 title,
+                size: title_size,
                 free: (size.height - used).max(0.0),
             },
             holes: Vec::new(),
             absent: 0,
         }
+    }
+
+    /// A title as large as it can be written whole: on one line, on two side by
+    /// side on a thick spine, or in smaller letters. The longest ones are cut.
+    fn title_on_spine(&self, title: &str, room: Size) -> (Vec<String>, f32) {
+        let (letters, font) = (self.words_size(), self.room.typo.regular);
+        let small = letters * SMALL_TITLE;
+        let has_two = |size: f32| 2.0 * size * TITLE_LINE <= room.width - 3.0 * self.unit;
+        let mut last = (Vec::new(), letters);
+        for (size, lines) in [(letters, 1), (letters, 2), (small, 1), (small, 2)] {
+            if lines == 2 && !has_two(size) {
+                continue;
+            }
+            last = (wording::lines(title, size, font, room.height, lines), size);
+            if !last.0.last().is_some_and(|line| line.ends_with('…')) {
+                break;
+            }
+        }
+        last
     }
 
     fn words_size(&self) -> f32 {
@@ -922,13 +964,17 @@ impl Builder<'_> {
     }
 
     /// Larger text needs a wider spine. A thick book has one too, and for a novel
-    /// nothing else counts.
+    /// nothing else counts. Even a thin one has room for a title on two lines.
     fn spine_width(&self, book: &Book, varied: bool) -> f32 {
-        let (pages, thickest) = match book.letters {
-            Some(letters) => ((letters / wording::LETTERS_OF_A_PAGE).max(1) as f32, 14.0),
-            None => (book.pages.unwrap_or_default().max(1) as f32, 8.0),
+        let (pages, thinnest, thickest) = match book.letters {
+            Some(letters) => (
+                (letters / wording::LETTERS_OF_A_PAGE).max(1) as f32,
+                3.0,
+                14.0,
+            ),
+            None => (book.pages.unwrap_or_default().max(1) as f32, 0.0, 8.0),
         };
-        let thick = ((pages / 80.0).log2() * 3.0).clamp(0.0, thickest);
+        let thick = ((pages / 80.0).log2() * 3.0).clamp(0.0, thickest - thinnest) + thinnest;
         let varied = varied && book.letters.is_none();
         let varied = if varied { variation(book, 0, 9.0) } else { 0.0 };
         let text = self.words_size() * 1.25;

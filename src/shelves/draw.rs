@@ -7,7 +7,8 @@
 use super::foot;
 use super::plan::{
     AFTER_NUMBER, BOARD, BOARD_MARGIN, BOARD_SHADOW, FIRST_BOOK, Hole, Lost, RIBBON_ABOVE, Row,
-    Run, SERIES_ON_COVER, SPINE_FOOT, Standing, UPRIGHT_LINE, Words, cover_words_size, words_size,
+    Run, SERIES_ON_COVER, SPINE_FOOT, Standing, TITLE_LINE, UPRIGHT_LINE, Words, cover_words_size,
+    words_size,
 };
 use super::{Message, Shelf, Shelves, Spot, Target};
 use crate::i18n::t;
@@ -34,6 +35,7 @@ use iced::{
     Renderer, Size, Vector,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::ffi::OsStr;
 
 /// For words on one line. iced cuts them after each letter without an end.
 const ONE_LINE: Size = Size::new(10_000.0, 1_000.0);
@@ -201,8 +203,8 @@ impl Tones {
 }
 
 /// The colour of a book bound in cloth, among those of the approved drawing. It
-/// goes with the name of the file, so it never changes.
-fn cloth(book: &Book) -> [u8; 3] {
+/// goes with the name of its file or of its series, so it never changes.
+fn cloth(name: &OsStr) -> [u8; 3] {
     const CLOTHS: [[u8; 3]; 7] = [
         [0x2f, 0x4a, 0x66],
         [0x4a, 0x6b, 0x57],
@@ -212,7 +214,6 @@ fn cloth(book: &Book) -> [u8; 3] {
         [0xa8, 0x55, 0x3e],
         [0x66, 0x71, 0x3f],
     ];
-    let name = book.path.file_name().unwrap_or_default();
     let sum = crc32fast::hash(name.as_encoded_bytes());
     CLOTHS[sum as usize % CLOTHS.len()]
 }
@@ -274,15 +275,19 @@ impl Painter<'_> {
     /// A run is one colour, so that what is read shows at a glance. Books that
     /// stand alone have their own.
     fn tones(&self, run: &Run, book: &Book) -> Tones {
-        let colour = match &run.shelf {
-            Shelf::Series(_) => self
-                .shelves
-                .library
-                .find(book.id)
-                .and_then(|(series, _)| series.books.iter().find_map(|book| book.colour)),
-            // Without a cover, a novel still has a colour of its own.
-            _ => book.colour.or_else(|| book.is_novel.then(|| cloth(book))),
+        let series = self.shelves.library.find(book.id);
+        let series = series.map(|(series, _)| series);
+        let series = series.filter(|series| !series.is_alone());
+        let colour = match (&run.shelf, series) {
+            (Shelf::Series(_), Some(series)) => series.books.iter().find_map(|book| book.colour),
+            _ => book.colour,
         };
+        // Without a cover, a novel still has a colour.
+        let colour = colour.or_else(|| {
+            let own = || book.path.file_name().unwrap_or_default();
+            let name = series.map_or_else(own, |series| OsStr::new(&series.name));
+            book.is_novel.then(|| cloth(name))
+        });
         Tones::new(colour)
     }
 
@@ -762,7 +767,7 @@ impl Painter<'_> {
         };
         let unit = self.unit();
         let size = words_size(unit, self.typo.scale);
-        let words = |content: String| canvas::Text {
+        let words = |content: String, size: f32| canvas::Text {
             content,
             color,
             size: Pixels(size),
@@ -771,32 +776,48 @@ impl Painter<'_> {
             shaping: text::Shaping::Advanced,
             ..canvas::Text::default()
         };
-        let Words::Spine { number, title, .. } = &standing.words else {
+        let Words::Spine {
+            number,
+            title,
+            size: title_size,
+            ..
+        } = &standing.words
+        else {
             return;
         };
         let mut foot = bounds.y + bounds.height - SPINE_FOOT * unit;
-        let on_its_side = |frame: &mut canvas::Frame, foot: f32, content: &str| {
+        let on_its_side = |frame: &mut canvas::Frame, at: Point, content: &str, size: f32| {
             frame.with_save(|frame| {
-                frame.translate(Vector::new(bounds.center_x(), foot));
+                frame.translate(Vector::new(at.x, at.y));
                 frame.rotate(Radians(-FRAC_PI_2));
-                frame.fill_text(words(content.to_string()));
+                frame.fill_text(words(content.to_string(), size));
             });
         };
+        let middle = bounds.center_x();
         if !number.is_empty() {
-            on_its_side(frame, foot, number);
+            on_its_side(frame, Point::new(middle, foot), number, size);
             foot -= wording::width(number, size, self.typo.regular) + AFTER_NUMBER * unit;
         }
-        if !is_upright(title) {
-            on_its_side(frame, foot, title);
-            return;
-        }
+        let title = match &title[..] {
+            [title] if is_upright(title) => title,
+            lines => {
+                // The first one is on the left, where the letters have their top.
+                let line = title_size * TITLE_LINE;
+                let first = middle - line * (lines.len() as f32 - 1.0) / 2.0;
+                for (rank, words) in lines.iter().enumerate() {
+                    let at = Point::new(first + line * rank as f32, foot);
+                    on_its_side(frame, at, words, *title_size);
+                }
+                return;
+            }
+        };
         let line = size * UPRIGHT_LINE;
         let top = foot - title.chars().count() as f32 * line;
         for (index, letter) in title.chars().enumerate() {
             frame.fill_text(canvas::Text {
                 position: Point::new(bounds.center_x(), top + (index as f32 + 0.5) * line),
                 align_x: text::Alignment::Center,
-                ..words(letter.to_string())
+                ..words(letter.to_string(), size)
             });
         }
     }

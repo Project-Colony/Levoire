@@ -22,7 +22,6 @@ fn book(id: i64, name: &str) -> Book {
         is_novel: false,
         letters: None,
         author: None,
-        around: None,
         small_pages: std::path::PathBuf::new(),
         copies: Vec::new(),
     }
@@ -380,12 +379,14 @@ fn the_number_of_a_spine_is_whole_and_leaves_room_for_the_ribbon() {
                 number,
                 title,
                 free,
+                ..
             } = &standing.words
             else {
                 panic!("a spine");
             };
             assert!(number == "112" || number.is_empty() && !title.is_empty());
-            assert!(!title.contains(' ') || !is_upright(title));
+            let title = title.join(" ");
+            assert!(!title.contains(' ') || !is_upright(&title));
             assert!(*free >= 14.0 * plan.unit, "{standing:?}");
         }
     }
@@ -439,6 +440,42 @@ fn novel(id: i64, path: &str, letters: u64) -> Series {
     }
 }
 
+/// For a novel, the title is the only name on the spine.
+#[test]
+fn a_long_title_uses_the_height_of_its_spine() {
+    let titled = |id, title: &str, letters| {
+        let mut series = novel(id, &format!("/l/Mer/{id}.epub"), letters);
+        series.books[0].title = title.into();
+        series
+    };
+    let long = "Vingt mille lieues sous les mers";
+    let mut library = library(vec![
+        titled(1, "Le Retour", 200_000),
+        titled(2, long, 200_000),
+        titled(3, long, 3_000_000),
+        titled(4, long, 3_000_000),
+    ]);
+    library.series[3].books[0].is_new = true;
+    let plan = plan(&library, (900.0, 560.0));
+    let run = plan.run(&Shelf::Novels("/l/Mer".into())).unwrap();
+    let words = |rank: usize| match &run.books[rank].words {
+        Words::Spine { title, free, .. } => (title.join(" "), title.len(), *free),
+        Words::Cover { .. } => panic!("a spine"),
+    };
+    assert_eq!(words(0).0, "Le Retour");
+    let kept = |rank| words(rank).0.trim_end_matches('…').trim_end().len();
+    assert!(kept(1) >= "Vingt mille".len(), "{:?}", words(1));
+    assert!(kept(2) >= "Vingt mille lieues".len(), "{:?}", words(2));
+    assert_eq!(words(2).1, 2, "on a thick spine");
+    for (rank, above) in [(1, UNDER_BAND), (2, UNDER_BAND), (3, ABOVE_WORDS)] {
+        assert!(
+            words(rank).2 >= (above - 0.5) * plan.unit,
+            "{:?}",
+            words(rank)
+        );
+    }
+}
+
 /// Novels stand under the name of their folder, as thick as they are long.
 #[test]
 fn novels_stand_by_folder_and_are_as_thick_as_they_are_long() {
@@ -461,6 +498,8 @@ fn novels_stand_by_folder_and_are_as_thick_as_they_are_long() {
         |ids: &[i64]| -> Vec<BookId> { ids.iter().map(|id| BookId::for_tests(*id)).collect() };
     let folder = Shelf::Novels("/l/Mer".into());
     assert_eq!(ids(folder.clone()), known(&[1, 2, 3]));
+    let count = wording::counted("count_novels", 3);
+    assert_eq!(plan.run(&folder).unwrap().label, format!("Mer, {count}"));
     assert_eq!(ids(Shelf::Novels(PathBuf::new())), known(&[4, 5]));
     assert_eq!(ids(Shelf::Alone), known(&[6]));
 
@@ -468,6 +507,13 @@ fn novels_stand_by_folder_and_are_as_thick_as_they_are_long() {
     let widths: Vec<f32> = books.iter().map(|standing| standing.bounds.width).collect();
     assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
     assert!(widths[2] < 2.0 * widths[0], "a logarithm");
+
+    // A folder of novels that is only called so.
+    let name = t("shelf_novels").to_uppercase();
+    let path = |rank| format!("/l/{name}/{rank}.epub");
+    let own = self::library(vec![novel(1, &path(1), 1), novel(2, &path(2), 1)]);
+    let own = self::plan(&own, (900.0, 560.0));
+    assert_eq!(own.rows[0].runs[0].label, name);
 
     // The whole shelf, with a height for each.
     let opened = plan_with(&library, (260.0, 560.0), Some(&folder), &[]);
