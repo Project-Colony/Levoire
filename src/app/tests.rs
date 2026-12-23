@@ -9,13 +9,15 @@ use crate::archive::tests::Cbz;
 use crate::library::Bookmark;
 use crate::picture::tests::page as picture;
 use ::image::ImageFormat;
+use ::image::RgbaImage;
 use iced::advanced::image::Renderer as _;
+use iced::advanced::renderer;
 use iced::keyboard::Key;
 use iced::keyboard::key::{Named, NativeCode, Physical};
-use iced::{Font, Pixels, Point, mouse};
+use iced::{Pixels, Point, mouse};
 use iced_test::Simulator;
 use iced_test::core::renderer::Headless;
-use iced_test::runtime::{Action as Runtime, image, task};
+use iced_test::runtime::{Action as Runtime, UserInterface, image, task, user_interface};
 use std::fs;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -47,11 +49,13 @@ impl Bench {
             .enable_all()
             .build()
             .unwrap();
+        // On a graphics card when the pictures ask for it: see `pictures.rs`.
+        let backend = std::env::var("LEVOIRE_RENDERER");
         let renderer = runtime
             .block_on(iced::Renderer::new(
-                Font::DEFAULT,
+                colony_ui::ui_font(),
                 Pixels(16.0),
-                Some("tiny-skia"),
+                Some(backend.as_deref().unwrap_or("tiny-skia")),
             ))
             .unwrap();
         let books = folder.path().join("books");
@@ -188,6 +192,48 @@ impl Bench {
         };
         FONTS.call_once(|| settings.fonts = colony_ui::fonts::BYTES.map(Into::into).into());
         Simulator::with_size(settings, self.app.size, self.app.view())
+    }
+
+    /// The window as a screen of this scale shows it, with the pointer somewhere
+    /// and after some keys.
+    pub fn draw(&mut self, scale: f32, pointer: Option<Point>, keys: &[Named]) -> RgbaImage {
+        // It loads the fonts.
+        drop(self.ui());
+        let theme = self.app.theme();
+        let style = renderer::Style {
+            text_color: theme.palette().text,
+        };
+        let size = self.app.size;
+        let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+        let cache = user_interface::Cache::default();
+        let view = self.app.view();
+        let mut ui = UserInterface::build(view, size, cache, &mut self.renderer);
+        let keys = keys.iter();
+        let mut events: Vec<Event> = keys
+            .flat_map(|key| iced_test::simulator::tap_key(*key, None))
+            .collect();
+        let redraw = window::Event::RedrawRequested(Instant::now());
+        events.push(Event::Window(redraw));
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let mut said = Vec::new();
+        let _ = ui.update(
+            &events,
+            cursor,
+            &mut self.renderer,
+            &mut clipboard,
+            &mut said,
+        );
+        let pixels = |length: f32| (length * scale).round() as u32;
+        let (width, height) = (pixels(size.width), pixels(size.height));
+        let mut picture = Vec::new();
+        // On a graphics card, some pictures are only there the second time.
+        for _ in 0..2 {
+            ui.draw(&mut self.renderer, &theme, &style, cursor);
+            let size = Size::new(width, height);
+            let ground = theme.palette().background;
+            picture = self.renderer.screenshot(size, scale, ground);
+        }
+        RgbaImage::from_raw(width, height, picture).unwrap()
     }
 
     /// Sends events to the window as it is, with the pointer at a place.

@@ -5,8 +5,6 @@ use super::*;
 use crate::i18n::t_with;
 use crate::reader::{Mode, Position};
 use ::image::{DynamicImage, Rgb, RgbImage};
-use iced::advanced::renderer;
-use iced_test::runtime::{UserInterface, user_interface};
 use std::io::Cursor;
 
 /// Pages of a strip, tall enough for several screens.
@@ -588,7 +586,7 @@ fn no_line_shows_between_the_pages_of_a_strip() {
             bench.point(Point::new(1.0, 100.0), [wheel(-1.7)]);
             bench.settle_for(2);
             let columns = bench.reader().strip_columns();
-            let picture = bench.draw_at(scale, (pixels.0 as u32, pixels.1 as u32));
+            let picture = bench.draw(scale, None, &[]);
             let (left, right) = ((columns.0 * scale).round(), (columns.1 * scale).round());
             // Not under the thin line at the right edge.
             let right = right.min(pixels.0 as f32 - 8.0 * scale);
@@ -600,29 +598,5 @@ fn no_line_shows_between_the_pages_of_a_strip() {
             let count = dark.len();
             assert!(count == 0, "{count} in {ends:?}, {pixels:?} x{scale}");
         }
-    }
-}
-
-impl Bench {
-    /// The window as a screen of this scale shows it.
-    fn draw_at(&mut self, scale: f32, (width, height): (u32, u32)) -> ::image::RgbaImage {
-        let theme = self.app.theme();
-        let style = renderer::Style {
-            text_color: iced::Color::WHITE,
-        };
-        let cache = user_interface::Cache::default();
-        let mut ui =
-            UserInterface::build(self.app.view(), self.app.size, cache, &mut self.renderer);
-        ui.draw(
-            &mut self.renderer,
-            &theme,
-            &style,
-            mouse::Cursor::Unavailable,
-        );
-        drop(ui);
-        let bytes = self
-            .renderer
-            .screenshot(Size::new(width, height), scale, iced::Color::BLACK);
-        ::image::RgbaImage::from_raw(width, height, bytes).unwrap()
     }
 }

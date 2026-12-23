@@ -3,10 +3,6 @@
 
 /// The screen stays on until this is dropped.
 #[derive(Debug)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(dead_code, reason = "only Linux has the service")
-)]
 pub struct Awake {
     #[cfg(target_os = "linux")]
     held: Option<(zbus::Connection, u32)>,

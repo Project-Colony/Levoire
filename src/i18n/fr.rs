@@ -263,7 +263,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "steady_strip_only",
-        "Seule une bande peut défiler seule. L affiche le livre ainsi.",
+        "Le défilement automatique est pour les bandes. L affiche le livre ainsi.",
     ),
     ("steady_pace", "{seconds} s par écran"),
     ("steady_paused", "En pause. A reprend."),

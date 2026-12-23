@@ -4,6 +4,8 @@
 //! LEVOIRE_PICTURES=/some/folder cargo test --release -- --ignored pictures
 //! ```
 //!
+//! `LEVOIRE_RENDERER=wgpu` draws them with the graphics card.
+//!
 //! The books in them are drawn here: a few shapes, in the colours of the
 //! approved drawing.
 
@@ -289,7 +291,6 @@ impl Bench {
             || std::env::temp_dir().join("levoire-pictures"),
             PathBuf::from,
         );
-        let theme = self.app.theme();
         // For what the window does of them, which the picture below does not see.
         let mut ui = self.ui();
         for key in keys {
@@ -299,17 +300,9 @@ impl Bench {
         for message in messages {
             self.send(message);
         }
-        let mut ui = self.ui();
-        if let Some(pointer) = pointer {
-            ui.point_at(pointer);
-        }
-        for key in keys {
-            ui.tap_key(*key);
-        }
-        let snapshot = ui.snapshot(&theme).unwrap();
-        // It would be compared with the one of the last time.
-        let _ = fs::remove_file(folder.join(format!("{name}-tiny-skia.png")));
-        assert!(snapshot.matches_image(folder.join(name)).unwrap());
+        fs::create_dir_all(&folder).unwrap();
+        let picture = self.draw(2.0, pointer, keys);
+        picture.save(folder.join(format!("{name}.png"))).unwrap();
     }
 
     fn preference(&mut self, change: Change) {
