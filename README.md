@@ -12,15 +12,17 @@
 Levoire reads the CBZ, CBR, CB7 and CBT files of the folders you choose, and
 folders of pictures, and leaves them where they are. What you are reading faces
 you on the first shelf, with a ribbon at your place. Under it, each series is a
-row of numbered spines, in a full colour once read and a pale one before. An open book leaves nothing on the screen but the
-page and a thin line for the progress.
+row of numbered spines, in a full colour once read and a pale one before. An
+open book leaves nothing on the screen but the page and a thin line for the
+progress.
 
 ![The shelves: three covers with a red ribbon at your place, rows of spines under them, and the last book open at the right](assets/screenshots/shelves.png)
 
 > **Status:** no version is released yet. The automatic tests cover the library,
 > the reading and the window, and run on Linux and Windows. Nobody has used
 > Levoire on a real desktop yet, and the code for macOS has only been
-> type-checked. EPUB and PDF are planned, and not read yet.
+> type-checked. CBR and CB7 were tried with small archives made for the tests,
+> not with files from a real library. EPUB and PDF are planned, and not read yet.
 
 ## What it does
 
@@ -29,14 +31,16 @@ page and a thin line for the progress.
   opens too. CBR and CB7 need `bsdtar`, which Windows and macOS have; on Linux it
   is in the package `libarchive` (Arch), `libarchive-tools` (Debian, Ubuntu) or
   `bsdtar` (Fedora). A folder with several books is a series, in natural order
-  (10 after 9). Right in the folder you choose, only books with the same words
-  before their number go together. `ComicInfo.xml` gives the titles, the numbers
+  (10 after 9). Right in the folder you choose, only books with the same title
+  and another number go together. `ComicInfo.xml` gives the titles, the numbers
   and the direction. A new file shows up by itself.
 - A shelf shows the state of your reading. The far chapters of a long series are
-  bound into thick volumes, such as `1-60`, which open with a click. A chapter
-  that came after your last reading has a band of paper, a number that is absent
-  leaves an empty place, and a file that is gone keeps its spine, in grey with a
-  dashed outline, when you had opened it.
+  bound into thick volumes, such as `1-60`. A click opens one, and its chapters
+  stand on as many shelves as they need. A chapter that came after your last
+  reading has a band of paper, a number that is absent leaves an empty place, and
+  a file that is gone keeps its spine, in grey with a dashed outline, when you had
+  opened it. A volume that holds some of these shows it too, and its card counts
+  them.
 - It shows one page at a time, or one long strip for manhwa. The mode is
   guessed from the pages of each book, and your correction is kept for the
   series, which is a folder. The strip goes on into the next chapter, and the
@@ -59,14 +63,17 @@ page and a thin line for the progress.
 
 ![A page of a strip, with the controls that come when the pointer reaches an edge](assets/screenshots/strip.png)
 
-A damaged page shows a message in its place and the others can still be read.
+A damaged page shows a message in its place and the others can still be read. When
+an archive is cut or broken, Levoire reads the pages it finds, says that the rest
+is missing, and does not count the book as read by itself.
 Files are read with limits: 8 GB and 20,000 entries for an archive, 4 GB once a
 CBR or a CB7 is unpacked, 200 MB and 100 million pixels for a page. An archive
 with a password is not opened.
 
-`levoire resume` opens the last book at your place. On Linux, Preferences,
-General shows the line that gives this command a key in Hyprland, and has a switch
-that adds Levoire to the "Open with" list of the file manager.
+`levoire resume` opens the last book at your place, also when it is not in one of
+your folders. On Linux, Preferences, General shows the line that gives this
+command a key in Hyprland, and has a switch that adds Levoire to the "Open with"
+list of the file manager.
 
 `levoire FILE` opens a book, in the window that is already open if there is one
 (on Windows, each launch has its own window). Wayland does not let that window
