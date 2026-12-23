@@ -837,11 +837,14 @@ fn the_end_of_the_last_chapter_is_read_and_leads_back_to_the_shelves() {
 fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
     let mut bench = small_library();
     let next = bench.book("Ch 2.cbz").id;
-    bench.app.send(Command::AddBookmark {
-        book: next,
-        place: Place::default(),
-        note: "old note".into(),
-    });
+    bench.app.send(Command::AddBookmark(
+        next,
+        crate::library::NewMark {
+            place: Place::default(),
+            note: "old note".into(),
+            ..Default::default()
+        },
+    ));
     bench.open_first();
     bench.key(Named::End);
     bench.settle();
@@ -866,11 +869,14 @@ fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
 fn a_bookmark_taken_away_can_come_back() {
     let mut bench = volumes();
     let id = bench.book("Tome 1.cbz").id;
-    bench.app.send(Command::AddBookmark {
-        book: id,
-        place: page(0),
-        note: "the bridge".into(),
-    });
+    bench.app.send(Command::AddBookmark(
+        id,
+        crate::library::NewMark {
+            place: page(0),
+            note: "the bridge".into(),
+            ..Default::default()
+        },
+    ));
     bench.open_first();
     bench.press(Key::Character("d".into()), keyboard::Modifiers::COMMAND);
     bench.settle();
@@ -906,6 +912,7 @@ fn starting_over_by_mistake_loses_no_place() {
         place: page(7),
         share: 0.8,
         is_read: false,
+        around: None,
     });
     bench.settle();
 

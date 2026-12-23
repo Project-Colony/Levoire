@@ -102,6 +102,21 @@ pub fn volume_facts(books: &[Book], absent: usize) -> Option<String> {
     (!facts.is_empty()).then(|| facts.join(", "))
 }
 
+/// A page of a paperback has around so many letters.
+pub const LETTERS_OF_A_PAGE: u64 = 1_800;
+
+/// "about 320 printed pages", for the length of a novel.
+pub fn length(letters: u64) -> String {
+    let pages = letters.div_ceil(LETTERS_OF_A_PAGE).max(1);
+    // Nobody counts them one by one.
+    let pages = if pages > 50 {
+        (pages + 5) / 10 * 10
+    } else {
+        pages
+    };
+    counted("count_printed_pages", pages as usize)
+}
+
 /// For a damaged file that lost some of its pages, with how many are left.
 pub fn damage(pages: usize) -> String {
     counted("book_partial", pages)

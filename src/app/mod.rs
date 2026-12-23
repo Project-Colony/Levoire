@@ -22,7 +22,7 @@ use crate::open_with;
 use crate::platform;
 use crate::preferences::{self, Language, Prefs};
 use crate::reading::{self, Action, Desk, Reader};
-use crate::shelves::{self, FootKind, Shelves, Spot, Target};
+use crate::shelves::{self, FootKind, Shelf, Shelves, Spot, Target};
 use crate::single_instance::{Request, Requests};
 use crate::wording;
 use colony_ui::preferences::Change;
@@ -409,7 +409,7 @@ impl App {
                 Some(spot) => self.open_from_shelf(&spot),
                 None => Task::none(),
             },
-            Message::AllShelves => self.shelves.open_series(None).map(Message::Shelves),
+            Message::AllShelves => self.shelves.open_shelf(None).map(Message::Shelves),
             Message::CloseVolume => self.shelves.close_volume().map(Message::Shelves),
 
             Message::Undo => self.undo(),
@@ -789,6 +789,7 @@ impl App {
         self.keep_pace();
         let (mut reader, task) = Reader::open(book, choice, None, self.now);
         reader.set_pace(self.prefs.seconds_per_screen);
+        reader.set_novel_choice(self.prefs.novels);
         self.reader = Some(reader);
         Task::batch([self.arrange(), task.map(Message::Reading)])
     }
@@ -836,6 +837,7 @@ impl App {
             self.keep_pace();
             let (mut reader, task) = Reader::open(book, choice, at, self.now);
             reader.set_pace(self.prefs.seconds_per_screen);
+            reader.set_novel_choice(self.prefs.novels);
             if is_secret {
                 reader.leave_no_trace();
             }
@@ -906,6 +908,9 @@ impl App {
         match &message {
             reading::Message::Do(Action::Close) => return self.close_book(),
             reading::Message::Do(Action::Fullscreen) => return self.toggle_fullscreen(),
+            reading::Message::Do(Action::Copy(words)) => {
+                return self.update(Message::Copy(words.clone()));
+            }
             // The button of the offer at the end says so.
             reading::Message::Do(action) | reading::Message::Key(action)
                 if matches!(action, Action::Chapter(true) | Action::Step(true))
@@ -931,7 +936,19 @@ impl App {
             }
             _ => {}
         }
-        self.with_reader(|reader, desk| reader.update(message, desk))
+        let task = self.with_reader(|reader, desk| reader.update(message, desk));
+        self.keep_novel_choice();
+        task
+    }
+
+    /// Keeps how the novels are shown, for all of them.
+    fn keep_novel_choice(&mut self) {
+        if let Some(reader) = &self.reader
+            && reader.novel_choice() != self.prefs.novels
+        {
+            self.prefs.novels = reader.novel_choice();
+            self.save_preferences();
+        }
     }
 
     // The shelves.
@@ -942,9 +959,9 @@ impl App {
                 let spot = spot.clone();
                 return self.open_from_shelf(&spot);
             }
-            shelves::Message::Press(Target::Name(folder)) => {
-                let folder = folder.clone();
-                return self.shelves.open_series(Some(folder)).map(Message::Shelves);
+            shelves::Message::Press(Target::Name(shelf)) => {
+                let shelf = shelf.clone();
+                return self.shelves.open_shelf(Some(shelf)).map(Message::Shelves);
             }
             shelves::Message::Press(Target::Foot(FootKind::OpenFile)) => {
                 return self.update(Message::PickFile);
@@ -989,6 +1006,14 @@ impl App {
             return Task::none();
         };
         let id = sheet.book;
+        let around = match &action {
+            SheetAction::At(place) => {
+                let mut marks = sheet.bookmarks.iter();
+                let mark = marks.find(|mark| mark.place == *place);
+                mark.and_then(|mark| mark.around.clone())
+            }
+            _ => None,
+        };
         let Some((series, index)) = self.library().find(id) else {
             self.sheet = None;
             return Task::none();
@@ -1004,7 +1029,13 @@ impl App {
             SheetAction::Open => return self.open(book, choice, None),
             SheetAction::FromStart => return self.open_at(book, choice, Place::default()),
             SheetAction::Secretly => return self.open_as(book, choice, None, true),
-            SheetAction::At(place) => return self.open_at(book, choice, place),
+            SheetAction::At(place) => {
+                let task = self.open_at(book, choice, place);
+                if let Some(reader) = &mut self.reader {
+                    reader.look_for(around);
+                }
+                return task;
+            }
             SheetAction::Read(read) => {
                 let (mark, key): (fn(Progress) -> Progress, _) = if read {
                     (Progress::marked_read, "marked_read")
@@ -1048,7 +1079,8 @@ impl App {
                 self.say(t("cover_forgotten").to_string(), false);
             }
             SheetAction::WholeSeries => {
-                return self.shelves.open_series(Some(folder)).map(Message::Shelves);
+                let shelf = Shelf::Series(folder);
+                return self.shelves.open_shelf(Some(shelf)).map(Message::Shelves);
             }
         }
         Task::none()

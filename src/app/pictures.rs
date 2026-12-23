@@ -9,6 +9,7 @@
 //! The books in them are drawn here: a few shapes, in the colours of the
 //! approved drawing.
 
+mod novel;
 mod strip;
 
 use super::tests::Bench;
@@ -460,7 +461,7 @@ fn shelf_pictures(bench: &mut Bench) {
     let series = bench.app.library().find(bench.book_id("Ch 12.cbz"));
     let folder = series.unwrap().0.folder.clone();
     bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
-        folder,
+        shelves::Shelf::Series(folder),
     ))));
     bench.resize(Size::new(1_160.0, 860.0));
     bench.settle();
@@ -664,7 +665,7 @@ fn long_name_pictures(bench: &mut Bench) {
     let one_read = bench.app.library().find(bench.book_id("Lookism Ch.1.cbz"));
     let folder = one_read.unwrap().0.folder.clone();
     bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
-        folder,
+        shelves::Shelf::Series(folder),
     ))));
     bench.settle();
     bench.picture("53-series-with-one-read");
@@ -829,11 +830,14 @@ fn truth_pictures() {
         fs::rename(&gone, away.join(gone.file_name().unwrap())).unwrap();
     }
     for name in ["Ch 61.cbz", "Tome 2.cbz"] {
-        bench.app.send(Command::AddBookmark {
-            book: bench.book_id(name),
-            place: Place::default(),
-            note: "Le pont".into(),
-        });
+        bench.app.send(Command::AddBookmark(
+            bench.book_id(name),
+            crate::library::NewMark {
+                place: Place::default(),
+                note: "Le pont".into(),
+                ..Default::default()
+            },
+        ));
     }
     let mut maker = Shelfmaker::new(&mut bench);
     maker.book("Série A/Ch 81.cbz", 1, VIOLET);
@@ -911,7 +915,7 @@ fn truth_pictures() {
     bench.key(Named::Escape);
     let folder = series(&bench, "Série A/Ch 1.cbz");
     bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
-        folder,
+        shelves::Shelf::Series(folder),
     ))));
     bench.resize(Size::new(1_160.0, 860.0));
     bench.settle();
@@ -982,11 +986,14 @@ fn lost_pictures() {
     focus(&mut bench, "Série A/Ch 45.cbz");
     bench.picture("96-many-gone-card");
     let marked = bench.book_id("Série A/Ch 5.cbz");
-    bench.app.send(Command::AddBookmark {
-        book: marked,
-        place: Place::default(),
-        note: String::new(),
-    });
+    bench.app.send(Command::AddBookmark(
+        marked,
+        crate::library::NewMark {
+            place: Place::default(),
+            note: String::new(),
+            ..Default::default()
+        },
+    ));
     bench.settle();
     bench.send(Message::Refresh);
     bench.settle();
@@ -1053,6 +1060,7 @@ fn lost_pictures() {
         place,
         share,
         is_read: false,
+        around: None,
     });
     bench.settle();
     bench.type_text("l");

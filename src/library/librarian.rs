@@ -13,7 +13,8 @@ use super::store::{
 };
 use super::watch::Watch;
 use super::{
-    Book, BookId, Bookmark, BookmarkId, Folder, Library, Outside, Place, Progress, SeriesChoice,
+    Book, BookId, Bookmark, BookmarkId, Folder, Library, NewMark, Outside, Place, Progress,
+    SeriesChoice,
 };
 use crate::NAME;
 use crate::archive::{self, BookError, unpack};
@@ -88,6 +89,8 @@ pub enum Command {
         share: f64,
         /// Its end was reached by reading, wherever the reader is now.
         is_read: bool,
+        /// The letters that follow the place, in a novel.
+        around: Option<String>,
     },
     /// Marks books as read or not, puts them back on their shelf, or gives them
     /// what they had before.
@@ -133,11 +136,7 @@ pub enum Command {
     ForgetCover(PathBuf),
     /// Answered by [`Event::Bookmarks`], like the three that follow.
     ListBookmarks(BookId),
-    AddBookmark {
-        book: BookId,
-        place: Place,
-        note: String,
-    },
+    AddBookmark(BookId, NewMark),
     SetNote {
         book: BookId,
         bookmark: BookmarkId,
@@ -179,7 +178,7 @@ impl Command {
             Self::SavePlace { .. }
             | Self::SetProgress(_)
             | Self::SetChoice { .. }
-            | Self::AddBookmark { .. }
+            | Self::AddBookmark(..)
             | Self::SetNote { .. }
             | Self::RemoveBookmark { .. }
             | Self::SetShifted { .. }
@@ -533,9 +532,11 @@ impl Keeper {
                 place,
                 share,
                 is_read,
+                around,
             } => {
                 self.outdated = true;
-                self.store.save_place(book, place, share, is_read)
+                self.store
+                    .save_place(book, place, share, is_read, around.as_deref())
             }
             Command::SetShifted { book, shifted } => {
                 self.outdated = true;
@@ -585,8 +586,8 @@ impl Keeper {
                 self.store.set_choice(&folder, choice)
             }
             Command::ListBookmarks(book) => self.list_bookmarks(book, None),
-            Command::AddBookmark { book, place, note } => {
-                let added = self.store.add_bookmark(book, place, &note)?;
+            Command::AddBookmark(book, mark) => {
+                let added = self.store.add_bookmark(book, &mark)?;
                 self.list_bookmarks(book, Some(added))
             }
             Command::SetNote {

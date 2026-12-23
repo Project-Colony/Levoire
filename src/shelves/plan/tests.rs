@@ -19,6 +19,10 @@ fn book(id: i64, name: &str) -> Book {
         is_new: false,
         is_marked: false,
         is_shifted: false,
+        is_novel: false,
+        letters: None,
+        author: None,
+        around: None,
         small_pages: std::path::PathBuf::new(),
         copies: Vec::new(),
     }
@@ -78,7 +82,7 @@ fn library(series: Vec<Series>) -> Library {
 fn plan_with(
     library: &Library,
     size: (f32, f32),
-    opened: Option<&str>,
+    opened: Option<&Shelf>,
     shown: &[(Shelf, BookId)],
 ) -> Plan {
     Plan::new(
@@ -87,7 +91,7 @@ fn plan_with(
             size: size.into(),
             header: 72.0,
             typo: Typography::current(),
-            opened: opened.map(Path::new),
+            opened,
             starts: &HashMap::new(),
             unbound: None,
             shown,
@@ -223,7 +227,7 @@ fn an_absent_chapter_leaves_its_place_empty() {
         count: 2,
     }];
     let shelf = Shelf::Series("/l/A".into());
-    for opened in [None, Some("/l/A")] {
+    for opened in [None, Some(&Shelf::Series("/l/A".into()))] {
         let plan = plan_with(&library, (1_160.0, 700.0), opened, &[]);
         let run = plan.run(&shelf).unwrap();
         let (place, numbers) = &run.gaps[0];
@@ -318,7 +322,12 @@ fn a_book_that_must_show_moves_its_run() {
 #[test]
 fn a_whole_series_shows_every_book_once() {
     let library = library(vec![series("A", 1, 80, 11), alone(200)]);
-    let plan = plan_with(&library, (782.0, 560.0), Some("/l/A"), &[]);
+    let plan = plan_with(
+        &library,
+        (782.0, 560.0),
+        Some(&Shelf::Series("/l/A".into())),
+        &[],
+    );
     let shown: Vec<BookId> = plan
         .rows
         .iter()

@@ -136,8 +136,16 @@ pub struct Book {
     /// From `ComicInfo.xml`, or the name of the file.
     pub title: String,
     pub number: Option<Number>,
-    /// `None` until the book has been examined, or when it has a problem.
+    /// `None` until the book has been examined, or when it has a problem. The
+    /// chapters of a novel.
     pub pages: Option<usize>,
+    /// A novel, as far as is known.
+    pub is_novel: bool,
+    /// How many letters a novel has.
+    pub letters: Option<u64>,
+    pub author: Option<String>,
+    /// The letters that follow the place, in a novel.
+    pub around: Option<String>,
     /// Why it cannot be read, when it cannot.
     pub problem: Option<BookError>,
     /// Its file is damaged, and lost some of its pages.
@@ -208,6 +216,30 @@ pub struct Bookmark {
     /// Can be empty.
     pub note: String,
     pub created: i64,
+    /// The letters that follow the place, in a novel.
+    pub around: Option<String>,
+    /// Its sentence there. Empty in a comic.
+    pub sentence: String,
+}
+
+/// A bookmark to add.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewMark {
+    pub place: Place,
+    pub note: String,
+    pub around: Option<String>,
+    pub sentence: String,
+}
+
+impl From<Bookmark> for NewMark {
+    fn from(mark: Bookmark) -> Self {
+        Self {
+            place: mark.place,
+            note: mark.note,
+            around: mark.around,
+            sentence: mark.sentence,
+        }
+    }
 }
 
 impl Book {
@@ -375,7 +407,7 @@ impl Library {
         reading
     }
 
-    /// The books whose title, or the name of their series, holds every word of
+    /// The books whose title, author or name of their series holds every word of
     /// `query`, whatever the accents and capitals. Each comes with its series.
     pub fn search(&self, query: &str) -> Vec<(&Series, &Book)> {
         let query = natural::fold(query);
@@ -391,9 +423,11 @@ impl Library {
                 let found = series.books.iter().filter(move |book| {
                     let title = natural::fold(&book.title);
                     let file = natural::fold(&file_stem(&book.path));
-                    words.iter().all(|word| {
-                        name.contains(word) || title.contains(word) || file.contains(word)
-                    })
+                    let author = natural::fold(book.author.as_deref().unwrap_or_default());
+                    let names = [&name, &title, &file, &author];
+                    words
+                        .iter()
+                        .all(|word| names.iter().any(|name| name.contains(word)))
                 });
                 found.map(move |book| (series, book))
             })
@@ -436,6 +470,7 @@ pub mod tests {
             is_marked: false,
             finished_on: None,
             is_shifted: false,
+            around: None,
             progress: Progress::default(),
         }
     }
@@ -450,6 +485,9 @@ pub mod tests {
                 volume: None,
                 cover: true,
                 colour: Some([1, 2, 3]),
+                letters: None,
+                author: None,
+                series: None,
             })),
             ..stored(id, path)
         }

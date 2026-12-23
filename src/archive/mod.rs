@@ -14,12 +14,14 @@ pub mod unpack;
 
 pub use comic_info::ComicInfo;
 
+use crate::epub::{self, CONTAINER, Novel};
 use crate::i18n::{t, t_with};
 use crate::library::natural;
 use crate::picture::PageError;
 use crate::wording;
 use container::Container;
 use shared_file::SharedFile;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,9 @@ use zip::result::ZipError;
 use zip::{ZipArchive, ZipReadOptions};
 
 /// The formats Levoire opens, as file extensions.
-pub const EXTENSIONS: &[&str] = &["cbz", "cbr", "cb7", "cbt"];
+pub const EXTENSIONS: &[&str] = &["cbz", "cbr", "cb7", "cbt", "epub"];
+/// The one of a novel, which can also be a comic.
+const NOVEL_EXTENSION: &str = "epub";
 
 /// The largest archive. The biggest scanned volumes are around 2 GB.
 const MAX_FILE: u64 = 8 << 30;
@@ -69,6 +73,10 @@ pub enum BookError {
     NoPages,
     /// The archive is protected by a password.
     Locked,
+    /// Only the program of the shop that sold it can open it.
+    Protected,
+    /// A novel without a word.
+    NoText,
     /// bsdtar, which unpacks this kind of archive, is not on this computer.
     NoTool,
     /// The disk has no room to unpack the archive.
@@ -87,6 +95,8 @@ impl BookError {
             Self::TooLarge => t("book_too_large").to_string(),
             Self::NoPages => t("book_no_pages").to_string(),
             Self::Locked => t("book_locked").to_string(),
+            Self::Protected => t("book_protected").to_string(),
+            Self::NoText => t("book_no_text").to_string(),
             Self::NoTool => t("book_no_tool").to_string(),
             Self::NoRoom => t("book_no_room").to_string(),
             Self::NotSupported => t("book_not_supported").to_string(),
@@ -106,6 +116,13 @@ impl From<io::Error> for BookError {
     }
 }
 
+/// What a file turns out to be, once open.
+#[derive(Debug)]
+pub enum Opened {
+    Pictures(Archive),
+    Text(Box<Novel>),
+}
+
 /// An open book. Cloning it is cheap, and each clone can be read on its own
 /// thread.
 #[derive(Debug, Clone)]
@@ -120,6 +137,10 @@ pub struct Archive {
 struct Contents {
     pages: Vec<Page>,
     info: Option<Entry>,
+    /// What the EPUB says of a comic, in place of `info`.
+    description: Option<ComicInfo>,
+    /// Every file of an EPUB, by its name.
+    files: HashMap<String, Named>,
     /// The archive's own list of files. A cut archive has none.
     index: Option<Arc<ZipArchiveMetadata>>,
     /// The archive is damaged or was cut, and only these pages came out of it.
@@ -133,6 +154,14 @@ struct Page {
     /// The checksum of its bytes. A CBZ says it. In the others it is made the
     /// first time the page is read, and a page of a folder has none.
     checksum: OnceLock<u32>,
+    size: u64,
+}
+
+/// A file of an EPUB.
+#[derive(Debug, Clone)]
+struct Named {
+    entry: Entry,
+    checksum: u32,
     size: u64,
 }
 
@@ -166,6 +195,12 @@ pub fn is_book(path: &Path) -> bool {
         .is_some_and(|extension| is_one_of(extension, EXTENSIONS))
 }
 
+/// Whether a file is a novel, as far as its name can tell.
+pub fn is_novel(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(NOVEL_EXTENSION))
+}
+
 fn is_one_of(extension: &str, list: &[&str]) -> bool {
     list.iter()
         .any(|known| known.eq_ignore_ascii_case(extension))
@@ -176,9 +211,16 @@ impl Archive {
         Self::open_while(path, &|| true)
     }
 
-    /// Unpacking a large archive takes a while: it stops once `is_wanted` says
-    /// no.
-    pub fn open_while(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
+    /// A comic. A novel has no pages of its own.
+    fn open_while(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
+        match open(path, is_wanted)? {
+            Opened::Pictures(archive) => Ok(archive),
+            Opened::Text(_) => Err(BookError::NoPages),
+        }
+    }
+
+    /// The file as it is, whatever is in it.
+    fn open_file(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
         // Asked before opening: opening a named pipe would wait forever.
         let metadata = fs::metadata(path)?;
         if metadata.is_dir() {
@@ -221,7 +263,7 @@ impl Archive {
     }
 
     fn new(file: Option<SharedFile>, mut contents: Contents) -> Result<Self, BookError> {
-        if contents.pages.is_empty() {
+        if contents.pages.is_empty() && contents.files.is_empty() {
             return Err(BookError::NoPages);
         }
         contents
@@ -234,6 +276,84 @@ impl Archive {
             file,
             contents: Arc::new(contents),
         })
+    }
+
+    /// The same file with these pages, in this order.
+    pub fn with_pages(&self, names: &[String], info: ComicInfo) -> Result<Self, BookError> {
+        let files = &self.contents.files;
+        let pages = names.iter().filter_map(|name| {
+            let file = files.get(name)?;
+            Some(Page {
+                name: name.clone(),
+                entry: file.entry.clone(),
+                checksum: OnceLock::from(file.checksum),
+                size: file.size,
+            })
+        });
+        let pages: Vec<Page> = pages.collect();
+        if pages.is_empty() {
+            return Err(BookError::NoPages);
+        }
+        Ok(Self {
+            contents: Arc::new(Contents {
+                pages,
+                description: Some(info),
+                files: files.clone(),
+                index: self.contents.index.clone(),
+                is_partial: self.contents.is_partial,
+                info: None,
+            }),
+            ..self.clone()
+        })
+    }
+
+    pub fn has_file(&self, name: &str) -> bool {
+        self.contents.files.contains_key(name)
+    }
+
+    /// A file of an EPUB, refused when it has more than `most` bytes.
+    pub fn file(&self, name: &str, most: u64) -> Result<Vec<u8>, PageError> {
+        let files = &self.contents.files;
+        let file = files.get(name).or_else(|| {
+            // Made on a system that does not tell capitals from small letters.
+            let mut files = files.iter();
+            let same = files.find(|(known, _)| known.eq_ignore_ascii_case(name));
+            same.map(|(_, file)| file)
+        });
+        self.read(&file.ok_or(PageError::Damaged)?.entry, most)
+    }
+
+    /// The whole file of a picture of an EPUB, still encoded.
+    pub fn picture(&self, name: &str) -> Result<Vec<u8>, PageError> {
+        self.file(name, MAX_PAGE)
+    }
+
+    /// The start of it, enough for its dimensions in most files.
+    pub fn picture_head(&self, name: &str) -> Result<Vec<u8>, PageError> {
+        let file = self.contents.files.get(name).ok_or(PageError::Damaged)?;
+        self.read_some(&file.entry, HEAD)
+    }
+
+    /// What tells a file of an EPUB from the others, in any version of the book.
+    pub fn file_key(&self, name: &str) -> PageKey {
+        let file = self.contents.files.get(name);
+        PageKey {
+            name: name.to_string(),
+            checksum: file.map(|file| file.checksum),
+            size: file.map_or(0, |file| file.size),
+        }
+    }
+
+    /// A number made from what there is to read, which finds the book again when
+    /// its description was changed. In an EPUB the words and the pictures are
+    /// known without opening them.
+    pub fn contents_key(&self) -> u64 {
+        if self.contents.files.is_empty() {
+            return pages_key(&self.page_keys());
+        }
+        let names = self.contents.files.keys();
+        let read = names.filter(|name| is_page(name) || is_document(name));
+        pages_key(&read.map(|name| self.file_key(name)).collect::<Vec<_>>())
     }
 
     /// Tells this book from the others opened since the program started. Its
@@ -327,6 +447,9 @@ impl Archive {
     }
 
     pub fn info(&self) -> ComicInfo {
+        if let Some(info) = &self.contents.description {
+            return info.clone();
+        }
         let Some(entry) = &self.contents.info else {
             return ComicInfo::default();
         };
@@ -432,11 +555,22 @@ pub fn pages_key(pages: &[PageKey]) -> u64 {
 pub fn glance(path: &Path) -> io::Result<(bool, Option<u64>)> {
     let file = SharedFile::new(File::open(path)?)?;
     let is_zip = Container::of(&file)? == Container::Zip;
-    let archive = is_zip.then(|| Archive::open(path).ok()).flatten();
+    let archive = is_zip.then(|| Archive::open_file(path, &|| true).ok());
     Ok((
         is_zip,
-        archive.map(|archive| pages_key(&archive.page_keys())),
+        archive.flatten().map(|archive| archive.contents_key()),
     ))
+}
+
+/// Opens a book of any kind. Unpacking a large archive takes a while: it stops
+/// once `is_wanted` says no.
+pub fn open(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Opened, BookError> {
+    let archive = Archive::open_file(path, is_wanted)?;
+    if archive.has_file(CONTAINER) {
+        epub::open(archive)
+    } else {
+        Ok(Opened::Pictures(archive))
+    }
 }
 
 /// Whether bsdtar has to unpack this file before it can be read.
@@ -456,18 +590,20 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
     }
 
     let mut contents = Contents::default();
+    let mut files = Vec::with_capacity(index.len());
     for number in 0..index.len() {
         let entry = index.entry(number).map_err(book_error)?;
         if !entry.is_dir() {
             let name = listed_name(&entry.name(), entry.name_raw());
-            contents.add(
-                name,
-                Entry::Listed(number),
-                Some(entry.crc32()),
-                entry.size(),
-            );
+            let file = Named {
+                entry: Entry::Listed(number),
+                checksum: entry.crc32(),
+                size: entry.size(),
+            };
+            files.push((name, file));
         }
     }
+    contents.add_all(files);
     contents.index = Some(index);
     Ok(contents)
 }
@@ -477,6 +613,7 @@ fn listed(file: &SharedFile) -> Result<Contents, BookError> {
 /// broken.
 fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
     let mut contents = Contents::default();
+    let mut files = Vec::new();
     let mut reader = BufReader::new(file.clone());
     let mut searched = 0;
 
@@ -486,8 +623,12 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
             Ok(Some(entry)) => {
                 if !entry.is_dir() {
                     let name = listed_name(&entry.name(), entry.name_raw());
-                    let place = Entry::Recovered(start);
-                    contents.add(name, place, Some(entry.crc32()), entry.size());
+                    let file = Named {
+                        entry: Entry::Recovered(start),
+                        checksum: entry.crc32(),
+                        size: entry.size(),
+                    };
+                    files.push((name, file));
                 }
                 // Dropping the entry moves the reader past its data.
                 true
@@ -506,13 +647,12 @@ fn recovered(file: &SharedFile) -> Result<Contents, BookError> {
         }
     }
 
-    if contents.pages.is_empty() {
+    let count = files.len();
+    contents.add_all(files);
+    if contents.pages.is_empty() && contents.files.is_empty() {
         return Err(BookError::Damaged);
     }
-    tracing::warn!(
-        "the archive has no index: {} pages found",
-        contents.pages.len()
-    );
+    tracing::warn!("the archive has no index: {count} files found");
     Ok(contents)
 }
 
@@ -536,6 +676,21 @@ fn find_header(reader: &mut BufReader<SharedFile>, most: u64) -> io::Result<bool
 }
 
 impl Contents {
+    /// The files of a ZIP: the pages of a comic, or all of them for an EPUB,
+    /// whose own list says what they are.
+    fn add_all(&mut self, files: Vec<(String, Named)>) {
+        if files.iter().any(|(name, _)| name == CONTAINER) {
+            let files = files.into_iter();
+            self.files = files
+                .map(|(name, file)| (name.replace('\\', "/"), file))
+                .collect();
+            return;
+        }
+        for (name, file) in files {
+            self.add(name, file.entry, Some(file.checksum), file.size);
+        }
+    }
+
     fn add(&mut self, name: String, entry: Entry, checksum: Option<u32>, size: u64) {
         if is_page(&name) {
             self.pages.push(Page {
@@ -577,6 +732,14 @@ pub fn is_page(name: &str) -> bool {
             is_one_of(extension, PAGE_EXTENSIONS) || is_one_of(extension, UNSUPPORTED_EXTENSIONS)
         });
     image && !hidden
+}
+
+/// Whether a file of an EPUB is one of its web pages.
+fn is_document(name: &str) -> bool {
+    file_name(name)
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| is_one_of(extension, &["xhtml", "html", "htm", "xml"]))
+        && !name.starts_with("META-INF/")
 }
 
 fn book_error(error: ZipError) -> BookError {

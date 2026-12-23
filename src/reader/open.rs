@@ -1,7 +1,8 @@
 //! Opening a book and learning the size of its pages, off the window's thread.
 
 use super::{Direction, Mode, Position};
-use crate::archive::{Archive, BookError};
+use crate::archive::{self, Archive, BookError};
+use crate::epub::Novel;
 use crate::library::{KnownSizes, Place};
 use crate::picture::{self, PageError, PageSize};
 use iced::futures::Stream;
@@ -67,7 +68,26 @@ impl OpenBook {
     }
 }
 
-/// Set when nobody waits for a book any more.
+/// What a file turns out to be.
+#[derive(Debug, Clone)]
+pub enum Opened {
+    Pictures(OpenBook),
+    Text(Arc<Novel>),
+}
+
+/// Does some long work away from the window. The work can ask whether somebody
+/// still waits for it: nobody does once this future is dropped. `None` when it
+/// failed.
+pub async fn aside<T: Send + 'static>(
+    work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> Option<T> {
+    let left = Arc::new(AtomicBool::new(false));
+    let _leaving = Leaving(left.clone());
+    let work = tokio::task::spawn_blocking(move || work(&|| !left.load(Ordering::Relaxed)));
+    work.await.ok()
+}
+
+/// Set when nobody waits any more.
 struct Leaving(Arc<AtomicBool>);
 
 impl Drop for Leaving {
@@ -79,26 +99,26 @@ impl Drop for Leaving {
 /// Opens a book and reads its description. `mode` is the one chosen or guessed
 /// before for this series. Without it, the pages are looked at, which takes a
 /// moment longer. Dropping the future stops the unpacking of an archive.
-pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<OpenBook, BookError> {
-    let left = Arc::new(AtomicBool::new(false));
-    let _leaving = Leaving(left.clone());
-    tokio::task::spawn_blocking(move || {
-        let archive = Archive::open_while(&path, &|| !left.load(Ordering::Relaxed))?;
+pub async fn open(path: PathBuf, mode: Option<Mode>) -> Result<Opened, BookError> {
+    let opened = aside(move |is_wanted| {
+        let archive = match archive::open(&path, is_wanted)? {
+            archive::Opened::Pictures(archive) => archive,
+            archive::Opened::Text(novel) => return Ok(Opened::Text(Arc::from(novel))),
+        };
         let info = archive.info();
         let mode = mode.unwrap_or_else(|| match info.direction {
             // Only a manga is read from right to left.
             Some(Direction::RightToLeft) => Mode::Page,
             _ => guess_mode(&archive),
         });
-        Ok(OpenBook {
+        Ok(Opened::Pictures(OpenBook {
             parts: archive.parts(&info),
             direction: info.direction,
             mode,
             archive,
-        })
-    })
-    .await
-    .unwrap_or(Err(BookError::Damaged))
+        }))
+    });
+    opened.await.unwrap_or(Err(BookError::Damaged))
 }
 
 /// The size of some pages of a book.
@@ -270,6 +290,15 @@ mod tests {
             .block_on(future)
     }
 
+    fn comic(
+        future: impl Future<Output = Result<Opened, BookError>>,
+    ) -> Result<OpenBook, BookError> {
+        run(future).map(|opened| match opened {
+            Opened::Pictures(book) => book,
+            Opened::Text(_) => panic!("a comic"),
+        })
+    }
+
     fn guess(sizes: &[(u32, u32)]) -> Option<Mode> {
         let sizes: Vec<_> = sizes
             .iter()
@@ -319,7 +348,7 @@ mod tests {
             book = book.file(&format!("{number}.jpg"), bytes.into_inner());
         }
         let path = book.save(&folder.path().join("a.cbz"));
-        run(open(path, None)).unwrap().mode
+        comic(open(path, None)).unwrap().mode
     }
 
     #[test]
@@ -358,16 +387,16 @@ mod tests {
             "<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>",
         );
 
-        let opened = run(open(plain.clone(), None)).unwrap();
+        let opened = comic(open(plain.clone(), None)).unwrap();
         assert_eq!((opened.mode, opened.direction), (Mode::Strip, None));
         assert_eq!(opened.parts, [(0, "a".into()), (1, "b".into())]);
-        let opened = run(open(plain, Some(Mode::Page))).unwrap();
+        let opened = comic(open(plain, Some(Mode::Page))).unwrap();
         assert_eq!(opened.mode, Mode::Page, "the choice comes first");
-        let opened = run(open(manga, None)).unwrap();
+        let opened = comic(open(manga, None)).unwrap();
         assert_eq!(opened.direction, Some(Direction::RightToLeft));
         assert_eq!(opened.mode, Mode::Page);
 
-        let missing = run(open(folder.path().join("none.cbz"), None));
+        let missing = comic(open(folder.path().join("none.cbz"), None));
         assert_eq!(missing.unwrap_err(), BookError::Missing);
     }
 
@@ -379,7 +408,7 @@ mod tests {
             .file("1.png", "one")
             .file("2.png", "two")
             .save(&folder.path().join("a.cbz"));
-        let book = run(open(path, Some(Mode::Page))).unwrap();
+        let book = comic(open(path, Some(Mode::Page))).unwrap();
         let saved = |page, (checksum, size): (Option<u32>, u64)| Place {
             position: Position { page, offset: 0.3 },
             checksum,

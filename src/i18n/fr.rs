@@ -8,8 +8,8 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "usage",
         "Utilisation\u{a0}: {bin} [OPTION | FICHIER | resume]\n\n\
          Sans option, {name} ouvre sa fenêtre. Avec un livre, il l’ouvre, dans la fenêtre\n\
-         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7 ou CBT, ou un\n\
-         dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre place.\n\n\
+         déjà là s’il y en a une. Un livre est un fichier CBZ, CBR, CB7, CBT ou\n\
+         EPUB, ou un dossier d’images. Avec le mot resume, il ouvre le dernier livre à votre place.\n\n\
          Options\u{a0}:\n\
          \x20 -h, --help     Affiche cette aide et quitte\n\
          \x20 -V, --version  Affiche la version et quitte",
@@ -123,12 +123,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Vos étagères sont vides"),
     (
         "empty_first_desc",
-        "Choisissez le dossier où vous rangez vos BD et vos manhwa. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7 et CBT, et dossiers d’images) et les laisse à leur place.",
+        "Choisissez le dossier où vous rangez vos BD, vos manhwa et vos romans. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7, CBT et EPUB, et dossiers d’images) et les laisse à leur place.",
     ),
     ("empty_no_books", "Aucun livre dans vos dossiers"),
     (
         "empty_no_books_desc",
-        "Levoire lit les fichiers CBZ, CBR, CB7 et CBT, et les dossiers d’au moins 3 images.",
+        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, et les dossiers d’au moins 3 images.",
     ),
     (
         "empty_no_books_later",
@@ -431,7 +431,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "Levoire lit les fichiers CBZ, CBR, CB7 et CBT, et les dossiers d’au moins 3 images.",
+        "Levoire lit les fichiers CBZ, CBR, CB7, CBT et EPUB, et les dossiers d’au moins 3 images.",
     ),
     (
         "book_locked",
@@ -707,7 +707,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     ("switch_on", "Activé"),
     ("switch_off", "Désactivé"),
-    ("open_with_types", "Pour les fichiers CBZ, CBR, CB7 et CBT."),
+    (
+        "open_with_types",
+        "Pour les fichiers CBZ, CBR, CB7, CBT et EPUB.",
+    ),
     (
         "open_with_desc",
         "Écrit un seul fichier, {path}. Un double clic ouvre toujours le même programme qu’avant\u{a0}: pour changer cela, choisissez Levoire dans les propriétés d’un fichier CBZ.",
@@ -754,4 +757,121 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "preferences_load_failed",
         "Impossible de lire les préférences enregistrées, les valeurs par défaut sont utilisées\u{a0}: {error}",
     ),
+    // Novels
+    (
+        "book_protected",
+        "La boutique qui a vendu ce livre l’a verrouillé\u{a0}: seul son propre programme peut l’ouvrir. Levoire ne le peut pas.",
+    ),
+    (
+        "book_no_text",
+        "Il n’y a aucun texte dans ce livre, donc rien à lire.",
+    ),
+    ("count_printed_pages", "Environ {count} pages imprimées"),
+    ("count_printed_pages_one", "Environ {count} page imprimée"),
+    ("count_novels", "{count} romans"),
+    ("count_novels_one", "{count} roman"),
+    ("shelf_novels", "Romans"),
+    ("shelf_other_novels", "Autres romans"),
+    (
+        "novel_place_lost",
+        "Ce livre a changé, et votre page n’y est plus. Voici à peu près où vous en étiez.",
+    ),
+    (
+        "novel_partial",
+        "Ce fichier est abîmé\u{a0}: il manque une partie du livre.",
+    ),
+    ("novel_chapter_lost", "Ce chapitre est illisible."),
+    ("novel_percent", "{percent}\u{a0}%"),
+    ("novel_place", "{part}, {percent}\u{a0}%"),
+    (
+        "novel_screens_left",
+        "encore {count} écrans dans le chapitre",
+    ),
+    (
+        "novel_screens_left_one",
+        "encore {count} écran dans le chapitre",
+    ),
+    ("novel_next", "Suite\u{a0}: {part}"),
+    ("novel_the_end", "Fin"),
+    (
+        "novel_address",
+        "Ce lien sort du livre, et Levoire ne va pas sur Internet\u{a0}:\n{address}",
+    ),
+    ("novel_copy_address", "Copier l’adresse"),
+    (
+        "novel_no_such_place",
+        "Ce lien mène à un endroit qui n’est pas dans le livre.",
+    ),
+    ("novel_no_link", "Il n’y a pas de lien sur cet écran."),
+    ("novel_note_in_book", "Aller à la note"),
+    ("novel_searching", "Recherche…"),
+    ("novel_not_found", "Absent de ce livre"),
+    ("novel_match", "Trouvé\u{a0}: {rank}"),
+    ("novel_find_hint", "Chercher dans le livre"),
+    ("novel_quote", "«\u{a0}{words}\u{a0}»"),
+    ("novel_copy_notes", "Tout copier"),
+    ("novel_no_picture", "Cette image ne peut pas être affichée."),
+    ("novel_picture", "Image\u{a0}: {words}"),
+    ("novel_size", "Lettres\u{a0}: {percent}\u{a0}%"),
+    ("novel_line_1", "Lignes serrées"),
+    ("novel_line_2", "Lignes habituelles"),
+    ("novel_line_3", "Lignes plus espacées"),
+    ("novel_line_4", "Lignes très espacées"),
+    ("novel_column_1", "Colonne étroite"),
+    ("novel_column_2", "Colonne habituelle"),
+    ("novel_column_3", "Colonne large"),
+    ("novel_justified", "Texte aligné des deux côtés"),
+    ("novel_left", "Texte aligné à gauche seulement"),
+    ("novel_serif", "Police de livre"),
+    ("novel_window_font", "Police de la fenêtre"),
+    ("control_letters_smaller", "Lettres plus petites"),
+    ("control_letters_larger", "Lettres plus grandes"),
+    ("control_letters_usual", "Taille habituelle"),
+    ("control_line_height", "Espace entre les lignes"),
+    ("control_column_width", "Largeur de la colonne"),
+    ("control_left", "Aligner à gauche seulement"),
+    ("control_justified", "Aligner des deux côtés"),
+    ("control_window_font", "Police de la fenêtre"),
+    ("control_serif", "Police de livre"),
+    ("control_go_to_percent", "Aller à un pourcentage"),
+    ("control_find", "Chercher dans le livre"),
+    ("control_contents", "Table des matières"),
+    ("control_match_before", "Le précédent"),
+    ("control_match_next", "Le suivant"),
+    ("panel_go_to_percent", "Aller à"),
+    ("panel_percent_hint", "0 à 100\u{a0}%"),
+    ("keys_novel", "Dans un roman, en plus"),
+    (
+        "keys_novel_screen",
+        "Écran suivant, à partir de la première ligne pas encore lue. Avec Maj, le précédent",
+    ),
+    (
+        "keys_contents",
+        "Table des matières, à côté du fil à droite. Les flèches, puis Entrée",
+    ),
+    ("keys_find", "Chercher dans le livre"),
+    (
+        "keys_next_match",
+        "Endroit trouvé suivant. Avec Maj, le précédent",
+    ),
+    ("keys_link", "Lien ou note qui suit. Entrée l’ouvre"),
+    ("keys_letters", "Taille des lettres"),
+    ("keys_line_height", "Espace entre les lignes"),
+    ("keys_column", "Largeur de la colonne"),
+    ("keys_justified", "Aligner d’un côté, ou des deux"),
+    ("keys_serif", "Police de livre, ou celle de la fenêtre"),
+    ("keys_percent", "Aller à un pourcentage du livre"),
+    (
+        "keys_mark_sentence",
+        "Marque-page sur la phrase sous le pointeur",
+    ),
+    ("key_c", "C"),
+    ("key_n", "N, Maj+N"),
+    ("key_h", "H"),
+    ("key_j", "J"),
+    ("key_s", "S"),
+    ("key_ctrl_f", "Ctrl+F"),
+    ("key_f3", "F3, Maj+F3"),
+    ("key_shift_f3", "Maj+F3"),
+    ("key_right_click", "Clic droit"),
 ];

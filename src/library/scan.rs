@@ -19,7 +19,7 @@ const DEEPEST: usize = 32;
 
 /// What people also keep with their comics. It is counted, to say why these
 /// files are not on the shelves.
-const OTHER_FORMATS: &[&str] = &["epub", "pdf"];
+const OTHER_FORMATS: &[&str] = &["pdf"];
 
 /// A book on the disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -758,12 +758,13 @@ mod tests {
             paths(&scan),
             [
                 root.join("2.CBZ"),
+                root.join("6.epub"),
                 root.join("a/b/1.cbz"),
                 root.join("folder.cbz/7.cbz")
             ]
         );
         assert!(scan.unreadable.is_empty());
-        assert_eq!(scan.others, BTreeMap::from([("epub", 1), ("pdf", 1)]));
+        assert_eq!(scan.others, BTreeMap::from([("pdf", 1)]));
     }
 
     #[cfg(unix)]

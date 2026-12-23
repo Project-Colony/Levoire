@@ -4,6 +4,7 @@ mod app;
 mod archive;
 mod awake;
 mod buttons;
+mod epub;
 mod i18n;
 mod library;
 mod logging;

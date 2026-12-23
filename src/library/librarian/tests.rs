@@ -165,6 +165,7 @@ fn a_place_in_a_book_survives_a_restart_and_a_move_made_meanwhile() {
         place: at(3),
         share: 0.7,
         is_read: false,
+        around: None,
     });
 
     let folder = desk.books();
@@ -194,6 +195,7 @@ fn an_edited_book_keeps_its_place_and_shows_its_new_title() {
         place: at(2),
         share: 0.9,
         is_read: false,
+        around: None,
     });
 
     let mut book = Cbz::new().file(
@@ -224,6 +226,7 @@ fn files_that_come_and_go_are_noticed() {
         place: at(0),
         share: 0.5,
         is_read: false,
+        around: None,
     });
 
     desk.add("new/b/2.cbz", 1);
@@ -284,6 +287,7 @@ fn a_folder_taken_out_of_the_library_takes_its_books_but_not_the_places() {
         place: at(2),
         share: 0.5,
         is_read: false,
+        around: None,
     });
 
     desk.librarian.send(Command::SetFolders(vec![]));
@@ -305,6 +309,7 @@ fn a_file_outside_the_library_keeps_its_place_too() {
         place: at(4),
         share: 0.9,
         is_read: false,
+        around: None,
     });
     let moved = path.with_file_name("renamed.cbz");
     fs::rename(path, &moved).unwrap();
@@ -340,11 +345,14 @@ fn bookmarks_are_answered_after_each_change() {
     };
 
     assert!(answer(Command::ListBookmarks(book)).is_empty());
-    let marks = answer(Command::AddBookmark {
+    let marks = answer(Command::AddBookmark(
         book,
-        place: at(1),
-        note: "ici".into(),
-    });
+        crate::library::NewMark {
+            place: at(1),
+            note: "ici".into(),
+            ..Default::default()
+        },
+    ));
     assert_eq!((marks.len(), marks[0].note.as_str()), (1, "ici"));
     let marks = answer(Command::SetNote {
         book,
@@ -370,6 +378,7 @@ fn marking_as_read_can_be_undone() {
         place: at(2),
         share: 0.5,
         is_read: false,
+        around: None,
     });
     let progress = |library: &Library| library.series[0].books[0].progress;
     let before = progress(&desk.library(|library| progress(library).share == 0.5));
@@ -462,6 +471,7 @@ fn a_file_given_another_way_is_the_same_book() {
         place: at(3),
         share: 0.6,
         is_read: false,
+        around: None,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();
@@ -484,6 +494,7 @@ fn a_folder_reached_through_a_link_finds_the_places_of_its_books() {
         place: at(3),
         share: 0.6,
         is_read: false,
+        around: None,
     });
     let link = desk.folder.path().join("link");
     std::os::unix::fs::symlink(desk.books(), &link).unwrap();

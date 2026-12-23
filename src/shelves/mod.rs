@@ -40,6 +40,16 @@ pub enum Shelf {
     Series(PathBuf),
     /// The books that are alone in their folder.
     Alone,
+    /// The novels of this folder, each on its own. Without a folder, those that
+    /// have none for them.
+    Novels(PathBuf),
+}
+
+impl Shelf {
+    /// Whether its books go together, in an order of their own.
+    pub fn is_series(&self) -> bool {
+        matches!(self, Self::Series(_))
+    }
 }
 
 /// One book, on one of its shelves.
@@ -60,8 +70,8 @@ pub struct Unbound {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Book(Spot),
-    /// The name of a series, which shows it whole.
-    Name(PathBuf),
+    /// The name of a shelf, which shows it whole.
+    Name(Shelf),
     /// The arrow at one end of a run with more books, forward or not.
     More(Shelf, bool),
     /// One of the links under the last shelf.
@@ -110,8 +120,8 @@ pub struct Shelves {
     /// What the search finds, in the order of the shelves.
     found: Vec<(Shelf, BookId)>,
     matches: HashSet<BookId>,
-    /// The series shown alone.
-    opened: Option<PathBuf>,
+    /// The shelf shown alone.
+    opened: Option<Shelf>,
     starts: HashMap<Shelf, usize>,
     unbound: Option<Unbound>,
     covers: Covers,
@@ -175,8 +185,8 @@ impl Shelves {
         self.matches.is_empty() && self.query().is_some_and(|query| !query.trim().is_empty())
     }
 
-    pub fn opened(&self) -> Option<&Path> {
-        self.opened.as_deref()
+    pub fn opened(&self) -> Option<&Shelf> {
+        self.opened.as_ref()
     }
 
     pub fn is_moving(&self, now: Instant) -> bool {
@@ -200,15 +210,18 @@ impl Shelves {
         {
             self.hover = None;
         }
-        let still_there = |folder: &PathBuf| {
-            let mut series = self.library.series.iter();
-            series.any(|series| series.folder == *folder)
+        let still_there = |shelf: &Shelf| match shelf {
+            Shelf::Series(folder) => {
+                let mut series = self.library.series.iter();
+                series.any(|series| series.folder == *folder)
+            }
+            shelf => plan::has(&self.library, shelf),
         };
         self.opened = self.opened.take().filter(still_there);
         self.unbound = self
             .unbound
             .take()
-            .filter(|opened| matches!(&opened.shelf, Shelf::Series(folder) if still_there(folder)));
+            .filter(|opened| still_there(&opened.shelf));
         self.search_again();
         self.arrange()
     }
@@ -229,8 +242,7 @@ impl Shelves {
         let first = self.found.iter().filter(|(shelf, _)| known.insert(shelf));
         let mut shown: Vec<(Shelf, BookId)> = first.cloned().collect();
         // The focus of a series can be on a volume, which stays bound.
-        let is_followed =
-            |focus: &&Spot| self.query.is_some() || !matches!(focus.shelf, Shelf::Series(_));
+        let is_followed = |focus: &&Spot| self.query.is_some() || !focus.shelf.is_series();
         if let Some(focus) = self.focus.as_ref().filter(is_followed) {
             shown.insert(0, (focus.shelf.clone(), focus.book));
         }
@@ -248,7 +260,7 @@ impl Shelves {
         }
         // A run stays where the focus took it.
         for run in self.plan.rows.iter().flat_map(|row| &row.runs) {
-            if matches!(run.shelf, Shelf::Series(_)) {
+            if run.shelf.is_series() {
                 continue;
             }
             if self.starts.contains_key(&run.shelf)
@@ -269,7 +281,7 @@ impl Shelves {
                 size,
                 header,
                 typo: typography(),
-                opened: self.opened.as_deref(),
+                opened: self.opened.as_ref(),
                 starts: &self.starts,
                 unbound: self.unbound.as_ref(),
                 shown,
@@ -306,16 +318,15 @@ impl Shelves {
         self.matches = self.found.iter().map(|(_, id)| *id).collect();
     }
 
-    /// Shows one series alone, or all of the shelves again.
-    pub fn open_series(&mut self, series: Option<PathBuf>) -> Task<Message> {
-        self.opened = series;
+    /// Shows one shelf alone, or all of them again.
+    pub fn open_shelf(&mut self, shelf: Option<Shelf>) -> Task<Message> {
+        self.opened = shelf;
         self.scroll = 0.0;
         self.hover = None;
-        if let Some(folder) = &self.opened {
-            let shelf = Shelf::Series(folder.clone());
-            if self.focus.as_ref().is_none_or(|spot| spot.shelf != shelf) {
-                self.focus = None;
-            }
+        if let Some(shelf) = &self.opened
+            && self.focus.as_ref().is_none_or(|spot| spot.shelf != *shelf)
+        {
+            self.focus = None;
         }
         let task = self.arrange();
         self.show_focus();
@@ -713,11 +724,8 @@ impl Shelves {
                 }));
             }
             let label = draw::label_bounds(row, run, self.plan.unit);
-            if let Shelf::Series(folder) = &run.shelf
-                && self.opened.is_none()
-                && label.contains(point)
-            {
-                return Some(Target::Name(folder.clone()));
+            if run.shelf != Shelf::Reading && self.opened.is_none() && label.contains(point) {
+                return Some(Target::Name(run.shelf.clone()));
             }
             for (forward, bounds) in draw::arrows(row, run, gap) {
                 if bounds.contains(point) {

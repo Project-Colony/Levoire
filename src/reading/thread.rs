@@ -1,7 +1,7 @@
 //! The thin line at the edge that shows the progress. Under the pointer it widens
 //! into small pictures of the whole chapter, to go anywhere in it.
 
-use super::draw::{NIGHT, PageView, QUIET_WORDS, WORDS, draw_picture, plain};
+use super::draw::{NIGHT, PageView, WORDS, draw_picture, plain};
 use super::{Chapter, Drag, Open, Reader};
 use crate::reader::{Direction, Mode, Position, Reading, Which};
 use crate::wording;
@@ -13,7 +13,7 @@ use iced::{Border, Color, Point, Rectangle, Renderer, Size, Vector};
 
 const CLOSED_EYE: &str = "\u{f070}";
 /// The line, and its distance from the edge.
-const THIN: f32 = 4.0;
+pub const THIN: f32 = 4.0;
 /// How near the edge the pointer has to come for the line to widen.
 const ZONE: f32 = 12.0;
 /// Once it is wide.
@@ -49,7 +49,8 @@ pub fn is_over(reader: &Reader, at: Point) -> bool {
     } else {
         reader.size.height - at.y
     };
-    reader.is_whole() && reader.reading().is_some() && from_edge < zone
+    let has_line = reader.reading().is_some() || reader.is_text();
+    reader.is_whole() && has_line && from_edge < zone
 }
 
 /// The place in the book under the pointer, when it is on the line.
@@ -217,15 +218,7 @@ impl PageView<'_> {
                 self.names_of_parts(renderer, &chapter.parts, reading, &rail, taken);
             }
             if reader.is_secret() {
-                // Nothing of this reading is kept.
-                let corner = Point::new(bounds.x + bounds.width - 30.0, bounds.y + 18.0);
-                self.write(
-                    renderer,
-                    CLOSED_EYE.to_string(),
-                    corner,
-                    (13.0, glyph_font(), QUIET_WORDS),
-                    (30.0, bounds),
-                );
+                self.closed_eye(renderer, bounds);
             }
         });
         if let (Some(share), Some(chapter)) = (pointed, chapter) {
@@ -237,6 +230,19 @@ impl PageView<'_> {
                 (share, dragged.is_some()),
             );
         }
+    }
+
+    /// Nothing of this reading is kept.
+    pub(super) fn closed_eye(&self, renderer: &mut Renderer, bounds: Rectangle) {
+        let corner = Point::new(bounds.x + bounds.width - 30.0, bounds.y + 18.0);
+        let color = (13.0, glyph_font(), self.quiet_ink());
+        self.write(
+            renderer,
+            CLOSED_EYE.to_string(),
+            corner,
+            color,
+            (30.0, bounds),
+        );
     }
 
     /// The line itself, and the part of the chapter that shows.

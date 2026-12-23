@@ -108,7 +108,7 @@ pub fn arrows(row: &Row, run: &Run, margin: f32) -> impl Iterator<Item = (bool, 
     });
     // The spines of the first shelf that do not show are in the runs below, and
     // the books of a series are all there, in volumes or on the next shelf.
-    let can_move = run.shelf == Shelf::Alone;
+    let can_move = matches!(run.shelf, Shelf::Alone | Shelf::Novels(_)) && !run.goes_on;
     before.into_iter().chain(after).filter(move |_| can_move)
 }
 
@@ -200,6 +200,23 @@ impl Tones {
     }
 }
 
+/// The colour of a book bound in cloth, among those of the approved drawing. It
+/// goes with the name of the file, so it never changes.
+fn cloth(book: &Book) -> [u8; 3] {
+    const CLOTHS: [[u8; 3]; 7] = [
+        [0x2f, 0x4a, 0x66],
+        [0x4a, 0x6b, 0x57],
+        [0x9b, 0x4a, 0x5a],
+        [0x6d, 0x5a, 0x8c],
+        [0x2f, 0x75, 0xa8],
+        [0xa8, 0x55, 0x3e],
+        [0x66, 0x71, 0x3f],
+    ];
+    let name = book.path.file_name().unwrap_or_default();
+    let sum = crc32fast::hash(name.as_encoded_bytes());
+    CLOTHS[sum as usize % CLOTHS.len()]
+}
+
 struct Painter<'a> {
     shelves: &'a Shelves,
     typo: Typography,
@@ -263,7 +280,8 @@ impl Painter<'_> {
                 .library
                 .find(book.id)
                 .and_then(|(series, _)| series.books.iter().find_map(|book| book.colour)),
-            _ => book.colour,
+            // Without a cover, a novel still has a colour of its own.
+            _ => book.colour.or_else(|| book.is_novel.then(|| cloth(book))),
         };
         Tones::new(colour)
     }
@@ -360,14 +378,8 @@ impl Painter<'_> {
     }
 
     fn label(&self, renderer: &mut Renderer, row: &Row, run: &Run) {
-        let name = match &run.shelf {
-            Shelf::Series(folder) => Some(folder),
-            _ => None,
-        };
-        let is_hovered = matches!(
-            (&self.shelves.hover, name),
-            (Some(Target::Name(hovered)), Some(name)) if hovered == name
-        );
+        let is_hovered =
+            matches!(&self.shelves.hover, Some(Target::Name(shelf)) if *shelf == run.shelf);
         let bounds = label_bounds(row, run, self.unit()) + self.offset;
         let color = if is_hovered {
             Palette::TEXT_PRIMARY()
@@ -993,7 +1005,10 @@ impl Painter<'_> {
                 "card_volume",
             )
         } else {
-            let pages = book.pages.map(|pages| {
+            let length = book
+                .letters
+                .map(|letters| (wording::length(letters), quiet));
+            let pages = book.pages.filter(|_| length.is_none()).map(|pages| {
                 if book.is_partial {
                     (wording::damage(pages), warned(true))
                 } else {
@@ -1001,14 +1016,16 @@ impl Painter<'_> {
                 }
             });
             let state = (wording::state(book), warned(book.problem.is_some()));
-            (state, pages, "card_hint")
+            (state, length.or(pages), "card_hint")
         };
         let absent = absent.filter(|_| !standing.is_volume());
+        let author = book.author.clone().filter(|_| !standing.is_volume());
+        let author = author.map(|author| (author, quiet));
         let hint = (t(hint).to_string(), quiet);
         let lines: Vec<_> = [(name, title, self.typo.bold, Palette::TEXT_PRIMARY())]
             .into_iter()
             .chain(
-                [Some(state), more, absent, Some(hint)]
+                [author, Some(state), more, absent, Some(hint)]
                     .into_iter()
                     .flatten()
                     .map(|(words, color)| (words, line, self.typo.regular, color)),
@@ -1243,7 +1260,7 @@ impl Painter<'_> {
         let tones = Tones::new(
             series
                 .filter(|series| match shown {
-                    Some(folder) => series.folder == folder,
+                    Some(shelf) => *shelf == Shelf::Series(series.folder.clone()),
                     None => !series.is_alone(),
                 })
                 .find_map(|series| series.books.iter().find_map(|book| book.colour)),

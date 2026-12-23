@@ -6,6 +6,7 @@ use super::store::StoredBook;
 use super::{
     Book, Folder, Presence, Series, SeriesChoice, Skipped, Twin, examine, file_stem, natural,
 };
+use crate::archive;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -174,20 +175,22 @@ fn join_copies(books: Vec<StoredBook>, folders: &[Folder]) -> Vec<Entry> {
     entries
 }
 
+/// Whether it is a novel. Its file says it once it was read, and its name before.
+fn is_novel(stored: &StoredBook) -> bool {
+    match &stored.facts {
+        Some(Ok(facts)) => facts.letters.is_some(),
+        _ => archive::is_novel(&stored.path),
+    }
+}
+
 /// Puts the books of a folder together. Right in a chosen folder, only the names
 /// can say which ones go together.
 fn groups(entries: Vec<Entry>, folders: &[Folder]) -> Vec<Group> {
-    let mut by_folder = HashMap::<PathBuf, Vec<Entry>>::new();
-    for entry in entries {
-        if let Some(folder) = entry.stored.path.parent() {
-            by_folder
-                .entry(folder.to_path_buf())
-                .or_default()
-                .push(entry);
-        }
-    }
-    let mut groups = Vec::new();
-    for (folder, entries) in by_folder {
+    let (novels, comics): (Vec<Entry>, Vec<Entry>) = entries
+        .into_iter()
+        .partition(|entry| is_novel(&entry.stored));
+    let mut groups = novel_series(novels, folders);
+    for (folder, entries) in by_folder(comics) {
         if folders.iter().any(|chosen| chosen.path == folder) {
             groups.extend(families(&folder, entries));
         } else {
@@ -200,6 +203,99 @@ fn groups(entries: Vec<Entry>, folders: &[Folder]) -> Vec<Group> {
         }
     }
     groups
+}
+
+fn by_folder(entries: Vec<Entry>) -> HashMap<PathBuf, Vec<Entry>> {
+    let mut by_folder = HashMap::<PathBuf, Vec<Entry>>::new();
+    for entry in entries {
+        if let Some(folder) = entry.stored.path.parent() {
+            by_folder
+                .entry(folder.to_path_buf())
+                .or_default()
+                .push(entry);
+        }
+    }
+    by_folder
+}
+
+/// The novels of a folder are not chapters: each is a book on its own, unless
+/// several name the same series, or have the same name with another number.
+fn novel_series(novels: Vec<Entry>, folders: &[Folder]) -> Vec<Group> {
+    // A series can be in several folders, one for each book.
+    let mut named: HashMap<(PathBuf, String), Vec<Entry>> = HashMap::new();
+    let mut others = Vec::new();
+    for entry in novels {
+        let facts = entry
+            .stored
+            .facts
+            .as_ref()
+            .and_then(|facts| facts.as_ref().ok());
+        let series = facts.filter(|facts| facts.volume.is_some());
+        let series = series.and_then(|facts| facts.series.as_deref());
+        let chosen = folders.iter().map(|folder| &folder.path);
+        let chosen = chosen.filter(|folder| entry.stored.path.starts_with(folder));
+        match (series, chosen.min_by_key(|folder| folder.as_os_str().len())) {
+            (Some(series), Some(folder)) => named
+                .entry((folder.clone(), natural::fold(series)))
+                .or_default()
+                .push(entry),
+            _ => others.push(entry),
+        }
+    }
+
+    let mut groups = Vec::new();
+    for ((folder, key), entries) in named {
+        if entries.len() < 2 {
+            others.extend(entries);
+            continue;
+        }
+        let names = entries.iter().filter_map(|entry| {
+            let facts = entry.stored.facts.as_ref()?.as_ref().ok()?;
+            facts.series.clone()
+        });
+        groups.push(Group {
+            folder: family_folder(&folder, &format!("{key}\u{1}")),
+            name: names.min().unwrap_or_default(),
+            entries,
+            before: None,
+        });
+    }
+    for (folder, entries) in by_folder(others) {
+        for group in families(&folder, entries) {
+            // Names that are only numbers are titles: "1984", "2001".
+            let is_series = group.folder != folder && has_numbers_of_its_own(&group.entries);
+            if is_series || group.entries.len() == 1 {
+                groups.push(group);
+            } else {
+                groups.extend(
+                    group
+                        .entries
+                        .into_iter()
+                        .map(|entry| on_its_own(entry, None)),
+                );
+            }
+        }
+    }
+    groups
+}
+
+/// Whether each of these books has another number than the others.
+fn has_numbers_of_its_own(entries: &[Entry]) -> bool {
+    let stems = entries.iter().map(|entry| file_stem(&entry.stored.path));
+    let stems: Vec<String> = stems.collect();
+    let stems: Vec<&str> = stems.iter().map(String::as_str).collect();
+    let mut known = HashSet::new();
+    let mut numbers = numbering::numbers(&stems).into_iter();
+    numbers.all(|number| number.is_some_and(|number| known.insert(number.value)))
+}
+
+fn on_its_own(entry: Entry, before: Option<PathBuf>) -> Group {
+    Group {
+        folder: entry.stored.path.clone(),
+        name: file_stem(&entry.stored.path),
+        entries: vec![entry],
+        before,
+    }
 }
 
 fn name_of(folder: &Path) -> String {
@@ -232,12 +328,9 @@ fn families(folder: &Path, entries: Vec<Entry>) -> Vec<Group> {
     for (key, (names, entries)) in families {
         let is_series = entries.len() > 1 && names.iter().any(|family| family.is_numbered);
         if !is_series {
-            groups.extend(entries.into_iter().map(|entry| Group {
-                folder: entry.stored.path.clone(),
-                name: file_stem(&entry.stored.path),
-                entries: vec![entry],
-                before: Some(folder.to_path_buf()),
-            }));
+            let before = Some(folder.to_path_buf());
+            let alone = entries.into_iter();
+            groups.extend(alone.map(|entry| on_its_own(entry, before.clone())));
         } else if key.is_empty() {
             // Names that are only numbers: the folder is the series.
             groups.push(Group {
@@ -311,6 +404,7 @@ fn arrange_books(mut entries: Vec<Entry>, cover: impl Fn(&StoredBook) -> PathBuf
 }
 
 fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Book {
+    let is_novel = is_novel(&entry.stored);
     let Entry {
         stored,
         file,
@@ -342,6 +436,10 @@ fn book(entry: Entry, number: Option<Number>, stem: &str, cover: PathBuf) -> Boo
 
     Book {
         id: stored.id,
+        is_novel,
+        letters: facts.as_ref().and_then(|facts| facts.letters),
+        author: facts.as_ref().and_then(|facts| facts.author.clone()),
+        around: stored.around,
         fingerprint: stored.fingerprint,
         title: facts
             .as_ref()

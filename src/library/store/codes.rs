@@ -69,6 +69,8 @@ pub fn problem_code(error: &BookError) -> &'static str {
         BookError::NoPages => "no pages",
         BookError::Locked => "locked",
         BookError::NoTool => "no tool",
+        BookError::Protected => "protected",
+        BookError::NoText => "no text",
         BookError::Damaged
         | BookError::Missing
         | BookError::Unreadable(_)
@@ -83,6 +85,8 @@ pub fn problem_from(code: &str) -> BookError {
         "no pages" => BookError::NoPages,
         "locked" => BookError::Locked,
         "no tool" => BookError::NoTool,
+        "protected" => BookError::Protected,
+        "no text" => BookError::NoText,
         _ => BookError::Damaged,
     }
 }

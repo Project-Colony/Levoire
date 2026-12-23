@@ -2,7 +2,8 @@
 //! has, its cover and the colour of its spine.
 
 use super::{colour, natural};
-use crate::archive::{self, Archive, BookError, ComicInfo, PageKey, unpack};
+use crate::archive::{self, Archive, BookError, ComicInfo, Opened, PageKey, unpack};
+use crate::epub::Novel;
 use crate::picture::{self, PageError};
 use image::RgbaImage;
 use image::codecs::jpeg::JpegEncoder;
@@ -36,6 +37,11 @@ pub struct Facts {
     pub cover: bool,
     /// The colour of the spine, unless the cover has none.
     pub colour: Option<[u8; 3]>,
+    /// For a novel, how many letters it has. Its `pages` are its chapters.
+    pub letters: Option<u64>,
+    pub author: Option<String>,
+    /// The series that the file names, with its number in `volume`.
+    pub series: Option<String>,
 }
 
 /// What one reading of the file gives, with the table of its pages.
@@ -43,6 +49,8 @@ pub struct Facts {
 pub struct Examined {
     pub facts: Facts,
     pub pages: Vec<PageKey>,
+    /// See [`Archive::contents_key`].
+    pub pages_key: u64,
 }
 
 /// The cover of a file, named after its contents: it is found again when the
@@ -76,19 +84,18 @@ pub fn cover_from(
 
 pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
     let _turn = archive::is_packed(book).then(unpack::turn);
-    let archive = Archive::open(book)?;
+    let archive = match archive::open(book, &|| true)? {
+        Opened::Pictures(archive) => archive,
+        Opened::Text(novel) => return examine_novel(&novel, cover),
+    };
     let info = archive.info();
     let picture = make_cover(&archive, &info)?;
     let colour = picture.as_ref().and_then(colour::dominant);
     let has_cover = picture.is_some();
-    if let Some(picture) = picture
-        && let Err(error) = save(&picture, cover)
-    {
-        // The next start sees that the file is missing and makes it again.
-        tracing::warn!("cannot save the cover {}: {error}", cover.display());
-    }
+    keep(picture, cover);
 
     Ok(Examined {
+        pages_key: archive.contents_key(),
         facts: Facts {
             pages: archive.page_count(),
             is_partial: archive.is_partial(),
@@ -97,8 +104,57 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
             volume: info.volume,
             cover: has_cover,
             colour,
+            letters: None,
+            author: None,
+            series: None,
         },
         pages: archive.page_keys(),
+    })
+}
+
+fn keep(picture: Option<RgbaImage>, cover: &Path) {
+    if let Some(picture) = picture
+        && let Err(error) = save(&picture, cover)
+    {
+        // The next start sees that the file is missing and makes it again.
+        tracing::warn!("cannot save the cover {}: {error}", cover.display());
+    }
+}
+
+fn examine_novel(novel: &Novel, cover: &Path) -> Result<Examined, BookError> {
+    let archive = &novel.archive;
+    let picture = novel.cover.as_ref().map(|file| {
+        let bytes = archive.picture(file)?;
+        cover_of(&bytes, None)
+    });
+    let picture = match picture {
+        Some(Ok(picture)) => Some(picture),
+        Some(Err(PageError::Unreadable(reason))) => return Err(BookError::Unreadable(reason)),
+        Some(Err(error)) => {
+            tracing::info!("no cover from {:?}: {error:?}", novel.cover);
+            None
+        }
+        None => None,
+    };
+    let colour = picture.as_ref().and_then(colour::dominant);
+    let has_cover = picture.is_some();
+    keep(picture, cover);
+    let files = novel.chapters.iter().map(|chapter| &chapter.file);
+    Ok(Examined {
+        facts: Facts {
+            pages: novel.chapters.len(),
+            is_partial: novel.is_partial,
+            title: novel.title.clone(),
+            number: None,
+            volume: novel.number.clone(),
+            cover: has_cover,
+            colour,
+            letters: Some(novel.length()),
+            author: novel.author.clone(),
+            series: novel.series.clone(),
+        },
+        pages: files.map(|file| archive.file_key(file)).collect(),
+        pages_key: archive.contents_key(),
     })
 }
 
@@ -208,7 +264,7 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("covers").join("a.jpg");
 
-        let Examined { facts, pages } = examine(&book, &cover).unwrap();
+        let Examined { facts, pages, .. } = examine(&book, &cover).unwrap();
 
         assert_eq!(facts.pages, 2);
         assert_eq!(pages[1].name, "2.jpg");

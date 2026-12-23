@@ -21,7 +21,7 @@ pub use repeats::{Repeat, Repeats, Skipped};
 
 use super::examine::Facts;
 use super::scan::{Changes, Found, Known};
-use super::{BookId, Bookmark, BookmarkId, Place, Progress, SeriesChoice};
+use super::{BookId, Bookmark, BookmarkId, NewMark, Place, Progress, SeriesChoice};
 use crate::archive::BookError;
 use crate::i18n::t;
 use crate::reader::Position;
@@ -60,6 +60,8 @@ pub struct StoredBook {
     pub is_marked: bool,
     pub finished_on: Option<String>,
     pub is_shifted: bool,
+    /// The letters that follow the place, in a novel.
+    pub around: Option<String>,
     pub progress: Progress,
 }
 
@@ -201,13 +203,15 @@ impl Store {
     /// Saves the place in a book that is being read. It becomes the last one
     /// read, even after a session with the clock ahead. A place whose page is
     /// not in the file now can be saved again as it was, and keeps its name.
-    /// `is_read` once the end was reached, wherever the reader is now.
+    /// `is_read` once the end was reached, wherever the reader is now. `around` is
+    /// for a novel.
     pub fn save_place(
         &self,
         id: BookId,
         place: Place,
         share: f64,
         is_read: bool,
+        around: Option<&str>,
     ) -> rusqlite::Result<()> {
         let now = now();
         let last: i64 = self
@@ -223,7 +227,7 @@ impl Store {
                         THEN page_name END,
                     progress = ?6, opened = ?7, put_back = 0, moved_from = NULL,
                     finished_at = coalesce(finished_at, CASE WHEN ?9 THEN ?8 END),
-                    finished = finished OR ?9 WHERE {TWINS}"
+                    finished = finished OR ?9, around = ?10 WHERE {TWINS}"
             ))?
             .execute(params![
                 id.0,
@@ -234,7 +238,8 @@ impl Store {
                 share,
                 now.max(last + 1),
                 now,
-                is_read
+                is_read,
+                around
             ])?;
         Ok(())
     }
@@ -280,7 +285,8 @@ impl Store {
     pub fn bookmarks(&self, book: BookId) -> rusqlite::Result<Vec<Bookmark>> {
         self.db
             .prepare_cached(&format!(
-                "SELECT id, page, offset, page_checksum, page_size, note, created FROM bookmarks
+                "SELECT id, page, offset, page_checksum, page_size, note, created, around, sentence
+                    FROM bookmarks
                     WHERE book IN (SELECT id FROM books WHERE {TWINS})
                     ORDER BY page, offset, id"
             ))?
@@ -290,28 +296,29 @@ impl Store {
                     place: place(row, 1)?,
                     note: row.get(5)?,
                     created: row.get(6)?,
+                    around: row.get(7)?,
+                    sentence: row.get(8)?,
                 })
             })?
             .collect()
     }
 
-    pub fn add_bookmark(
-        &self,
-        book: BookId,
-        place: Place,
-        note: &str,
-    ) -> rusqlite::Result<BookmarkId> {
+    pub fn add_bookmark(&self, book: BookId, mark: &NewMark) -> rusqlite::Result<BookmarkId> {
+        let place = mark.place;
         self.db.execute(
-            "INSERT INTO bookmarks (book, page, offset, page_checksum, page_size, note, created)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO bookmarks (book, page, offset, page_checksum, page_size, note, created,
+                    around, sentence)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 book.0,
                 place.position.page,
                 place.position.offset,
                 place.checksum,
                 place.size,
-                note,
-                now()
+                mark.note,
+                now(),
+                mark.around,
+                mark.sentence
             ],
         )?;
         Ok(BookmarkId(self.db.last_insert_rowid()))
@@ -420,7 +427,7 @@ fn insert(db: &Connection, found: &Found) -> rusqlite::Result<()> {
 /// A book that was never opened gets what the reader did with a copy of it.
 fn follow_twin(db: &Connection, id: BookId) -> rusqlite::Result<()> {
     const SHARED: &str = "page, offset, page_checksum, page_size, page_name, progress,
-        finished, opened, put_back, finished_at, moved_from, shifted";
+        finished, opened, put_back, finished_at, moved_from, shifted, around";
     db.prepare_cached(&format!(
         "UPDATE books SET ({SHARED}) = (
                 SELECT {SHARED} FROM books
@@ -440,7 +447,8 @@ const SELECT_BOOK: &str = "SELECT id, path, size, fingerprint, missing, added,
     finished_at, moved_from, pages_key,
     EXISTS (SELECT 1 FROM pages WHERE book = books.id),
     EXISTS (SELECT 1 FROM bookmarks WHERE book = books.id),
-    date(finished_at / 1000, 'unixepoch', 'localtime'), is_partial, shifted FROM books";
+    date(finished_at / 1000, 'unixepoch', 'localtime'), is_partial, shifted,
+    letters, author, series, around FROM books";
 
 fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
     let facts = match (row.get(6)?, row.get::<_, Option<String>>(7)?) {
@@ -454,6 +462,9 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
             is_partial: row.get(27)?,
             cover: row.get(11)?,
             colour: row.get::<_, Option<u32>>(12)?.map(colour_from),
+            letters: row.get(29)?,
+            author: row.get(30)?,
+            series: row.get(31)?,
         })),
     };
     Ok(StoredBook {
@@ -469,6 +480,7 @@ fn stored_book(row: &Row) -> rusqlite::Result<StoredBook> {
         is_marked: row.get(25)?,
         finished_on: row.get(26)?,
         is_shifted: row.get(28)?,
+        around: row.get(32)?,
         progress: Progress {
             place: place(row, 13)?,
             share: row.get(17)?,

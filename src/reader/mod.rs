@@ -11,7 +11,7 @@ mod small;
 pub use chapters::{Chapters, Crossed, Line, Stop, Stride, Which};
 pub use layout::{Placed, Reading, Step, Wanted};
 pub use leaves::Pairs;
-pub use open::{OpenBook, PageSizes, open, page_sizes};
+pub use open::{OpenBook, Opened, PageSizes, aside, open, page_sizes};
 pub use pages::{LoadedPage, PageState, Pages, Picture};
 pub use small::{SmallPages, small_pages};
 

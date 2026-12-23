@@ -113,6 +113,7 @@ impl App {
             };
             let (mut reader, opening) = Reader::open(book, choice, None, self.now);
             reader.set_pace(self.prefs.seconds_per_screen);
+            reader.set_novel_choice(self.prefs.novels);
             self.reader = Some(reader);
             task = Task::batch([opening.map(Message::Reading), self.arrange()]);
         }

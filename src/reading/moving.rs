@@ -1,7 +1,7 @@
 //! Moving in the book, with the keys and with the pointer.
 
 use super::history::Spot;
-use super::{Action, Desk, Drag, Loupe, Message, Reader, Stage, open_file, thread};
+use super::{Action, Desk, Drag, Loupe, Message, Panel, Reader, Stage, open_file, thread};
 use crate::i18n::t;
 use crate::library::{Book, Place};
 use crate::reader::{Crossed, Mode, Position, Reading, Step, Stride, Which};
@@ -12,7 +12,7 @@ use iced::{Point, Task};
 /// A pointer at rest hides after this.
 const POINTER_STAYS: Duration = Duration::from_secs(2);
 /// A notch of the wheel.
-const NOTCH: f32 = 110.0;
+pub(super) const NOTCH: f32 = 110.0;
 /// Turning the wheel on at the end of a page turns the page, but only after a
 /// short stop.
 const BEFORE_TURN: Duration = Duration::from_millis(220);
@@ -26,6 +26,9 @@ const LOUPE_STEP: f64 = 1.2;
 
 impl Reader {
     pub(super) fn scroll(&mut self, distance: f32, desk: &Desk<'_>) -> Task<Message> {
+        if self.is_text() {
+            return self.scroll_novel(distance, desk);
+        }
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };
@@ -62,6 +65,7 @@ impl Reader {
     pub(super) fn glide(&mut self, distance: f32, desk: &Desk<'_>) -> Task<Message> {
         // Another movement ends elsewhere than the last one.
         self.landing = None;
+        self.land_novel();
         let now = self.glide.push(distance);
         if now == 0.0 {
             return Task::none();
@@ -95,6 +99,7 @@ impl Reader {
     /// At the end of a step, puts it to the pixel where it had to stop: the
     /// frames add up to a little more or less.
     pub(super) fn land(&mut self, desk: &Desk<'_>) {
+        self.land_novel();
         let (Some(stop), Stage::Open(open)) = (self.landing.take(), &mut self.stage) else {
             return;
         };
@@ -254,6 +259,12 @@ impl Reader {
 
     /// Where the reader is, to come back to.
     pub(super) fn here(&self) -> Option<Spot> {
+        if let Some(place) = self.novel_spot().and_then(|spot| self.novel_place(spot)) {
+            return Some(Spot {
+                book: self.book.id,
+                place,
+            });
+        }
         let Stage::Open(open) = &self.stage else {
             return None;
         };
@@ -264,6 +275,9 @@ impl Reader {
     }
 
     pub(super) fn jump(&mut self, position: Position, desk: &Desk<'_>) -> Task<Message> {
+        if let Some(spot) = self.spot_of(position) {
+            return self.jump_novel(spot, desk);
+        }
         self.end_loupe();
         self.read_from_here();
         let _ = self.glide.finish();
@@ -299,6 +313,11 @@ impl Reader {
         let Some(spot) = self.history.go(back, here) else {
             return Task::none();
         };
+        if spot.book == here.book
+            && let Some(spot) = self.spot_of(spot.place.position)
+        {
+            return self.return_novel(spot, desk);
+        }
         if spot.book == here.book {
             self.read_from_here();
             if let Stage::Open(open) = &mut self.stage {
@@ -450,6 +469,10 @@ impl Reader {
             Some(Drag::Thread { share, moved, .. }) => {
                 self.thread_moved(desk.now);
                 let mark = thread::mark_near(self, share).filter(|_| !moved);
+                let mark = mark.or_else(|| super::novel::mark_near(self, share).filter(|_| !moved));
+                if let Some(spot) = self.spot_at_share(share).filter(|_| mark.is_none()) {
+                    return self.jump_novel(spot, desk);
+                }
                 let place = self.reading().map(|reading| reading.at_share(share));
                 match mark.or(place) {
                     Some(position) => self.jump(position, desk),
@@ -466,7 +489,12 @@ impl Reader {
     /// The line widens when the pointer is on it, and while it is dragged.
     pub(super) fn thread_moved(&mut self, now: Instant) {
         let is_dragged = matches!(self.drag, Some(Drag::Thread { .. }));
-        let is_free = self.drag.is_none() && self.panel.is_none();
+        // A search is made while looking at what it finds.
+        let is_free = self.drag.is_none()
+            && self
+                .panel
+                .as_ref()
+                .is_none_or(|panel| *panel == Panel::Find);
         let is_over = self.pointer.is_some_and(|at| thread::is_over(self, at));
         self.wide.turn(is_dragged || (is_free && is_over), now);
     }
@@ -481,8 +509,11 @@ impl Reader {
 
     /// The sides of a page turn it. The middle shows or hides the controls.
     pub(super) fn click(&mut self, at: Point, desk: &Desk<'_>) -> Task<Message> {
-        if self.panel.take().is_some() {
+        if self.panel.take().is_some() || self.leave_contents() {
             return Task::none();
+        }
+        if let Some(link) = self.link_under(at) {
+            return self.follow(link, desk);
         }
         if let Some((which, page)) = self.skipped_at(at) {
             return self.reveal(which, page);
@@ -527,6 +558,9 @@ impl Reader {
                 // Down goes on, faster.
                 self.change_pace(y < 0.0, desk)
             };
+        }
+        if self.is_text() {
+            return self.wheel_novel(delta, rested, desk);
         }
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();

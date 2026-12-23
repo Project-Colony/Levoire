@@ -8,25 +8,28 @@ mod draw;
 mod history;
 mod loading;
 mod moving;
+mod novel;
 mod repeats;
 mod running;
 mod thread;
 
 pub use controls::view;
+pub use novel::{Change as NovelChange, Choice as NovelChoice, Note};
 pub use running::PACE;
 
 use crate::archive::{Archive, BookError};
 use crate::awake::Awake;
+use crate::epub::Spot;
 use crate::i18n::{t, t_with};
 use crate::library::{
-    Book, BookId, Bookmark, BookmarkId, Command, Gap, Library, Place, Presence, Progress, Repeats,
-    Series, SeriesChoice, Skipped,
+    Book, BookId, Bookmark, BookmarkId, Command, Gap, Library, NewMark, Place, Presence, Progress,
+    Repeats, Series, SeriesChoice, Skipped,
 };
 use crate::motion::{Fade, Glide};
 use crate::picture::{PageError, PageSize};
 use crate::reader::{
-    self, Chapters, Direction, Fit, LoadedPage, Mode, OpenBook, PageSizes, PageState, Pages,
-    Picture, Position, Reading, SmallPages, Stop, Which,
+    self, Chapters, Direction, Fit, LoadedPage, Mode, Opened, PageSizes, PageState, Pages, Picture,
+    Position, Reading, SmallPages, Stop, Which,
 };
 use crate::wording;
 use history::History;
@@ -36,6 +39,7 @@ use iced::task;
 use iced::time::{Duration, Instant};
 use iced::widget::operation;
 use iced::{Point, Size, Task};
+use novel::OpenNovel;
 use repeats::{Proposal, Search};
 use running::Running;
 use std::collections::{HashMap, HashSet};
@@ -71,8 +75,12 @@ pub const FIELD: &str = "reading-field";
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Opened(BookId, Result<OpenBook, BookError>),
-    NeighbourOpened(Which, BookId, Result<OpenBook, BookError>),
+    Opened(BookId, Result<Opened, BookError>),
+    NeighbourOpened(Which, BookId, Result<Opened, BookError>),
+    /// For the novel with this number.
+    Novel(u64, novel::Message),
+    /// A right click on the page.
+    Mark(Point),
     Sizes(u64, PageSizes),
     Decoded(LoadedPage),
     /// The tiles of a page are on the graphics card.
@@ -142,6 +150,18 @@ pub enum Action {
     Show(Panel),
     ShowControls,
     Retry,
+    /// Changes how the novels are shown.
+    Novel(NovelChange),
+    /// The names of the chapters beside the line, or no longer.
+    Contents,
+    /// Enter, on a link or in the contents.
+    Follow,
+    NextLink(bool),
+    NextMatch(bool),
+    /// A place of the novel.
+    GoToSpot(Spot),
+    /// Handled by the window: puts words on the clipboard.
+    Copy(String),
     /// Handled by the window.
     Fullscreen,
     Close,
@@ -176,6 +196,10 @@ pub enum Panel {
         note: String,
     },
     Bookmarks,
+    /// The search in a novel, which keeps what is typed.
+    Find,
+    /// A note of the novel.
+    FootNote(Note),
 }
 
 /// What the reader needs from the rest of the program.
@@ -257,6 +281,9 @@ pub struct Reader {
     bookmarks: Vec<Bookmark>,
     /// The next list of bookmarks has a new one, to write a note for.
     noting: bool,
+    novel_choice: NovelChoice,
+    /// The letters after the place to open, in a novel.
+    around: Option<String>,
 }
 
 struct Loupe {
@@ -300,6 +327,7 @@ enum Stage {
         _file: task::Handle,
     },
     Open(Box<Open>),
+    Text(Box<OpenNovel>),
     Failed(BookError),
 }
 
@@ -429,6 +457,8 @@ impl Reader {
             rested: false,
             bookmarks: Vec::new(),
             noting: false,
+            novel_choice: NovelChoice::default(),
+            around: None,
             book,
         };
         (reader, task)
@@ -496,6 +526,12 @@ impl Reader {
 
     /// Whether the file has other contents than when it was opened.
     pub fn is_outdated(&self, library: &Library) -> bool {
+        if self.is_text() {
+            let known = library.find(self.book.id);
+            return known.is_some_and(|(series, index)| {
+                self.is_novel_outdated(series.books[index].fingerprint)
+            });
+        }
         let Stage::Open(open) = &self.stage else {
             return false;
         };
@@ -512,6 +548,7 @@ impl Reader {
             && match &self.stage {
                 Stage::Opening { .. } => true,
                 Stage::Open(open) => open.is_waiting(),
+                Stage::Text(_) => self.is_novel_loading(),
                 Stage::Failed(_) => false,
             }
     }
@@ -557,7 +594,8 @@ impl Reader {
 
     /// Where the reader is, once the book is open.
     pub fn position(&self) -> Option<Position> {
-        self.reading().map(Reading::position)
+        self.novel_position()
+            .or_else(|| self.reading().map(Reading::position))
     }
 
     /// The mode chosen for the series, or the one guessed for this book.
@@ -621,7 +659,7 @@ impl Reader {
             open.chapters
                 .update_all(|reading| set_view(reading, view, scale, zoom));
         }
-        self.load()
+        Task::batch([self.arrange_novel(), self.load()])
     }
 
     fn view_size(&self) -> Size {
@@ -773,12 +811,17 @@ impl Reader {
         if self.unsaved.take().is_none() {
             return;
         }
+        if self.is_text() {
+            self.save_novel(desk);
+            return;
+        }
         if let Some((place, share)) = self.beyond {
             (desk.send)(Command::SavePlace {
                 book: self.book.id,
                 place,
                 share,
                 is_read: false,
+                around: None,
             });
         } else if let Stage::Open(open) = &self.stage {
             save_place(&open.current, open.chapters.current(), desk);
@@ -963,6 +1006,10 @@ impl Reader {
 
     /// The bookmark on what shows at the top of the window.
     fn bookmark_here(&self) -> Option<&Bookmark> {
+        if self.is_text() {
+            let mut bookmarks = self.bookmarks.iter();
+            return bookmarks.find(|mark| self.is_on_first_line(mark.place.position));
+        }
         let reading = self.reading()?;
         let here = reading.position();
         let near = match reading.mode() {
@@ -999,6 +1046,10 @@ impl Reader {
     }
 
     fn toggle_bookmark(&mut self, desk: &Desk<'_>) {
+        if self.is_text() {
+            self.toggle_novel_mark(desk);
+            return;
+        }
         if self.is_secret {
             self.say(t("secret_no_bookmark").to_string(), None, desk.now);
             return;
@@ -1012,11 +1063,11 @@ impl Reader {
             return;
         };
         let position = open.chapters.current().position();
-        (desk.send)(Command::AddBookmark {
-            book: self.book.id,
+        let mark = NewMark {
             place: open.current.place(position),
-            note: String::new(),
-        });
+            ..NewMark::default()
+        };
+        (desk.send)(Command::AddBookmark(self.book.id, mark));
         self.noting = true;
     }
 
@@ -1029,7 +1080,8 @@ impl Reader {
                     return Task::none();
                 }
                 match opened {
-                    Ok(book) => self.opened(book, desk),
+                    Ok(Opened::Pictures(book)) => self.opened(book, desk),
+                    Ok(Opened::Text(novel)) => self.opened_novel(novel, desk),
                     Err(error) => {
                         self.stage = Stage::Failed(error);
                         Task::none()
@@ -1037,7 +1089,17 @@ impl Reader {
                 }
             }
             Message::NeighbourOpened(which, id, opened) => {
+                let opened = opened.and_then(|opened| match opened {
+                    Opened::Pictures(book) => Ok(book),
+                    // It has no page to follow the ones of a comic.
+                    Opened::Text(_) => Err(BookError::NoPages),
+                });
                 self.neighbour_opened(which, id, opened, desk)
+            }
+            Message::Novel(id, message) => self.novel_message(id, message, desk),
+            Message::Mark(at) => {
+                self.mark_at(at, desk);
+                Task::none()
             }
             Message::Sizes(archive, PageSizes { sizes, are_new }) => {
                 let Stage::Open(open) = &mut self.stage else {
@@ -1126,16 +1188,31 @@ impl Reader {
                 Task::none()
             }
             Message::Typed(typed) => {
+                // Up to 100 %, or the number of a page.
+                let digits = if self.is_text() { 3 } else { 6 };
                 match &mut self.panel {
+                    Some(Panel::Find) => {
+                        return self.find_in_novel(typed.chars().take(100).collect());
+                    }
                     Some(Panel::GoTo(value)) => {
-                        *value = typed.chars().filter(char::is_ascii_digit).take(6).collect();
+                        let typed = typed.chars().filter(char::is_ascii_digit);
+                        *value = typed.take(digits).collect();
                     }
                     Some(Panel::Note { note, .. }) => *note = typed.chars().take(300).collect(),
                     _ => {}
                 }
                 Task::none()
             }
+            // It goes from one place to the next, and stays open.
+            Message::Submit if self.panel == Some(Panel::Find) => self.next_match(true, desk),
             Message::Submit => match self.panel.take() {
+                Some(Panel::GoTo(value)) if self.is_text() => {
+                    let percent = value.parse::<f64>().ok();
+                    match percent.and_then(|percent| self.spot_at_share(percent / 100.0)) {
+                        Some(spot) => self.jump_novel(spot, desk),
+                        None => Task::none(),
+                    }
+                }
                 Some(Panel::GoTo(value)) => {
                     let page: usize = value.parse().unwrap_or(0);
                     if page == 0 {
@@ -1176,6 +1253,11 @@ impl Reader {
         // that one.
         if !matches!(action, Action::Loupe(_)) {
             self.end_loupe();
+        }
+        if self.is_text()
+            && let Some(task) = self.act_in_novel(&action, desk)
+        {
+            return task;
         }
         match action {
             Action::Step(forward) => self.step(forward, desk),
@@ -1308,9 +1390,9 @@ impl Reader {
                 self.remove_bookmark(bookmark, desk);
                 Task::none()
             }
-            Action::PutBack(book, Bookmark { place, note, .. }) => {
+            Action::PutBack(book, mark) => {
                 self.word = None;
-                (desk.send)(Command::AddBookmark { book, place, note });
+                (desk.send)(Command::AddBookmark(book, mark.into()));
                 Task::none()
             }
             Action::Show(panel) => {
@@ -1320,7 +1402,7 @@ impl Reader {
                 self.panel = (!same).then_some(panel);
                 self.thread_moved(desk.now);
                 match self.panel {
-                    Some(Panel::GoTo(_)) => operation::focus(FIELD),
+                    Some(Panel::GoTo(_) | Panel::Find) => operation::focus(FIELD),
                     _ => Task::none(),
                 }
             }
@@ -1336,8 +1418,17 @@ impl Reader {
                 }
                 self.open_other(self.book.clone(), None, desk.now)
             }
-            // The window does these before they come here.
-            Action::Fullscreen | Action::Close => Task::none(),
+            // The window does the first ones before they come here, and the others
+            // are for a novel.
+            Action::Fullscreen
+            | Action::Close
+            | Action::Copy(_)
+            | Action::Novel(_)
+            | Action::Contents
+            | Action::Follow
+            | Action::NextLink(_)
+            | Action::NextMatch(_)
+            | Action::GoToSpot(_) => Task::none(),
         }
     }
 
@@ -1353,8 +1444,12 @@ impl Reader {
         }
         let was_dragged = self.drag.take().is_some();
         self.thread_moved(now);
+        if self.panel == Some(Panel::Find) {
+            self.end_find();
+        }
         if was_dragged
             || self.panel.take().is_some()
+            || self.leave_novel()
             || self.proposal.take().is_some()
             || self.offer.take().is_some()
         {
@@ -1383,6 +1478,9 @@ impl Reader {
     /// The page in the middle of the window, counted from 1, and how many there
     /// are: "14 / 52", or "14-15 / 52" for two of them.
     fn page_numbers(&self) -> Option<String> {
+        if self.is_text() {
+            return self.told_progress();
+        }
         let Stage::Open(open) = &self.stage else {
             return None;
         };
@@ -1555,7 +1653,7 @@ impl Neighbour {
 fn open_file(
     book: &Book,
     mode: Option<Mode>,
-    message: impl Fn(BookId, Result<OpenBook, BookError>) -> Message + Send + 'static,
+    message: impl Fn(BookId, Result<Opened, BookError>) -> Message + Send + 'static,
 ) -> (Task<Message>, task::Handle) {
     let id = book.id;
     let opening = Task::perform(reader::open(book.path.clone(), mode), move |opened| {
@@ -1589,6 +1687,7 @@ fn save_place(chapter: &Chapter, reading: &Reading, desk: &Desk<'_>) {
         place: chapter.place(reading.position()),
         share: reading.progress().min(most),
         is_read: reading.is_read() && !chapter.archive.is_partial(),
+        around: None,
     });
 }
 

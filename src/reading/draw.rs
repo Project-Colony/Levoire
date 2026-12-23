@@ -211,6 +211,31 @@ fn is_covered(picture: &Picture, page: &Placed, window: Size) -> bool {
 }
 
 impl PageView<'_> {
+    /// A novel has the paper and the ink of the theme.
+    fn is_on_paper(&self) -> bool {
+        match &self.reader.stage {
+            Stage::Text(_) => true,
+            Stage::Opening { .. } => self.reader.book.is_novel,
+            _ => false,
+        }
+    }
+
+    fn ink(&self) -> Color {
+        if self.is_on_paper() {
+            Palette::TEXT_PRIMARY()
+        } else {
+            WORDS
+        }
+    }
+
+    pub(super) fn quiet_ink(&self) -> Color {
+        if self.is_on_paper() {
+            Palette::TEXT_MUTED()
+        } else {
+            QUIET_WORDS
+        }
+    }
+
     pub(super) fn write(
         &self,
         renderer: &mut Renderer,
@@ -452,6 +477,14 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
                     shell.capture_event();
                 }
             }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                if self.reader.is_whole() && self.reader.is_text() =>
+            {
+                if let Some(at) = at {
+                    shell.publish(Message::Mark(at));
+                    shell.capture_event();
+                }
+            }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 if self.reader.drag.is_some() =>
             {
@@ -492,7 +525,10 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
             return mouse::Interaction::Grabbing;
         }
         let is_over = |(line, ..): &(Rectangle, Which, usize)| line.expand(6.0).contains(at);
-        if thread::is_over(self.reader, at) || skipped_lines(self.reader).iter().any(is_over) {
+        if thread::is_over(self.reader, at)
+            || self.reader.link_under(at).is_some()
+            || skipped_lines(self.reader).iter().any(is_over)
+        {
             return mouse::Interaction::Pointer;
         }
         if self.reader.loupe.is_some() {
@@ -516,8 +552,14 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
     ) {
         let bounds = layout.bounds();
         renderer.with_layer(bounds, |renderer| {
-            renderer.fill_quad(plain(bounds), NIGHT);
+            let ground = if self.is_on_paper() {
+                super::novel::page_color()
+            } else {
+                NIGHT
+            };
+            renderer.fill_quad(plain(bounds), ground);
             match &self.reader.stage {
+                Stage::Text(open) => self.novel(renderer, open, bounds),
                 Stage::Open(open) => {
                     self.pages(renderer, open, bounds);
                     renderer.with_layer(bounds, |renderer| {
@@ -545,13 +587,13 @@ impl Widget<Message, iced::Theme, Renderer> for PageView<'_> {
 
 impl PageView<'_> {
     /// Words alone in the middle.
-    fn say(&self, renderer: &mut Renderer, words: String, bounds: Rectangle) {
+    pub(super) fn say(&self, renderer: &mut Renderer, words: String, bounds: Rectangle) {
         let width = (bounds.width - 48.0).clamp(60.0, 520.0 * self.typo.scale);
         self.write(
             renderer,
             words,
             bounds.center(),
-            (self.typo.sz(14), self.typo.regular, WORDS),
+            (self.typo.sz(14), self.typo.regular, self.ink()),
             (width, bounds),
         );
     }

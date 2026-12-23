@@ -22,6 +22,9 @@ const NEXT_CHAPTER: f64 = 3.0;
 
 impl Reader {
     pub(super) fn load(&mut self) -> Task<Message> {
+        if self.is_text() {
+            return self.load_novel();
+        }
         let Stage::Open(open) = &mut self.stage else {
             return Task::none();
         };

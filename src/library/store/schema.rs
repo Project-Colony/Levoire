@@ -113,4 +113,17 @@ pub const MIGRATIONS: &[&str] = &[
         colour INTEGER
     );
 ",
+    "
+    -- A novel: how many letters it has, who wrote it, and the series that its
+    -- file names. `number` and `volume` are for its place there.
+    ALTER TABLE books ADD COLUMN letters INTEGER;
+    ALTER TABLE books ADD COLUMN author TEXT;
+    ALTER TABLE books ADD COLUMN series TEXT;
+    -- The letters that follow a place, to find it in another edition. `page` is
+    -- the chapter then, and `offset` the share of it.
+    ALTER TABLE books ADD COLUMN around TEXT;
+    ALTER TABLE bookmarks ADD COLUMN around TEXT;
+    -- The sentence of the bookmark, to know it without opening the book.
+    ALTER TABLE bookmarks ADD COLUMN sentence TEXT NOT NULL DEFAULT '';
+",
 ];

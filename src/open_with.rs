@@ -9,8 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The types of the formats Levoire reads. The last two have no other name, and
-/// the first ones have an old one.
+/// The types of the formats Levoire reads. Two of them have no official name, and
+/// two others have an old one besides.
 const TYPES: &[&str] = &[
     "application/vnd.comicbook+zip",
     "application/vnd.comicbook-rar",
@@ -18,6 +18,7 @@ const TYPES: &[&str] = &[
     "application/x-cbr",
     "application/x-cb7",
     "application/x-cbt",
+    "application/epub+zip",
 ];
 /// Says that this file is ours, to replace or to remove.
 const OURS: &str = "X-Levoire-Open-With=true";

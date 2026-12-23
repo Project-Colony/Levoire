@@ -1,7 +1,9 @@
 //! What comes over the page from its edges, and leaves with the pointer.
 
 use super::draw::{QUIET_WORDS, WORDS, failed_pages, page_view};
-use super::{Action, FIELD, Message, Panel, Reader, Stage, Zoom, words_about_next, words_at_end};
+use super::{
+    Action, FIELD, Message, Panel, Reader, Stage, Zoom, novel, words_about_next, words_at_end,
+};
 use crate::buttons::{self, Shown};
 use crate::i18n::{t, t_with};
 use crate::library::Library;
@@ -73,7 +75,7 @@ pub fn view<'a>(
     }
     let shown = reader.controls.value(now);
     // Page by page, the line at the bottom can widen.
-    let is_strip = reader.mode() == Some(Mode::Strip);
+    let is_strip = reader.is_text() || reader.mode() == Some(Mode::Strip);
     let margin = match (shown > 0.0, is_strip) {
         (true, true) => 124.0,
         (true, false) => 138.0,
@@ -105,7 +107,7 @@ pub fn view<'a>(
             // A strip leaves a space at its end: the offer is written there,
             // unless something else takes it.
             let is_free = shown == 0.0 && reader.proposal.is_none();
-            let is_in_space = forward && is_strip && is_free;
+            let is_in_space = forward && is_strip && is_free && !reader.is_text();
             if is_in_space {
                 margin = reader.size.height / 12.0;
             }
@@ -168,7 +170,10 @@ fn word_card<'a>(word: &'a super::Word, window: f32, typo: &Typography) -> Eleme
         .into()
 }
 
-fn at_the_bottom<'a>(content: Element<'a, Message>, margin: f32) -> Element<'a, Message> {
+pub(super) fn at_the_bottom<'a>(
+    content: Element<'a, Message>,
+    margin: f32,
+) -> Element<'a, Message> {
     container(content)
         .align_x(Center)
         .align_bottom(Fill)
@@ -235,11 +240,14 @@ fn top_bar<'a>(
 }
 
 /// The name of a button with the key that does the same: "Two pages (T)".
-fn with_key(name: &str, key: &str) -> String {
+pub(super) fn with_key(name: &str, key: &str) -> String {
     format!("{} ({key})", t(name))
 }
 
 fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'a, Message> {
+    if reader.is_text() {
+        return novel::bar(reader, typo, shown);
+    }
     let Some(reading) = reader.reading() else {
         return space().into();
     };
@@ -343,42 +351,9 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         does(Action::Show(Panel::GoTo(String::new()))),
         shown,
     );
-    // Only once there is somewhere to go.
-    let way = |back, drawing, name, key| {
-        let name = with_key(name, t(key));
-        let can_go = reader.history.can_go(back);
-        can_go.then(|| glyph(drawing, name, false, Action::Return(back)))
-    };
-    let ways = row![]
-        .push(way(true, RETURN, "control_return", "key_backspace"))
-        .push(way(false, FORWARD, "control_forward", "key_forward"));
     let last = row![
         buttons::named(typo, numbers, with_key("control_go_to", "G")),
-        ways,
-        glyph(
-            BOOKMARK,
-            with_key("control_bookmark", "Ctrl+D"),
-            reader.bookmark_here().is_some(),
-            Action::ToggleBookmark
-        ),
-        glyph(
-            LIST,
-            with_key("control_bookmarks", "B"),
-            reader.panel == Some(Panel::Bookmarks),
-            Action::Show(Panel::Bookmarks)
-        ),
-        glyph(
-            COVER,
-            t("control_cover").to_string(),
-            false,
-            Action::UseAsCover
-        ),
-        glyph(
-            WHOLE_SCREEN,
-            with_key("control_fullscreen", "F"),
-            false,
-            Action::Fullscreen
-        ),
+        reader.last_buttons(typo, shown),
     ]
     .spacing(2)
     .align_y(Center);
@@ -398,6 +373,49 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
     at_the_bottom(bar.into(), if is_page { 70.0 } else { 20.0 })
 }
 
+impl Reader {
+    /// The buttons that a comic and a novel both have: the way back, the bookmarks
+    /// and the whole screen.
+    pub(super) fn last_buttons<'a>(&self, typo: &Typography, shown: Shown) -> Element<'a, Message> {
+        let glyph = |glyph, name, selected, action| {
+            buttons::glyph(typo, glyph, name, selected, Message::Do(action), shown)
+        };
+        // Only once there is somewhere to go.
+        let way = |back, drawing, name, key| {
+            let name = with_key(name, t(key));
+            let can_go = self.history.can_go(back);
+            can_go.then(|| glyph(drawing, name, false, Action::Return(back)))
+        };
+        let cover = t("control_cover").to_string();
+        let cover = (!self.is_text()).then(|| glyph(COVER, cover, false, Action::UseAsCover));
+        row![]
+            .push(way(true, RETURN, "control_return", "key_backspace"))
+            .push(way(false, FORWARD, "control_forward", "key_forward"))
+            .push(glyph(
+                BOOKMARK,
+                with_key("control_bookmark", "Ctrl+D"),
+                self.bookmark_here().is_some(),
+                Action::ToggleBookmark,
+            ))
+            .push(glyph(
+                LIST,
+                with_key("control_bookmarks", "B"),
+                self.panel == Some(Panel::Bookmarks),
+                Action::Show(Panel::Bookmarks),
+            ))
+            .push(cover)
+            .push(glyph(
+                WHOLE_SCREEN,
+                with_key("control_fullscreen", "F"),
+                false,
+                Action::Fullscreen,
+            ))
+            .spacing(2)
+            .align_y(Center)
+            .into()
+    }
+}
+
 fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element<'a, Message> {
     let title = |key: &str| text(t(key)).size(typo.sz(13)).font(typo.bold);
     let field = |hint: &str, value: &str, width: f32| {
@@ -415,7 +433,12 @@ fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element
         Panel::GoTo(value) => {
             let count = reader.reading().map_or(0, Reading::page_count).to_string();
             let hint = t_with("panel_go_to_hint", &[("count", &count)]);
-            row![title("panel_go_to"), field(&hint, value, 130.0)]
+            let (name, hint) = if reader.is_text() {
+                ("panel_go_to_percent", t("panel_percent_hint").to_string())
+            } else {
+                ("panel_go_to", hint)
+            };
+            row![title(name), field(&hint, value, 130.0)]
                 .spacing(12)
                 .align_y(Center)
                 .into()
@@ -430,10 +453,17 @@ fn panel<'a>(reader: &'a Reader, panel: &'a Panel, typo: &Typography) -> Element
         .vertical_spacing(8)
         .into(),
         Panel::Bookmarks => bookmarks(reader, typo),
+        Panel::Find => novel::find_card(reader, typo),
+        Panel::FootNote(note) => novel::note_card(reader, note, typo),
+    };
+    let widest = if matches!(panel, Panel::FootNote(_)) {
+        620.0
+    } else {
+        460.0
     };
     container(content)
         .padding(12)
-        .max_width(460.0 * typo.scale)
+        .max_width(widest * typo.scale)
         .style(|_| buttons::card(1.0))
         .into()
 }
@@ -451,8 +481,18 @@ fn bookmarks<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> 
     let lines = reader.bookmarks.iter().map(|bookmark| {
         let position = bookmark.place.position;
         let page = (position.page + 1).to_string();
-        let name = t_with("reading_page", &[("page", &page)]);
+        let name = reader
+            .told_place(position)
+            .unwrap_or_else(|| t_with("reading_page", &[("page", &page)]));
         let mut words = column![text(name).size(typo.sz(13)).font(typo.regular)].spacing(2);
+        if !bookmark.sentence.is_empty() {
+            let sentence = t_with("novel_quote", &[("words", &bookmark.sentence)]);
+            let sentence = text(sentence)
+                .size(typo.sz(14))
+                .font(reader.novel_font().unwrap_or(typo.regular))
+                .color(Palette::TEXT_SECONDARY());
+            words = words.push(sentence);
+        }
         if !bookmark.note.is_empty() {
             words = words.push(quiet(bookmark.note.clone()));
         }
@@ -485,13 +525,22 @@ fn bookmarks<'a>(reader: &'a Reader, typo: &Typography) -> Element<'a, Message> 
         .spacing(2)
         .padding(Padding::ZERO.right(12));
     let height = (reader.size.height * 0.5).max(80.0);
+    let copy = reader.is_text().then(|| {
+        let notes = Action::Copy(reader.notes_as_markdown());
+        buttons::choice(typo, t("novel_copy_notes"), false, Message::Do(notes), 1.0)
+    });
+    let title = text(t("panel_bookmarks")).size(typo.sz(13)).font(typo.bold);
     column![
-        container(text(t("panel_bookmarks")).size(typo.sz(13)).font(typo.bold))
-            .padding(Padding::ZERO.left(10)),
+        row![
+            container(title).padding(Padding::ZERO.left(10)),
+            space().width(Fill)
+        ]
+        .push(copy)
+        .align_y(Center),
         container(scrollable(list).height(Length::Shrink)).max_height(height),
     ]
     .spacing(8)
-    .width(340.0 * typo.scale)
+    .width(if reader.is_text() { 436.0 } else { 340.0 } * typo.scale)
     .into()
 }
 

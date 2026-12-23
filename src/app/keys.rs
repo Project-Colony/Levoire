@@ -3,7 +3,7 @@
 use super::copies::{Copies, CopiesMessage};
 use super::{App, Message};
 use crate::preferences;
-use crate::reading::{Action, Panel, Reader, Zoom};
+use crate::reading::{Action, NovelChange, Panel, Reader, Zoom};
 use crate::shelves::{Shelf, Toward};
 use iced::Task;
 use iced::keyboard::key::{Code, Named, Physical};
@@ -174,8 +174,8 @@ impl App {
                 if self.shelves.opened().is_some() {
                     return self.update(Message::AllShelves);
                 }
-                if let Some(Shelf::Series(folder)) = shelf {
-                    let task = self.shelves.open_series(Some(folder));
+                if let Some(shelf) = shelf.filter(|shelf| *shelf != Shelf::Reading) {
+                    let task = self.shelves.open_shelf(Some(shelf));
                     return task.map(Message::Shelves);
                 }
             }
@@ -244,7 +244,12 @@ impl App {
         if press.is_held {
             // In a strip, the first press moves until the key is let go.
             let is_done = reader.is_some_and(|reader| {
-                reader.is_between_chapters(&action) || reader.is_held() || reader.is_steady()
+                // A screen of text for each press: nobody reads faster.
+                let is_page = reader.is_text() && !matches!(action, Action::Line(_));
+                is_page
+                    || reader.is_between_chapters(&action)
+                    || reader.is_held()
+                    || reader.is_steady()
             });
             if is_done || !action.is_move() {
                 return Task::none();
@@ -281,8 +286,44 @@ fn is_z(letter: char) -> bool {
     letter.eq_ignore_ascii_case(&'z')
 }
 
+/// The keys that a novel has in place of those of a comic. `None` for the ones
+/// that are the same.
+fn novel_action(press: &Press, reader: &Reader) -> Option<Action> {
+    let shift = press.modifiers.shift();
+    if press.is(Named::F3) {
+        return Some(Action::NextMatch(!shift));
+    }
+    if press.is(Named::Enter) && (reader.is_in_contents() || reader.link_in_focus().is_some()) {
+        return Some(Action::Follow);
+    }
+    if press.modifiers.alt() {
+        return None;
+    }
+    if press.modifiers.command() {
+        return (press.letter()? == 'f').then_some(Action::Show(Panel::Find));
+    }
+    if press.text.as_deref() == Some("/") {
+        return Some(Action::Show(Panel::Find));
+    }
+    Some(match press.letter()? {
+        'n' => Action::NextLink(!shift),
+        'c' => Action::Contents,
+        'h' => Action::Novel(NovelChange::Line),
+        'w' => Action::Novel(NovelChange::Column),
+        'j' => Action::Novel(NovelChange::Justified),
+        's' => Action::Novel(NovelChange::Serif),
+        _ => return None,
+    })
+}
+
 fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
     let shift = press.modifiers.shift();
+    if let Some(action) = reader
+        .filter(|reader| reader.is_text())
+        .and_then(|reader| novel_action(press, reader))
+    {
+        return Some(action);
+    }
     if press.modifiers.command() {
         return Some(match &press.key {
             Key::Named(Named::PageDown) => Action::Chapter(true),

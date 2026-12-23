@@ -194,9 +194,13 @@ impl Reader {
         if distance == 0.0 {
             return Task::none();
         }
-        let before = self.reading().map(crate::reader::Reading::position);
+        let place = |reader: &Self| {
+            let position = reader.reading().map(crate::reader::Reading::position);
+            (position, reader.novel_scroll())
+        };
+        let before = place(self);
         let task = self.scroll(distance, desk);
-        let has_moved = self.reading().map(crate::reader::Reading::position) != before;
+        let has_moved = place(self) != before;
         if !has_moved && !self.is_next_coming() {
             self.stop_running();
         }
@@ -205,7 +209,7 @@ impl Reader {
 
     /// The scroll by itself does not go over what is not there yet.
     fn has_to_wait(&self) -> bool {
-        !matches!(&self.stage, Stage::Open(open) if !open.is_waiting())
+        !self.is_text() && !matches!(&self.stage, Stage::Open(open) if !open.is_waiting())
     }
 
     fn is_next_coming(&self) -> bool {
@@ -218,10 +222,10 @@ impl Reader {
         if self.is_steady() {
             return self.pause(desk);
         }
-        if self
+        let has_pages = self
             .reading()
-            .is_none_or(|reading| reading.mode() == Mode::Page)
-        {
+            .is_none_or(|reading| reading.mode() == Mode::Page);
+        if has_pages && !self.is_text() {
             self.say(t("steady_strip_only").to_string(), None, desk.now);
             return Task::none();
         }

@@ -99,7 +99,13 @@ impl Sheet {
         ]
         .spacing(5)
         .width(Fill);
-        if let Some(pages) = book.pages {
+        facts = facts.push(book.author.as_ref().map(|author| quiet(author.clone())));
+        if let Some(letters) = book.letters {
+            facts = facts.push(quiet(wording::length(letters)));
+            if book.is_partial {
+                facts = facts.push(quiet(t("novel_partial").into()).color(Palette::WARNING()));
+            }
+        } else if let Some(pages) = book.pages {
             facts = facts.push(if book.is_partial {
                 quiet(wording::damage(pages)).color(Palette::WARNING())
             } else {
@@ -235,6 +241,9 @@ impl Sheet {
         let lines = self.bookmarks.iter().map(|bookmark| {
             let page = (bookmark.place.position.page + 1).to_string();
             let mut words = t_with("reading_page", &[("page", &page)]);
+            if !bookmark.sentence.is_empty() {
+                words = t_with("novel_quote", &[("words", &bookmark.sentence)]);
+            }
             if !bookmark.note.is_empty() {
                 words = t_with(
                     "bookmark_line",

@@ -47,6 +47,9 @@ pub struct Prefs {
     /// last word on what makes sense.
     #[serde(default = "usual_pace", deserialize_with = "pace")]
     pub seconds_per_screen: f32,
+    /// The letters and the lines of all the novels.
+    #[serde(default, deserialize_with = "lenient")]
+    pub novels: reading::NovelChoice,
 }
 
 fn usual_pace() -> f32 {
@@ -70,6 +73,7 @@ impl Default for Prefs {
             language: Language::default(),
             folders: Vec::new(),
             seconds_per_screen: usual_pace(),
+            novels: reading::NovelChoice::default(),
         }
     }
 }
@@ -278,7 +282,7 @@ fn title<'a>(typo: &Typography, key: &str) -> Element<'a, Message> {
 }
 
 /// The keys, on the shelves then in a book.
-const KEYS: [(&str, &[(&str, &str)]); 3] = [
+const KEYS: [(&str, &[(&str, &str)]); 4] = [
     (
         "keys_shelves",
         &[
@@ -320,6 +324,26 @@ const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("key_b", "keys_bookmarks"),
             ("key_tab", "keys_controls"),
             ("key_r", "keys_retry"),
+        ],
+    ),
+    (
+        "keys_novel",
+        &[
+            ("key_space", "keys_novel_screen"),
+            ("key_up_down", "keys_line"),
+            ("key_ctrl_pages", "keys_chapter"),
+            ("key_c", "keys_contents"),
+            ("key_ctrl_f", "keys_find"),
+            ("key_f3", "keys_next_match"),
+            ("key_n", "keys_link"),
+            ("key_zoom", "keys_letters"),
+            ("key_h", "keys_line_height"),
+            ("key_w", "keys_column"),
+            ("key_j", "keys_justified"),
+            ("key_s", "keys_serif"),
+            ("key_g", "keys_percent"),
+            ("key_ctrl_d", "keys_bookmark"),
+            ("key_right_click", "keys_mark_sentence"),
         ],
     ),
     (

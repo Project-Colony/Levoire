@@ -14,7 +14,7 @@ use crate::wording;
 use colony_ui::Typography;
 use iced::widget::canvas;
 use iced::{Point, Rectangle, Size};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ pub struct Room<'a> {
     pub header: f32,
     pub typo: Typography,
     /// Only this series, on as many shelves as it needs.
-    pub opened: Option<&'a Path>,
+    pub opened: Option<&'a Shelf>,
     /// The first book that shows in the runs that were moved.
     pub starts: &'a HashMap<Shelf, usize>,
     /// The volumes that were opened: their series has shelves of its own.
@@ -355,10 +355,10 @@ impl Builder<'_> {
         };
         let mut top = self.room.header;
 
-        if let Some(folder) = self.room.opened {
-            let series = self.library.series.iter();
-            if let Some(series) = series.clone().find(|series| series.folder == folder) {
-                top = self.whole_series(series, &mut plan.rows, top);
+        if let Some(shelf) = self.room.opened {
+            let mut candidates = self.candidates().into_iter();
+            if let Some(candidate) = candidates.find(|candidate| candidate.shelf == *shelf) {
+                top = self.whole_shelf(candidate, &mut plan.rows, top);
             }
         } else {
             let reading = self.library.reading();
@@ -539,6 +539,9 @@ impl Builder<'_> {
             .series
             .iter()
             .partition(|series| series.is_alone());
+        let (novels, alone): (Vec<&Series>, Vec<&Series>) = alone
+            .into_iter()
+            .partition(|series| series.books[0].is_novel);
 
         let mut candidates: Vec<Candidate<'_>> = series
             .into_iter()
@@ -548,10 +551,33 @@ impl Builder<'_> {
                 self.series_candidate(shelf, label, series)
             })
             .collect();
+        let mut others = Vec::new();
+        for (folder, novels) in by_folder(self.library, novels) {
+            if folder.as_os_str().is_empty() {
+                others = novels;
+                continue;
+            }
+            let name = folder.file_name().unwrap_or(folder.as_os_str());
+            let count = wording::counted("count_novels", novels.len());
+            let label = format!("{}, {count}", name.to_string_lossy());
+            let shelf = Shelf::Novels(folder);
+            candidates.push(self.candidate(shelf, label, books_of(&novels), false));
+        }
+        if !others.is_empty() {
+            // Another shelf can already have this name.
+            let is_first = candidates.iter().all(|other| other.shelf.is_series());
+            let key = if is_first {
+                "shelf_novels"
+            } else {
+                "shelf_other_novels"
+            };
+            let label = t(key).to_string();
+            let shelf = Shelf::Novels(PathBuf::new());
+            candidates.push(self.candidate(shelf, label, books_of(&others), false));
+        }
         if !alone.is_empty() {
-            let books = alone.iter().flat_map(|series| &series.books).collect();
             let label = t("shelf_alone").to_string();
-            candidates.push(self.candidate(Shelf::Alone, label, books, false));
+            candidates.push(self.candidate(Shelf::Alone, label, books_of(&alone), false));
         }
         candidates
     }
@@ -645,8 +671,7 @@ impl Builder<'_> {
             .clone()
             .map(|index| {
                 let book = candidate.books[index];
-                let height = (94.0 + variation(book, 1, 29.0)) * self.unit;
-                let size = Size::new(candidate.widths[index], height);
+                let size = Size::new(candidate.widths[index], self.own_height(book));
                 let name = (None, book.title.as_str());
                 let standing = self.spine(book, index..index + 1, name, at, base, size);
                 at += size.width + gap;
@@ -721,9 +746,15 @@ impl Builder<'_> {
                     ..self.spine(book, ranks, (Some(&words), ""), at, base, size)
                 });
             } else if let [book] = &candidate.books[ranks.clone()] {
+                let (words, size) = if candidate.numbered {
+                    (number(book), size)
+                } else {
+                    let size = Size::new(size.width, self.own_height(book));
+                    ((None, book.title.as_str()), size)
+                };
                 books.push(Standing {
                     absent: candidate.absent_in(&part.items),
-                    ..self.spine(book, ranks, number(book), at, base, size)
+                    ..self.spine(book, ranks, words, at, base, size)
                 });
             }
             at += part.width + gap;
@@ -750,20 +781,15 @@ impl Builder<'_> {
         slots.map(part).collect()
     }
 
-    /// All the books of a series, on as many shelves as needed.
-    fn whole_series(&self, series: &Series, rows: &mut Vec<Row>, top: f32) -> f32 {
-        let read = series
-            .books
-            .iter()
-            .filter(|book| book.progress.finished)
-            .count();
+    /// All the books of a shelf, on as many as needed.
+    fn whole_shelf(&self, mut candidate: Candidate<'_>, rows: &mut Vec<Row>, top: f32) -> f32 {
+        let books = candidate.books.iter();
+        let read = books.filter(|book| book.progress.finished).count();
         let read = match read {
             0 => t("count_none_read").to_string(),
             read => wording::counted("count_read", read),
         };
-        let label = format!("{}, {}, {read}", series.name, wording::count(series));
-        let shelf = Shelf::Series(series.folder.clone());
-        let candidate = self.series_candidate(shelf, label, series);
+        candidate.label = format!("{}, {read}", candidate.label);
         let parts = self.singles(&candidate, 0..candidate.slots.len());
         self.spread(&candidate, &parts, rows, top)
     }
@@ -890,14 +916,28 @@ impl Builder<'_> {
         wording::fitted(label, typo.sz(LABEL as u16), typo.regular, room)
     }
 
-    /// Larger text needs a wider spine. A thick book has one too.
+    /// The height of a book that stands on its own.
+    fn own_height(&self, book: &Book) -> f32 {
+        (94.0 + variation(book, 1, 29.0)) * self.unit
+    }
+
+    /// Larger text needs a wider spine. A thick book has one too, and for a novel
+    /// nothing else counts.
     fn spine_width(&self, book: &Book, varied: bool) -> f32 {
-        let pages = book.pages.unwrap_or_default().max(1) as f32;
-        let thick = ((pages / 80.0).log2() * 3.0).clamp(0.0, 8.0);
+        let (pages, thickest) = match book.letters {
+            Some(letters) => ((letters / wording::LETTERS_OF_A_PAGE).max(1) as f32, 14.0),
+            None => (book.pages.unwrap_or_default().max(1) as f32, 8.0),
+        };
+        let thick = ((pages / 80.0).log2() * 3.0).clamp(0.0, thickest);
+        let varied = varied && book.letters.is_none();
         let varied = if varied { variation(book, 0, 9.0) } else { 0.0 };
         let text = self.words_size() * 1.25;
         ((SPINE + thick.max(varied)) * self.unit).max(text).round()
     }
+}
+
+fn books_of<'a>(series: &[&'a Series]) -> Vec<&'a Book> {
+    series.iter().flat_map(|series| &series.books).collect()
 }
 
 /// What the spine of a book says among the others of its series.
@@ -1011,18 +1051,67 @@ pub fn found(library: &Library, query: &str) -> Vec<(Shelf, BookId)> {
     if fold(query).trim().is_empty() {
         return Vec::new();
     }
+    let novels = shelves_of_novels(library);
     let found = library.search(query).into_iter();
     found
-        .map(|(series, book)| (shelf_of(series), book.id))
+        .map(|(series, book)| (shelf_of(series, &novels), book.id))
         .collect()
 }
 
-pub fn shelf_of(series: &Series) -> Shelf {
-    if series.is_alone() {
-        Shelf::Alone
-    } else {
-        Shelf::Series(PathBuf::clone(&series.folder))
+/// The folders that give their names to the shelves of the novels, by the folder
+/// of each novel.
+fn shelves_of_novels(library: &Library) -> HashMap<&Path, PathBuf> {
+    let novels = library.series.iter();
+    let novels = novels.filter(|series| series.is_alone() && series.books[0].is_novel);
+    let folders = by_folder(library, novels.collect()).into_iter();
+    folders
+        .flat_map(|(folder, novels)| {
+            let novels = novels.into_iter();
+            novels.map(move |novel| (novel.folder.as_path(), folder.clone()))
+        })
+        .collect()
+}
+
+/// The shelf where the books of a series stand.
+fn shelf_of(series: &Series, novels: &HashMap<&Path, PathBuf>) -> Shelf {
+    if !series.is_alone() {
+        return Shelf::Series(PathBuf::clone(&series.folder));
     }
+    match novels.get(series.folder.as_path()) {
+        Some(folder) => Shelf::Novels(folder.clone()),
+        None => Shelf::Alone,
+    }
+}
+
+/// Whether a shelf has books.
+pub fn has(library: &Library, shelf: &Shelf) -> bool {
+    let novels = shelves_of_novels(library);
+    let mut series = library.series.iter();
+    series.any(|series| shelf_of(series, &novels) == *shelf)
+}
+
+/// The novels on their own, by the folder that gives its name to their shelf. The
+/// others are under an empty path: those right in a chosen folder, and the ones
+/// that are alone in theirs, as some programs keep them.
+fn by_folder<'a>(library: &Library, novels: Vec<&'a Series>) -> BTreeMap<PathBuf, Vec<&'a Series>> {
+    let mut folders: BTreeMap<PathBuf, Vec<&Series>> = BTreeMap::new();
+    for series in novels {
+        let folder = series.books[0].path.parent().map(Path::to_path_buf);
+        let folder = folder.unwrap_or_default();
+        let is_chosen = library.folders.iter().any(|chosen| chosen.path == folder);
+        let folder = if is_chosen { PathBuf::new() } else { folder };
+        folders.entry(folder).or_default().push(series);
+    }
+    let lone: Vec<PathBuf> = folders
+        .iter()
+        .filter(|(folder, novels)| novels.len() == 1 && !folder.as_os_str().is_empty())
+        .map(|(folder, _)| folder.clone())
+        .collect();
+    for folder in lone {
+        let novels = folders.remove(&folder).unwrap_or_default();
+        folders.entry(PathBuf::new()).or_default().extend(novels);
+    }
+    folders
 }
 
 #[cfg(test)]

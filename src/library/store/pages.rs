@@ -3,7 +3,7 @@
 
 use super::codes::{colour_code, problem_code};
 use super::{Store, follow_twin};
-use crate::archive::{self, BookError, PageKey};
+use crate::archive::{BookError, PageKey};
 use crate::library::BookId;
 use crate::library::examine::Examined;
 use crate::picture::PageSize;
@@ -32,7 +32,7 @@ impl Store {
             .prepare_cached(
                 "UPDATE books SET pages = ?3, problem = ?4, title = ?5, number = ?6, volume = ?7,
                     cover = ?8, colour = ?9, pages_key = coalesce(?10, pages_key),
-                    is_partial = ?11
+                    is_partial = ?11, letters = ?12, author = ?13, series = ?14
                     WHERE id = ?1 AND fingerprint = ?2",
             )?
             .execute(params![
@@ -45,8 +45,11 @@ impl Store {
                 facts.and_then(|facts| facts.volume.as_deref()),
                 facts.is_some_and(|facts| facts.cover),
                 colour,
-                examined.map(|examined| archive::pages_key(&examined.pages)),
+                examined.map(|examined| examined.pages_key),
                 facts.is_some_and(|facts| facts.is_partial),
+                facts.and_then(|facts| facts.letters),
+                facts.and_then(|facts| facts.author.as_deref()),
+                facts.and_then(|facts| facts.series.as_deref()),
             ])?;
         if written > 0
             && let Some(examined) = examined
