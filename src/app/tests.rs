@@ -211,20 +211,24 @@ impl Bench {
         let size = self.app.size;
         let pixels = |length: f32| (length * scale).round() as u32;
         let (width, height) = (pixels(size.width), pixels(size.height));
-        let ground = self.app.theme().palette().background;
         let mut picture = Vec::new();
         // On a graphics card, some pictures are only there the second time.
         for _ in 0..2 {
-            self.show(pointer, keys);
-            picture = self
-                .renderer
-                .screenshot(Size::new(width, height), scale, ground);
+            self.show(pointer, keys, |renderer, ground| {
+                picture = renderer.screenshot(Size::new(width, height), scale, ground);
+            });
         }
         RgbaImage::from_raw(width, height, picture).unwrap()
     }
 
-    /// Gives the renderer the window as it is, to draw it.
-    fn show(&mut self, pointer: Option<Point>, keys: &[Named]) {
+    /// Gives the renderer the window as it is, then draws it. The texts go away
+    /// with the window.
+    fn show(
+        &mut self,
+        pointer: Option<Point>,
+        keys: &[Named],
+        draw: impl FnOnce(&mut iced::Renderer, iced::Color),
+    ) {
         // It loads the fonts.
         drop(self.ui());
         let theme = self.app.theme();
@@ -251,6 +255,7 @@ impl Bench {
             &mut said,
         );
         ui.draw(&mut self.renderer, &theme, &style, cursor);
+        draw(&mut self.renderer, theme.palette().background);
     }
 
     /// Sends events to the window as it is, with the pointer at a place.

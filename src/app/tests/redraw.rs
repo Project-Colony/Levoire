@@ -19,61 +19,47 @@ struct Screen {
 impl Screen {
     fn new(bench: Bench) -> Self {
         let size = Size::new(bench.app.size.width as u32, bench.app.size.height as u32);
-        let mut screen = Self {
+        let empty = || (vec![0; (size.width * size.height * 4) as usize], Vec::new());
+        Self {
             bench,
             viewport: Viewport::with_physical_size(size, 1.0),
-            pictures: Default::default(),
-        };
-        let layers = screen.layers(None);
-        let picture = (screen.whole(), layers);
-        screen.pictures = [picture.clone(), picture];
-        screen
-    }
-
-    fn processor(&mut self) -> &mut iced_tiny_skia::Renderer {
-        match &mut self.bench.renderer {
-            Renderer::Secondary(renderer) => renderer,
-            Renderer::Primary(_) => panic!("the tests draw with the processor"),
+            pictures: [empty(), empty()],
         }
-    }
-
-    fn layers(&mut self, pointer: Option<Point>) -> Vec<Layer> {
-        self.bench.show(pointer, &[]);
-        self.processor().layers().to_vec()
-    }
-
-    fn draw_in(&mut self, pixels: &mut [u8], places: &[Rectangle]) {
-        let Size { width, height } = self.viewport.physical_size();
-        let ground = self.bench.app.theme().palette().background;
-        let viewport = self.viewport.clone();
-        self.processor().draw(
-            &mut PixmapMut::from_bytes(pixels, width, height).unwrap(),
-            &mut Mask::new(width, height).unwrap(),
-            &viewport,
-            places,
-            ground,
-        );
-    }
-
-    fn whole(&mut self) -> Vec<u8> {
-        let Size { width, height } = self.viewport.physical_size();
-        let mut pixels = vec![0; (width * height * 4) as usize];
-        let everything = Rectangle::with_size(self.viewport.logical_size());
-        self.draw_in(&mut pixels, &[everything]);
-        pixels
     }
 
     /// Draws the window again as `present` of iced_tiny_skia does.
     fn go_on(&mut self, told: &str, pointer: Option<Point>) {
-        let layers = self.layers(pointer);
-        let (mut pixels, before) = std::mem::take(&mut self.pictures[0]);
-        let changed = damage::diff(&before, &layers, |layer| vec![layer.bounds], Layer::damage);
-        let everything = Rectangle::with_size(self.viewport.logical_size());
-        self.draw_in(&mut pixels, &damage::group(changed, everything));
-        let whole = self.whole();
-        let wrong = pixels.iter().zip(&whole).filter(|(one, two)| one != two);
-        assert_eq!(wrong.count(), 0, "after {told}");
-        self.pictures[0] = (pixels, layers);
+        let Self {
+            bench,
+            viewport,
+            pictures,
+        } = self;
+        let everything = Rectangle::with_size(viewport.logical_size());
+        bench.show(pointer, &[], |renderer, ground| {
+            let Renderer::Secondary(renderer) = renderer else {
+                panic!("the tests draw with the processor");
+            };
+            let Size { width, height } = viewport.physical_size();
+            let mut draw_in = |pixels: &mut [u8], places: &[Rectangle]| {
+                let mut pixels = PixmapMut::from_bytes(pixels, width, height).unwrap();
+                let mut mask = Mask::new(width, height).unwrap();
+                renderer.draw(&mut pixels, &mut mask, viewport, places, ground);
+                renderer.layers().to_vec()
+            };
+            let mut whole = vec![0; pictures[0].0.len()];
+            let layers = draw_in(&mut whole, &[everything]);
+
+            let (pixels, before) = &mut pictures[0];
+            let changed = if before.is_empty() {
+                vec![everything]
+            } else {
+                damage::diff(before, &layers, |layer| vec![layer.bounds], Layer::damage)
+            };
+            draw_in(pixels, &damage::group(changed, everything));
+            let wrong = pixels.iter().zip(&whole).filter(|(one, two)| one != two);
+            assert_eq!(wrong.count(), 0, "after {told}");
+            *before = layers;
+        });
         self.pictures.swap(0, 1);
     }
 }
