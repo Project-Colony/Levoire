@@ -728,7 +728,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "open_with_desc",
-        "Écrit un seul fichier, {path}. Un double clic ouvre toujours le même programme qu’avant\u{a0}: pour changer cela, choisissez Levoire dans les propriétés d’un fichier CBZ.",
+        "Écrit {path} et son icône, rien d’autre. Un double clic ouvre toujours le même programme qu’avant\u{a0}: pour changer cela, choisissez Levoire dans les propriétés d’un fichier CBZ.",
     ),
     (
         "open_with_failed",

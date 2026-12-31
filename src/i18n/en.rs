@@ -689,7 +689,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "open_with_desc",
-        "Writes one file, {path}. A double click still opens the program it opens now: to change that, choose Levoire in the properties of a CBZ file.",
+        "Writes {path} and its icon, nothing else. A double click still opens the program it opens now: to change that, choose Levoire in the properties of a CBZ file.",
     ),
     ("open_with_failed", "“Open with” did not change: {reason}."),
     (
