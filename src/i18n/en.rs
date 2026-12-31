@@ -15,7 +15,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("unknown_argument", "Unknown argument: {arg}"),
     (
         "no_display",
-        "{name} needs a desktop session, and found neither Wayland nor X11.",
+        "{name} needs a desktop session. It found neither Wayland nor X11.",
     ),
     // How the books are named
     ("short_chapter", "Ch. {number}"),
@@ -119,12 +119,12 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("empty_first", "Your shelves are empty"),
     (
         "empty_first_desc",
-        "Choose the folder where you keep your comics, manhwa, novels and PDF files. Levoire shows the books it finds there (CBZ, CBR, CB7, CBT, EPUB and PDF files, and folders of pictures) and leaves them where they are.",
+        "Choose the folder where you keep your comics, manhwa, novels and PDF files. Levoire shows the books it finds there (CBZ, CBR, CB7, CBT, EPUB and PDF files or folders of pictures) and leaves them where they are.",
     ),
     ("empty_no_books", "No book in your folders"),
     (
         "empty_no_books_desc",
-        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux, and folders of at least 3 pictures.",
+        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux and folders of at least 3 pictures.",
     ),
     (
         "empty_no_books_later",
@@ -162,7 +162,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("action_all_before", "Everything before is read ({count})"),
     (
         "action_put_back",
-        "Take off the first shelf, and keep my place",
+        "Take off the first shelf but keep my place",
     ),
     ("action_whole_series", "Show the whole series ({count})"),
     ("action_show_file", "Show the file"),
@@ -228,7 +228,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("reading_show_strip", "As a strip"),
     (
         "reading_how_to_leave",
-        "Escape goes back to the shelves. Space goes forward, Shift+Space back. The controls come when the pointer is at the top or at the bottom, and F1 lists all the keys.",
+        "Escape goes back to the shelves. Space goes forward, Shift+Space back. The controls come when the pointer is at the top or at the bottom. F1 lists all the keys.",
     ),
     ("reading_place_left", "You were at page {page}."),
     ("reading_return", "Go back there"),
@@ -246,7 +246,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "reading_only_gap",
-        "{missing} cannot be read, and it is the last one.",
+        "{missing} cannot be read. It is the last one.",
     ),
     (
         "reading_next_after_missing",
@@ -258,7 +258,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "reading_only_missing",
-        "{missing} is not in the folder, and it is the last one.",
+        "{missing} is not in the folder. It is the last one.",
     ),
     (
         "steady_strip_only",
@@ -409,15 +409,15 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_partial",
-        "This file is damaged or incomplete. {count} pages were found in it, and the rest is missing. Try to copy or download it again.",
+        "This file is damaged or incomplete. {count} pages were found in it. The rest is missing. Try to copy or download it again.",
     ),
     (
         "book_partial_one",
-        "This file is damaged or incomplete. {count} page was found in it, and the rest is missing. Try to copy or download it again.",
+        "This file is damaged or incomplete. {count} page was found in it. The rest is missing. Try to copy or download it again.",
     ),
     (
         "book_too_large",
-        "This file is above the limits: 8 GB, 20,000 files inside, and 4 GB once unpacked for a CBR or a CB7. For a PDF, 2 GB and 20,000 pages.",
+        "This file is above the limits: 8 GB and 20,000 files inside, or 4 GB once unpacked for a CBR or a CB7. For a PDF, 2 GB and 20,000 pages.",
     ),
     (
         "book_no_pages",
@@ -425,7 +425,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_not_supported",
-        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux, and folders of at least 3 pictures.",
+        "Levoire reads CBZ, CBR, CB7, CBT and EPUB files, PDF files on Linux and folders of at least 3 pictures.",
     ),
     (
         "book_locked",
@@ -445,7 +445,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "page_too_large",
-        "This page is above the limits: 200 MB, and 100 million pixels.",
+        "This page is above the limits: 200 MB and 100 million pixels.",
     ),
     (
         "page_unsupported",
@@ -474,7 +474,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "library_set_aside",
-        "The library file was damaged. It is kept as {path}, and a new one was started without your place in the books and your bookmarks.",
+        "The library file was damaged. It is kept as {path}. A new one was started without your place in the books and your bookmarks.",
     ),
     (
         "library_unavailable",
@@ -482,7 +482,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "library_busy",
-        "The library has to be repaired or updated, and another Levoire window uses it. Close the other window, then start again. Until then, nothing is saved here.",
+        "The library has to be repaired or updated, but another Levoire window uses it. Close the other window, then start again. Until then, nothing is saved here.",
     ),
     (
         "copy_not_one",
@@ -520,7 +520,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_folders", "Folders"),
     (
         "preferences_folders_desc",
-        "A folder with several books becomes a series. Right in the folder you choose, only books with the same title and another number go together. Removing a folder deletes nothing, and your place in its books is kept.",
+        "A folder with several books becomes a series. Right in the folder you choose, only books with the same title and another number go together. Removing a folder deletes nothing. Your place in its books is kept.",
     ),
     ("preferences_folder_add", "Add a folder"),
     ("preferences_folder_remove", "Remove"),
@@ -528,7 +528,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_copies", "Copies of the library"),
     (
         "preferences_copies_desc",
-        "The library holds your place in the books, your bookmarks and your settings for each series. Levoire copies it once a day, and keeps 7 of these copies.",
+        "The library holds your place in the books, your bookmarks and your settings for each series. Levoire copies it once a day and keeps 7 of these copies.",
     ),
     ("copy_last", "Last copy: {when}."),
     ("copy_none", "No copy yet."),
@@ -551,7 +551,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("copy_read_one", "{count} read or begun"),
     (
         "copy_restore_desc",
-        "It takes the place of your library. The library of now is copied first, and you can come back to it in the same way.",
+        "It takes the place of your library. The library of now is copied first. You can come back to it in the same way.",
     ),
     ("copy_restore_this", "Restore this copy"),
     ("copy_restoring", "Restoring…"),
@@ -575,7 +575,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("preferences_cat_shortcuts", "Shortcuts"),
     (
         "preferences_shortcuts_desc",
-        "Everything can be done with the keyboard. Tab goes from one button to the next, and Enter presses it.",
+        "Everything can be done with the keyboard. Tab goes from one button to the next. Enter presses it.",
     ),
     ("keys_shelves", "On the shelves"),
     ("keys_book", "In a book"),
@@ -694,7 +694,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("open_with_failed", "“Open with” did not change: {reason}."),
     (
         "open_with_not_ours",
-        "a file levoire.desktop is already there, and Levoire did not write it",
+        "a file levoire.desktop is already there and Levoire did not write it",
     ),
     ("resume_title", "Go on reading with one key"),
     (
@@ -741,7 +741,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("shelf_other_novels", "Other novels"),
     (
         "novel_place_lost",
-        "This book has changed, and your page is no longer in it. Here is about where you were.",
+        "This book has changed. Your page is no longer in it. Here is about where you were.",
     ),
     (
         "novel_partial",
@@ -759,7 +759,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("novel_the_end", "The end"),
     (
         "novel_address",
-        "This link leaves the book, and Levoire does not go online:\n{address}",
+        "This link leaves the book. Levoire does not go online:\n{address}",
     ),
     ("novel_copy_address", "Copy the address"),
     (
@@ -845,7 +845,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ),
     (
         "book_dangerous",
-        "Reading this file takes too much time or memory, and Levoire stopped after 3 tries. You can try again.",
+        "Reading this file takes too much time or memory. Levoire stopped after 3 tries. You can try again.",
     ),
     (
         "book_linux_only",
@@ -865,7 +865,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("password_open", "Open"),
     (
         "password_not_kept",
-        "Levoire does not keep it, and asks for it each time. No picture of the pages is kept on the disk.",
+        "Levoire does not keep it. It asks for it each time. No picture of the pages is kept on the disk.",
     ),
     (
         "password_beside",

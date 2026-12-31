@@ -113,8 +113,8 @@ fn entry(binary: &Path) -> io::Result<String> {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={NAME}\n\
-         Comment=Read comics and manhwa\n\
-         Comment[fr]=Lire des BD et des manhwa\n\
+         Comment=Read comics, manhwa, novels and PDF files\n\
+         Comment[fr]=Lire des BD, des manhwa, des romans et des PDF\n\
          Exec={binary} %f\n\
          Terminal=false\n\
          NoDisplay=true\n\
