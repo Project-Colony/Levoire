@@ -114,7 +114,7 @@ pub async fn open(
     password: String,
 ) -> Result<Opened, BookError> {
     let opened = aside(move |is_wanted| {
-        let archive = match archive::open(&path, &password, is_wanted)? {
+        let archive = match archive::open(&path, Some(&password), is_wanted)? {
             archive::Opened::Pictures(archive) => archive,
             archive::Opened::Text(novel) => return Ok(Opened::Text(Arc::from(novel))),
         };

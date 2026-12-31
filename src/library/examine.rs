@@ -90,7 +90,7 @@ pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
         static ONE_DOCUMENT: Mutex<()> = Mutex::new(());
         ONE_DOCUMENT.lock().unwrap_or_else(PoisonError::into_inner)
     });
-    let archive = match archive::open(book, "", &|| true)? {
+    let archive = match archive::open(book, None, &|| true)? {
         Opened::Pictures(archive) => archive,
         Opened::Text(novel) => return examine_novel(&novel, cover),
     };
