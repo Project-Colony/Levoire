@@ -2,6 +2,7 @@
 
 use super::{App, Message, Notice, SEARCH, SheetAction};
 use crate::NAME;
+use crate::archive::EXTENSIONS;
 use crate::buttons;
 use crate::i18n::t;
 use crate::preferences;
@@ -98,7 +99,7 @@ pub fn window(app: &App) -> Element<'_, Message> {
 fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> Element<'a, Message> {
     let notice = app.notice.as_ref().map(|notice| {
         // At the right: the links under the shelves are at the left.
-        container(notice_card(notice, typo))
+        container(notice_card(notice, app.size.width, typo))
             .padding(16)
             .align_x(iced::Right)
             .align_bottom(Fill)
@@ -106,17 +107,30 @@ fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> El
     });
     tab_order(stack![screen].push(notice).width(Fill).height(Fill))
         .on_focus(Message::OnButton)
+        .on_other_screen(app.preferences_open)
         .into()
 }
 
-fn notice_card<'a>(notice: &'a Notice, typo: &Typography) -> Element<'a, Message> {
+fn notice_card<'a>(notice: &'a Notice, window: f32, typo: &Typography) -> Element<'a, Message> {
     let is_bad = notice.is_bad;
     let words = text(&notice.words).size(typo.sz(13)).font(typo.regular);
-    let mut content = row![words].spacing(14).align_y(Center);
-    if notice.can_undo {
-        content = content.push(buttons::choice(typo, t("undo"), true, Message::Undo, 1.0));
-    }
-    content = content.push(buttons::glyph(
+    // Long words leave their place to the buttons.
+    let button = notice.undo.map_or(0.0, |key| {
+        wording::width(t(key), typo.sz(12), typo.regular) + 34.0
+    });
+    let room = (620.0 * typo.scale).min(window - 32.0) - 70.0 * typo.scale;
+    // In a narrow window, the button goes under them.
+    let is_beside = room - button > 200.0 * typo.scale;
+    let words = container(words).max_width(if is_beside { room - button } else { room });
+    let undo = notice
+        .undo
+        .map(|key| buttons::choice(typo, t(key), true, Message::Undo, 1.0));
+    let said: Element<'a, Message> = if is_beside {
+        row![words].push(undo).spacing(14).align_y(Center).into()
+    } else {
+        column![words].push(undo).spacing(8).into()
+    };
+    let content = row![said].spacing(14).align_y(Center).push(buttons::glyph(
         typo,
         "\u{f00d}",
         t("action_close"),
@@ -226,6 +240,14 @@ fn header<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
             Message::AllShelves,
             1.0,
         ));
+    } else if app.shelves.is_unbound() {
+        line = line.push(buttons::glyph_and_word(
+            typo,
+            "\u{f060}",
+            t("volume_close"),
+            Message::CloseVolume,
+            1.0,
+        ));
     }
     line = line.push(space().width(Fill));
     if !app.library().is_empty() {
@@ -285,6 +307,15 @@ fn search<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     row![field, close].spacing(6).align_y(Center).into()
 }
 
+/// What to choose at the first start. It promises no PDF where none can be read.
+fn first_words() -> &'static str {
+    if EXTENSIONS.contains(&"pdf") {
+        "empty_first_desc"
+    } else {
+        "empty_first_desc_without_pdf"
+    }
+}
+
 /// Before there are books: what to do, standing on the first shelf.
 fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     let library = app.library();
@@ -295,7 +326,7 @@ fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     } else if has_folders {
         ("empty_no_books", "empty_no_books_desc")
     } else {
-        ("empty_first", "empty_first_desc")
+        ("empty_first", first_words())
     };
     let line = |words: String| {
         text(words)
@@ -383,6 +414,7 @@ fn preferences_page<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message>
         typo,
         &app.prefs,
         app.library(),
+        &app.copies,
         &app.expanded,
         app.category,
         app.preferences_file(),
@@ -425,4 +457,20 @@ pub fn scroll_preferences(distance: f32) -> Task<Message> {
     }
 
     operate(Scroll(distance)).discard()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Locale, t_in};
+
+    #[test]
+    fn the_first_words_name_the_formats_of_this_system() {
+        for locale in [Locale::En, Locale::Fr] {
+            let words = t_in(locale, first_words()).to_lowercase();
+            for format in ["cbz", "cbr", "cb7", "cbt", "epub", "pdf"] {
+                assert_eq!(words.contains(format), EXTENSIONS.contains(&format));
+            }
+        }
+    }
 }

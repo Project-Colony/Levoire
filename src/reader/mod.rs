@@ -3,13 +3,17 @@
 
 mod chapters;
 mod layout;
+mod leaves;
 mod open;
 mod pages;
+mod small;
 
-pub use chapters::{Chapters, Crossed, Which};
+pub use chapters::{Chapters, Crossed, Line, Stop, Stride, Which};
 pub use layout::{Placed, Reading, Step, Wanted};
-pub use open::{OpenBook, open, page_sizes};
-pub use pages::{LoadedPage, PageState, Pages};
+pub use leaves::Pairs;
+pub use open::{OpenBook, Opened, PageSizes, Part, aside, open, page_sizes};
+pub use pages::{LoadedPage, PageState, Pages, Picture};
+pub use small::{SmallPages, small_pages};
 
 /// How the pages follow each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

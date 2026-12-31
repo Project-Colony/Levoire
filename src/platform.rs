@@ -3,6 +3,7 @@
 
 use crate::archive::EXTENSIONS;
 use crate::i18n::t;
+use crate::library::Moment;
 use iced::futures::Stream;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,27 @@ pub async fn pick_file() -> Option<PathBuf> {
     let file = rfd::AsyncFileDialog::new()
         .set_title(t("pick_file_title"))
         .add_filter(t("pick_file_filter"), EXTENSIONS)
+        .pick_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+/// Where to save a copy of the library.
+pub async fn pick_copy_to_save() -> Option<PathBuf> {
+    let day = Moment::now().map(|now| now.day).unwrap_or_default();
+    let file = rfd::AsyncFileDialog::new()
+        .set_title(t("pick_copy_save"))
+        .set_file_name(format!("levoire-{day}.db"))
+        .add_filter(t("pick_copy_filter"), &["db"])
+        .save_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+pub async fn pick_copy() -> Option<PathBuf> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title(t("pick_copy_title"))
+        .add_filter(t("pick_copy_filter"), &["db"])
         .pick_file()
         .await?;
     Some(file.path().to_path_buf())
@@ -47,6 +69,44 @@ pub fn show_file(path: &Path) -> io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// How many bytes can still be written on the disk of a folder.
+#[cfg(unix)]
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    let disk = rustix::fs::statvfs(folder)?;
+    Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+#[cfg(windows)]
+pub fn free_space(folder: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            folder: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let name: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: the name ends with a zero, `available` outlives the call, and the
+    // two others can be null.
+    let done = unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
 }
 
 /// Gives one item when the system asks the program to end.

@@ -96,7 +96,8 @@ pub fn choice<'a, M: Clone + 'a>(
     message: M,
     shown: Shown,
 ) -> Element<'a, M> {
-    button(text(label.to_string()).size(typo.sz(12)).font(typo.regular))
+    let label = text(label.to_string()).size(typo.sz(12)).font(typo.regular);
+    button(label.wrapping(text::Wrapping::None))
         .on_press(message)
         .padding([6, 10])
         .style(move |_, status| quiet_style(status, selected, shown))
@@ -107,7 +108,7 @@ pub fn choice<'a, M: Clone + 'a>(
 pub fn glyph<'a, M: Clone + 'a>(
     typo: &Typography,
     glyph: &'static str,
-    name: &'a str,
+    name: impl text::IntoFragment<'a>,
     selected: bool,
     message: M,
     shown: Shown,
@@ -141,14 +142,16 @@ pub fn glyph_and_word<'a, M: Clone + 'a>(
     .into()
 }
 
-fn named<'a, M: 'a>(
+/// Shows some words when the pointer stays on a button.
+pub fn named<'a, M: 'a>(
     typo: &Typography,
     button: impl Into<Element<'a, M>>,
-    name: &'a str,
+    name: impl text::IntoFragment<'a>,
 ) -> Element<'a, M> {
     tooltip(
         button,
         container(text(name).size(typo.sz(12)).font(typo.regular))
+            .max_width(300.0 * typo.scale)
             .padding([4, 8])
             .style(|_| card(1.0)),
         tooltip::Position::Top,

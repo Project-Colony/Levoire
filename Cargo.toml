@@ -3,7 +3,7 @@ name = "levoire"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Reader for comics and manhwa in CBZ files, with a library"
+description = "Reader for comics, manhwa, novels and documents (CBZ, CBR, CB7, CBT, EPUB, PDF, folders of pictures), with a library"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Project-Colony/Levoire"
 
@@ -36,6 +36,10 @@ serde_json = "1.0.157"
 # Reads the system language on Linux, Windows and macOS for the Automatic
 # language setting.
 sys-locale = "0.3.2"
+# Lists the pages of a CBT, and of what bsdtar makes of a CBR or a CB7.
+tar = { version = "0.4.47", default-features = false }
+# The unpacked CBR or CB7: a file without a name, gone with the program.
+tempfile = "3.27.0"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
@@ -46,13 +50,28 @@ unicode-normalization = "0.1.26"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
+# The room left on a disk. Already in the tree through iced.
+rustix = { version = "1.1.6", features = ["fs"] }
 # Saves the place in the book when the session ends.
 tokio = { version = "1.54.2", features = ["signal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keeps the screen on while a page scrolls by itself. The version iced has.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
+# Draws the pages of a PDF, in a process of its own whose memory has a limit.
+hayro = "0.10.0"
+rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
 # Draws the window into pictures, without a screen.
 iced_test = "0.14.0"
-tempfile = "3.27.0"
+# What the processor draws again between two views. The versions iced uses.
+iced_tiny_skia = "0.14.1"
+tiny-skia = { version = "0.11.4", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A desktop made for a test, without a bus.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "p2p"] }
 
 [profile.release]
 lto = "thin"

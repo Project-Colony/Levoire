@@ -4,8 +4,15 @@
 //! LEVOIRE_PICTURES=/some/folder cargo test --release -- --ignored pictures
 //! ```
 //!
+//! `LEVOIRE_RENDERER=wgpu` draws them with the graphics card.
+//!
 //! The books in them are drawn here: a few shapes, in the colours of the
 //! approved drawing.
+
+#[cfg(target_os = "linux")]
+mod document;
+mod novel;
+mod strip;
 
 use super::tests::Bench;
 use super::*;
@@ -144,14 +151,25 @@ struct Shelfmaker<'a> {
     now: i64,
 }
 
-impl Shelfmaker<'_> {
+impl<'a> Shelfmaker<'a> {
+    fn new(bench: &'a mut Bench) -> Self {
+        Self {
+            bench,
+            read: Vec::new(),
+            now: now(),
+        }
+    }
+
     fn book(&mut self, name: &str, pages: u32, colour: usize) {
         let path = self.bench.books().join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let seed = natural::fold(name).bytes().fold(0_u32, |seed, byte| {
             seed.wrapping_mul(31).wrapping_add(byte.into())
         });
-        let mut book = Cbz::new().file("000.jpg", cover(colour, (seed % 97) as f32 / 97.0));
+        // Two files that are the same down to the last byte are one book.
+        let mut book = Cbz::new()
+            .file("name.txt", name)
+            .file("000.jpg", cover(colour, (seed % 97) as f32 / 97.0));
         for page in 1..pages {
             book = book.file(&format!("{page:03}.jpg"), panels(page - 1));
         }
@@ -175,7 +193,7 @@ impl Shelfmaker<'_> {
         let books = self
             .read
             .iter()
-            .map(|(name, progress)| (self.bench.book_id(name), *progress))
+            .map(|(name, progress)| (self.bench.book_id(name), progress.clone()))
             .collect();
         self.bench.app.send(Command::SetProgress(books));
         self.bench.settle();
@@ -215,16 +233,18 @@ const NOVELS: [&str; 30] = [
     "Azur",
 ];
 
+fn now() -> i64 {
+    let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    age.unwrap().as_millis() as i64
+}
+
 /// The library of the approved drawing.
 fn stock(bench: &mut Bench) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
     let mut maker = Shelfmaker {
         bench,
         read: Vec::new(),
-        now,
+        // Everything was there before it was read.
+        now: now() + 2 * 3_600_000,
     };
     for chapter in 1..=80 {
         let name = format!("Série A/Ch {chapter}.cbz");
@@ -251,13 +271,17 @@ fn stock(bench: &mut Bench) {
         }
     }
     maker.finish();
+    bench.send(Message::DismissNotice);
 }
 
 impl Bench {
     fn book_id(&self, name: &str) -> BookId {
         let library = self.app.library();
         let mut books = library.series.iter().flat_map(|series| &series.books);
-        books.find(|book| book.path.ends_with(name)).unwrap().id
+        books
+            .find(|book| book.path.ends_with(name))
+            .unwrap_or_else(|| panic!("{name} is not in the library"))
+            .id
     }
 
     fn picture(&mut self, name: &str) {
@@ -270,7 +294,6 @@ impl Bench {
             || std::env::temp_dir().join("levoire-pictures"),
             PathBuf::from,
         );
-        let theme = self.app.theme();
         // For what the window does of them, which the picture below does not see.
         let mut ui = self.ui();
         for key in keys {
@@ -280,17 +303,9 @@ impl Bench {
         for message in messages {
             self.send(message);
         }
-        let mut ui = self.ui();
-        if let Some(pointer) = pointer {
-            ui.point_at(pointer);
-        }
-        for key in keys {
-            ui.tap_key(*key);
-        }
-        let snapshot = ui.snapshot(&theme).unwrap();
-        // It would be compared with the one of the last time.
-        let _ = fs::remove_file(folder.join(format!("{name}-tiny-skia.png")));
-        assert!(snapshot.matches_image(folder.join(name)).unwrap());
+        fs::create_dir_all(&folder).unwrap();
+        let picture = self.draw(2.0, pointer, keys);
+        picture.save(folder.join(format!("{name}.png"))).unwrap();
     }
 
     fn preference(&mut self, change: Change) {
@@ -339,6 +354,10 @@ fn pictures() {
 
     let mut bench = Bench::new(DRAWING, true);
     white_covers(&mut bench);
+    drop(bench);
+
+    truth_pictures();
+    strip::strip_pictures();
 }
 
 fn empty_pictures() {
@@ -356,12 +375,12 @@ fn empty_pictures() {
     let mut bench = Bench::new(DRAWING, true);
     bench.app.knows_library = false;
     bench.picture("23-searching");
-    for name in ["a.cbr", "b.cbr", "c.pdf"] {
+    for name in ["a.epub", "b.epub", "c.mobi"] {
         fs::write(bench.books().join(name), "x").unwrap();
     }
     bench.send(Message::Refresh);
     bench.settle();
-    bench.picture("24-no-cbz");
+    bench.picture("24-no-book");
 }
 
 fn shelf_pictures(bench: &mut Bench) {
@@ -428,6 +447,8 @@ fn shelf_pictures(bench: &mut Bench) {
     bench.key(Named::ArrowDown);
     bench.settle();
     bench.picture("17-keyboard-focus");
+    bench.key(Named::ArrowLeft);
+    bench.settle();
     bench.key(Named::F10);
     bench.settle();
     bench.picture_with("18-sheet", None, &[Named::Tab, Named::Tab]);
@@ -442,7 +463,7 @@ fn shelf_pictures(bench: &mut Bench) {
     let series = bench.app.library().find(bench.book_id("Ch 12.cbz"));
     let folder = series.unwrap().0.folder.clone();
     bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
-        folder,
+        shelves::Shelf::Series(folder),
     ))));
     bench.resize(Size::new(1_160.0, 860.0));
     bench.settle();
@@ -646,7 +667,7 @@ fn long_name_pictures(bench: &mut Bench) {
     let one_read = bench.app.library().find(bench.book_id("Lookism Ch.1.cbz"));
     let folder = one_read.unwrap().0.folder.clone();
     bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
-        folder,
+        shelves::Shelf::Series(folder),
     ))));
     bench.settle();
     bench.picture("53-series-with-one-read");
@@ -680,7 +701,7 @@ fn long_name_pictures(bench: &mut Bench) {
     let mut folders = bench.app.prefs.folders.clone();
     let away = "/run/media/tester/Disque Externe 4 To/Lectures/BD et manhwa";
     folders.push(away.into());
-    fs::write(bench.books().join("a.pdf"), "x").unwrap();
+    fs::write(bench.books().join("a.mobi"), "x").unwrap();
     fs::write(bench.books().join("b.epub"), "x").unwrap();
     bench.app.send(Command::SetFolders(folders));
     bench.settle();
@@ -765,4 +786,385 @@ fn white_covers(bench: &mut Bench) {
     bench.key(Named::ArrowRight);
     bench.settle();
     bench.picture_with("73-white-covers", None, &[Named::Tab]);
+}
+
+/// The other test only draws these: they take less time.
+#[test]
+#[ignore = "draws pictures to look at, and compares nothing"]
+fn pictures_of_the_truth() {
+    truth_pictures();
+}
+
+/// Series with all that a shelf can say: volumes, new chapters, absent ones,
+/// files that are gone, bookmarks.
+fn truth_pictures() {
+    let mut bench = Bench::new(DRAWING, true);
+    let mut books = Shelfmaker::new(&mut bench);
+    for chapter in (1..=80).filter(|chapter| *chapter != 64) {
+        let pages = if chapter > 60 { 4 } else { 1 };
+        books.book(&format!("Série A/Ch {chapter}.cbz"), pages, VIOLET);
+    }
+    for volume in 1..=12 {
+        books.book(&format!("Le Long Hiver/Tome {volume}.cbz"), 2, 0);
+    }
+    for (index, name) in NOVELS[..8].iter().enumerate() {
+        books.book(&format!("{name}.cbz"), 2, index);
+    }
+    books.finish();
+
+    // Read after these came, and before the next ones do.
+    let mut reading = Shelfmaker::new(&mut bench);
+    for chapter in 1..63 {
+        reading.under_way(&format!("Série A/Ch {chapter}.cbz"), 1.0, 200);
+    }
+    for volume in 1..=4 {
+        reading.under_way(&format!("Le Long Hiver/Tome {volume}.cbz"), 1.0, 0);
+    }
+    reading.now += 1;
+    reading.under_way("Série A/Ch 63.cbz", 0.45, 0);
+    reading.finish();
+
+    // What happened since: files that are gone, bookmarks, new chapters.
+    let away = bench.folder.path().join("away");
+    fs::create_dir(&away).unwrap();
+    for name in ["Série A/Ch 58.cbz", "Le Long Hiver/Tome 3.cbz"] {
+        let gone = bench.books().join(name);
+        fs::rename(&gone, away.join(gone.file_name().unwrap())).unwrap();
+    }
+    for name in ["Ch 61.cbz", "Tome 2.cbz"] {
+        bench.app.send(Command::AddBookmark(
+            bench.book_id(name),
+            crate::library::NewMark {
+                place: Place::default(),
+                note: "Le pont".into(),
+                ..Default::default()
+            },
+        ));
+    }
+    let mut maker = Shelfmaker::new(&mut bench);
+    maker.book("Série A/Ch 81.cbz", 1, VIOLET);
+    maker.book("Le Long Hiver/Tome 13.cbz", 1, 0);
+    maker.book("Le Long Hiver/Tome 14.cbz", 1, 0);
+    maker.finish();
+    bench.send(Message::DismissNotice);
+    bench.settle();
+
+    bench.picture("80-truth");
+    for (name, family, variant) in [
+        ("81-truth-parchment", "parchment", "light"),
+        ("81-truth-kaya", "stellar_blade", "kaya"),
+        ("81-truth-lily", "stellar_blade", "lily"),
+    ] {
+        bench.theme(family, variant);
+        bench.picture(name);
+    }
+    bench.preference(Change::HighContrast(true));
+    bench.picture("82-truth-dark-high-contrast");
+    bench.theme("stellar_blade", "enya");
+    bench.picture("82-truth-light-high-contrast");
+    bench.preference(Change::HighContrast(false));
+    for (name, width, height) in [
+        ("83-truth-200x400", 200.0, 400.0),
+        ("83-truth-420x800", 420.0, 800.0),
+        ("83-truth-1920x1080", 1_920.0, 1_080.0),
+        ("83-truth-3440x1440", 3_440.0, 1_440.0),
+    ] {
+        bench.resize(Size::new(width, height));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.preference(Change::TextSize(TextSize::XLarge));
+    bench.preference(Change::FontSize(FontSize::Large));
+    bench.resize(Size::new(1_160.0, 900.0));
+    bench.settle();
+    bench.picture("83-truth-text-168");
+    bench.preference(Change::TextSize(TextSize::Default));
+    bench.preference(Change::FontSize(FontSize::Default));
+    bench.resize(DRAWING);
+    bench.settle();
+    bench.send(Message::Language(Language::En));
+    bench.picture("83-truth-english");
+    bench.send(Message::Language(Language::Fr));
+
+    // A volume: under the keyboard, then opened.
+    let series = |bench: &Bench, name: &str| {
+        let (series, _) = bench.app.library().find(bench.book_id(name)).unwrap();
+        series.folder.clone()
+    };
+    let spot = |bench: &Bench, name: &str| Spot {
+        shelf: shelves::Shelf::Series(series(bench, name)),
+        book: bench.book_id(name),
+    };
+    let first = spot(&bench, "Série A/Ch 1.cbz");
+    let _ = bench.app.shelves.set_focus(Some(first.clone()));
+    bench.settle();
+    bench.picture("84-volume-focus");
+    bench.key(Named::Enter);
+    bench.settle();
+    bench.picture("85-volume-opened");
+    bench.resize(Size::new(1_160.0, 1_000.0));
+    bench.settle();
+    bench.picture("85-volume-opened-high");
+    bench.resize(DRAWING);
+    bench.settle();
+    bench.key(Named::Escape);
+    let _ = bench.app.shelves.set_focus(None);
+    bench.settle();
+    bench.type_text("ch 5");
+    bench.settle();
+    bench.picture("86-search-with-volumes");
+    bench.key(Named::Escape);
+    bench.key(Named::Escape);
+    let folder = series(&bench, "Série A/Ch 1.cbz");
+    bench.send(Message::Shelves(shelves::Message::Press(Target::Name(
+        shelves::Shelf::Series(folder),
+    ))));
+    bench.resize(Size::new(1_160.0, 860.0));
+    bench.settle();
+    bench.picture("87-whole-series");
+    bench.key(Named::Escape);
+    bench.key(Named::Escape);
+    bench.settle();
+
+    sheet_pictures(&mut bench);
+    secret_pictures(&mut bench);
+    copy_pictures(&mut bench);
+    drop(bench);
+
+    lost_pictures();
+}
+
+#[test]
+#[ignore = "draws pictures to look at, and compares nothing"]
+fn pictures_of_what_is_lost() {
+    lost_pictures();
+}
+
+/// A series that has just received eight chapters, then lost many files, and a
+/// file that is damaged.
+fn lost_pictures() {
+    let mut bench = Bench::new(DRAWING, true);
+    let mut books = Shelfmaker::new(&mut bench);
+    for chapter in (1..=70).filter(|chapter| *chapter != 12) {
+        books.book(&format!("Série A/Ch {chapter}.cbz"), 1, VIOLET);
+    }
+    for volume in 1..=12 {
+        books.book(&format!("Le Long Hiver/Tome {volume}.cbz"), 2, 0);
+    }
+    books.finish();
+    let mut reading = Shelfmaker::new(&mut bench);
+    for chapter in (1..63).filter(|chapter| *chapter != 12) {
+        reading.under_way(&format!("Série A/Ch {chapter}.cbz"), 1.0, 200);
+    }
+    reading.now += 1;
+    reading.under_way("Série A/Ch 63.cbz", 0.45, 0);
+    reading.finish();
+    let mut maker = Shelfmaker::new(&mut bench);
+    for chapter in 71..=78 {
+        maker.book(&format!("Série A/Ch {chapter}.cbz"), 1, VIOLET);
+    }
+    maker.finish();
+    bench.send(Message::DismissNotice);
+    bench.settle();
+    bench.picture("95-many-new");
+
+    let focus = |bench: &mut Bench, name: &str| {
+        let id = bench.book_id(name);
+        let shelf = plan_shelf(bench, id);
+        let _ = bench.app.shelves.set_focus(Some(Spot { shelf, book: id }));
+        bench.settle();
+    };
+    focus(&mut bench, "Série A/Ch 78.cbz");
+    bench.picture("95-many-new-card");
+
+    let folder = bench.books().join("Série A");
+    for chapter in 40..63 {
+        fs::remove_file(folder.join(format!("Ch {chapter}.cbz"))).unwrap();
+    }
+    bench.send(Message::Refresh);
+    bench.settle();
+    let _ = bench.app.shelves.set_focus(None);
+    bench.picture("96-many-gone");
+    focus(&mut bench, "Série A/Ch 45.cbz");
+    bench.picture("96-many-gone-card");
+    let marked = bench.book_id("Série A/Ch 5.cbz");
+    bench.app.send(Command::AddBookmark(
+        marked,
+        crate::library::NewMark {
+            place: Place::default(),
+            note: String::new(),
+            ..Default::default()
+        },
+    ));
+    bench.settle();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    let _ = bench.app.shelves.set_focus(None);
+    for (name, width, height) in [
+        ("97-lost-240x400", 240.0, 400.0),
+        ("97-lost-420x700", 420.0, 700.0),
+        ("97-lost-1920x1080", 1_920.0, 1_080.0),
+    ] {
+        bench.resize(Size::new(width, height));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.resize(Size::new(420.0, 700.0));
+    bench.settle();
+    focus(&mut bench, "Série A/Ch 5.cbz");
+    bench.picture("97-lost-card");
+    bench.theme("stellar_blade", "kaya");
+    bench.picture("97-lost-card-dark");
+    bench.theme("stellar_blade", "enya");
+    bench.resize(DRAWING);
+    bench.settle();
+
+    let path = bench.books().join("Le Long Hiver/Tome 5.cbz");
+    let mut book = Cbz::new();
+    for page in 0..8 {
+        book = book.file(&format!("{page:03}.jpg"), cover(page, 0.1 * page as f32));
+    }
+    let whole = book.bytes();
+    fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    focus(&mut bench, "Tome 5.cbz");
+    bench.picture("98-damaged-card");
+    bench.app.sheet = Some(Sheet::new(bench.book_id("Tome 5.cbz")));
+    bench.picture("98-damaged-sheet");
+    bench.app.sheet = None;
+    bench.open("Tome 5.cbz");
+    bench.picture("98-damaged-opened");
+    for _ in 0..9 {
+        bench.key(Named::ArrowRight);
+        bench.settle();
+        if bench.app.reader.as_ref().unwrap().offered().is_some() {
+            break;
+        }
+    }
+    bench.picture("98-damaged-end");
+    bench.type_text("l");
+    bench.settle();
+    bench.key(Named::End);
+    bench.settle();
+    bench.picture("98-damaged-end-of-strip");
+
+    // The page of the place is in the part that is lost.
+    bench.app.reader = None;
+    let book = bench.book_id("Tome 5.cbz");
+    let mut place = Place::default();
+    place.position.page = 6;
+    let share = 0.8;
+    bench.app.send(Command::SavePlace {
+        book,
+        place,
+        share,
+        is_read: false,
+    });
+    bench.settle();
+    bench.type_text("l");
+    bench.app.reader = None;
+    bench.open("Tome 5.cbz");
+    bench.picture("99-page-lost");
+}
+
+fn plan_shelf(bench: &Bench, book: BookId) -> shelves::Shelf {
+    let (series, _) = bench.app.library().find(book).unwrap();
+    shelves::Shelf::Series(series.folder.clone())
+}
+
+fn sheet_pictures(bench: &mut Bench) {
+    let copy = bench.books().join("Sauvegarde/Série A");
+    fs::create_dir_all(&copy).unwrap();
+    let original = bench.books().join("Série A/Ch 70.cbz");
+    fs::copy(original, copy.join("Ch 70.cbz")).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    for (name, book) in [
+        ("88-sheet-unread", "Ch 70.cbz"),
+        ("88-sheet-missing", "Ch 58.cbz"),
+        ("88-sheet-under-way", "Ch 63.cbz"),
+        ("88-sheet-new", "Tome 13.cbz"),
+    ] {
+        let id = bench.book_id(book);
+        bench.app.sheet = Some(Sheet::new(id));
+        bench.app.send(Command::ListBookmarks(id));
+        bench.settle();
+        bench.picture(name);
+    }
+    bench.app.sheet = None;
+    let gone = bench.books().join("Le Long Hiver");
+    fs::rename(&gone, bench.folder.path().join("hiver")).unwrap();
+    bench.send(Message::Refresh);
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    bench.app.sheet = Some(Sheet::new(bench.book_id("Tome 2.cbz")));
+    bench.settle();
+    bench.picture("89-sheet-missing-series");
+    bench.app.sheet = None;
+    bench.settle();
+}
+
+fn secret_pictures(bench: &mut Bench) {
+    bench.resize(DRAWING);
+    bench.app.sheet = Some(Sheet::new(bench.book_id("Ch 63.cbz")));
+    bench.send(Message::Sheet(SheetAction::Secretly));
+    bench.settle();
+    bench.key(Named::Space);
+    bench.settle();
+    bench.picture("90-secret");
+    let bottom = Point::new(600.0, 540.0);
+    bench.hover(bottom);
+    bench.picture_with("90-secret-controls", Some(bottom), &[]);
+    bench.key(Named::Escape);
+    bench.key(Named::Escape);
+    bench.settle();
+}
+
+fn copy_pictures(bench: &mut Bench) {
+    // The one that closing the program makes.
+    let copy = bench
+        .folder
+        .path()
+        .join("data/backups/library-2026-12-01.db");
+    bench.send(Message::Copies(CopiesMessage::SavePicked(Some(copy))));
+    bench.settle();
+    bench.send(Message::DismissNotice);
+    bench.resize(Size::new(1_160.0, 860.0));
+    bench.send(Message::TogglePreferences);
+    bench.send(Message::Category(3));
+    bench.settle();
+    bench.picture("91-copies");
+    bench.send(Message::Copies(CopiesMessage::Choose));
+    bench.settle();
+    bench.picture_with("92-copies-to-choose", None, &[Named::Tab; 5]);
+    let Copies::Choosing(Some(copies)) = &bench.app.copies else {
+        panic!("{:?}", bench.app.copies);
+    };
+    let first = copies[0].path.clone();
+    bench.send(Message::Copies(CopiesMessage::Look(first)));
+    bench.settle();
+    bench.picture("93-copy-chosen");
+    bench.theme("stellar_blade", "kaya");
+    bench.picture("93-copy-chosen-dark");
+    bench.resize(Size::new(420.0, 900.0));
+    bench.settle();
+    bench.picture("93-copy-chosen-small");
+    bench.theme("stellar_blade", "enya");
+    bench.send(Message::Copies(CopiesMessage::Cancel));
+
+    bench.send(Message::Category(0));
+    bench.send(Message::ToggleSection("elsewhere"));
+    bench.settle();
+    bench.picture("94-elsewhere-small");
+    bench.resize(Size::new(1_160.0, 860.0));
+    bench.settle();
+    bench.picture("94-elsewhere");
+    bench.send(Message::Language(Language::En));
+    bench.picture("94-elsewhere-english");
+    bench.send(Message::Language(Language::Fr));
+    bench.send(Message::TogglePreferences);
 }

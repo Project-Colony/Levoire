@@ -2,7 +2,7 @@
 //! to add books, and the files that are not on the shelves.
 
 use crate::i18n::t;
-use crate::library::Library;
+use crate::library::{Book, Library, Presence};
 use crate::wording;
 use colony_ui::Typography;
 use iced::{Point, Rectangle, Size};
@@ -18,12 +18,24 @@ const AFTER_SAMPLE: f32 = 6.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Words,
-    /// The words come after a small spine: of a book that is read, or not yet.
-    Spine {
-        read: bool,
-    },
+    /// The words come after a small spine that shows what they mean.
+    Sample(Sample),
     AddFolder,
     OpenFile,
+}
+
+/// How a spine can look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sample {
+    Read,
+    Unread,
+    New,
+    /// With a bookmark.
+    Marked,
+    Gone,
+    /// The place of a number that is absent.
+    Absent,
+    Damaged,
 }
 
 #[derive(Debug, Clone)]
@@ -63,16 +75,46 @@ pub fn foot(
     let mut items = Vec::new();
     let mut y = top;
 
+    // What is not on the shelves needs no explanation.
+    let is_there = |is_so: fn(&Book) -> bool| {
+        let mut books = library.series.iter().flat_map(|series| &series.books);
+        books.any(is_so)
+    };
+    let is_gone = |book: &Book| book.presence == Presence::Missing;
+    let samples = [
+        (true, Sample::Read, "legend_read"),
+        (true, Sample::Unread, "legend_unread"),
+        (is_there(|book| book.is_new), Sample::New, "legend_new"),
+        (
+            is_there(|book| book.is_marked),
+            Sample::Marked,
+            "legend_marked",
+        ),
+        (is_there(is_gone), Sample::Gone, "legend_gone"),
+        (
+            library.series.iter().any(|series| !series.gaps.is_empty()),
+            Sample::Absent,
+            "legend_absent",
+        ),
+        (
+            is_there(Book::is_damaged),
+            Sample::Damaged,
+            "legend_damaged",
+        ),
+    ];
+    let samples = samples.into_iter().filter(|(is_there, ..)| *is_there);
+
     let mut x = left;
-    for (kind, words) in [
-        (Kind::Words, t("legend")),
-        (Kind::Spine { read: true }, t("legend_read")),
-        (Kind::Spine { read: false }, t("legend_unread")),
-        (Kind::AddFolder, t("foot_add_folder")),
-        (Kind::OpenFile, t("action_pick_file")),
-    ] {
+    for (kind, words) in [(Kind::Words, t("legend"))]
+        .into_iter()
+        .chain(samples.map(|(_, sample, words)| (Kind::Sample(sample), t(words))))
+        .chain([
+            (Kind::AddFolder, t("foot_add_folder")),
+            (Kind::OpenFile, t("action_pick_file")),
+        ])
+    {
         let mut width = wording::width(words, size, typo.regular);
-        if let Kind::Spine { .. } = kind {
+        if let Kind::Sample(_) = kind {
             let (spine, after) = sample(typo);
             width += spine.width + after;
         }

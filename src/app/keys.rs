@@ -1,8 +1,9 @@
 //! What the keys do, on each screen.
 
+use super::copies::{Copies, CopiesMessage};
 use super::{App, Message};
 use crate::preferences;
-use crate::reading::{Action, Panel, Reader, Zoom};
+use crate::reading::{Action, NovelChange, Panel, Reader, Zoom};
 use crate::shelves::{Shelf, Toward};
 use iced::Task;
 use iced::keyboard::key::{Code, Named, Physical};
@@ -39,6 +40,12 @@ impl Press {
 
 impl App {
     pub(super) fn key(&mut self, event: Event) -> Task<Message> {
+        if let Event::KeyReleased {
+            key, physical_key, ..
+        } = &event
+        {
+            return self.key_released(key, *physical_key);
+        }
         let Event::KeyPressed {
             key,
             physical_key,
@@ -81,6 +88,25 @@ impl App {
         self.shelves_key(&press)
     }
 
+    /// Ends what lasts as long as a key is held.
+    fn key_released(&mut self, key: &Key, physical: Physical) -> Task<Message> {
+        let is_loupe = key.to_latin(physical).is_some_and(is_z);
+        // Another key can have taken over since this one went down.
+        let is_move = self.moving_key.as_ref() == Some(key);
+        if is_move {
+            self.moving_key = None;
+        }
+        self.with_reader(|reader, desk| {
+            if is_loupe {
+                reader.act(Action::Loupe(false), desk)
+            } else if is_move {
+                reader.release_key(desk)
+            } else {
+                Task::none()
+            }
+        })
+    }
+
     fn everywhere(&mut self, press: &Press) -> Option<Task<Message>> {
         if press.is(Named::F11) {
             return Some(self.toggle_fullscreen());
@@ -104,7 +130,12 @@ impl App {
 
     fn preferences_key(&mut self, press: &Press) -> Task<Message> {
         match press.key {
-            Key::Named(Named::Escape) => return self.update(Message::TogglePreferences),
+            Key::Named(Named::Escape) if matches!(self.copies, Copies::Closed) => {
+                return self.update(Message::TogglePreferences);
+            }
+            Key::Named(Named::Escape) => {
+                return self.update(Message::Copies(CopiesMessage::Cancel));
+            }
             Key::Named(Named::ArrowDown) => {
                 self.category = (self.category + 1).min(preferences::ABOUT);
             }
@@ -143,8 +174,8 @@ impl App {
                 if self.shelves.opened().is_some() {
                     return self.update(Message::AllShelves);
                 }
-                if let Some(Shelf::Series(folder)) = shelf {
-                    let task = self.shelves.open_series(Some(folder));
+                if let Some(shelf) = shelf.filter(|shelf| *shelf != Shelf::Reading) {
+                    let task = self.shelves.open_shelf(Some(shelf));
                     return task.map(Message::Shelves);
                 }
             }
@@ -181,7 +212,8 @@ impl App {
         is_bad
     }
 
-    /// One step back at a time: the search, the series, then the focus.
+    /// One step back at a time: the search, the series, the volume, then the
+    /// focus.
     fn leave(&mut self) -> Task<Message> {
         if self.close_warning() {
             return Task::none();
@@ -191,6 +223,9 @@ impl App {
         }
         if self.shelves.opened().is_some() {
             return self.update(Message::AllShelves);
+        }
+        if self.shelves.is_unbound() {
+            return self.update(Message::CloseVolume);
         }
         if self.fullscreen {
             return self.toggle_fullscreen();
@@ -206,11 +241,25 @@ impl App {
         let Some(action) = reading_action(press, reader) else {
             return Task::none();
         };
-        let is_offered = reader.is_some_and(|reader| reader.offered().is_some());
-        if press.is_held && (is_offered || !action.is_move()) {
-            return Task::none();
+        if press.is_held {
+            // In a strip, the first press moves until the key is let go.
+            let is_done = reader.is_some_and(|reader| {
+                // A screen of text for each press: nobody reads faster.
+                let is_page = reader.is_text() && !matches!(action, Action::Line(_));
+                is_page
+                    || reader.is_between_chapters(&action)
+                    || reader.is_held()
+                    || reader.is_steady()
+            });
+            if is_done || !action.is_move() {
+                return Task::none();
+            }
+            return self.reading_message(crate::reading::Message::Do(action));
         }
-        self.reading_message(crate::reading::Message::Do(action))
+        if action.is_move() {
+            self.moving_key = Some(press.key.clone());
+        }
+        self.reading_message(crate::reading::Message::Key(action))
     }
 
     /// The panels, then the full screen, then the book.
@@ -233,8 +282,75 @@ impl App {
     }
 }
 
+fn is_z(letter: char) -> bool {
+    letter.eq_ignore_ascii_case(&'z')
+}
+
+/// The keys that a novel has in place of those of a comic. `None` for the ones
+/// that are the same.
+fn novel_action(press: &Press, reader: &Reader) -> Option<Action> {
+    let shift = press.modifiers.shift();
+    if press.is(Named::F3) {
+        return Some(Action::NextMatch(!shift));
+    }
+    if press.is(Named::Enter) && (reader.is_in_contents() || reader.link_in_focus().is_some()) {
+        return Some(Action::Follow);
+    }
+    if press.modifiers.alt() {
+        return None;
+    }
+    if press.modifiers.command() {
+        return (press.letter()? == 'f').then_some(Action::Show(Panel::Find));
+    }
+    if press.text.as_deref() == Some("/") {
+        return Some(Action::Show(Panel::Find));
+    }
+    Some(match press.letter()? {
+        'n' => Action::NextLink(!shift),
+        'c' => Action::Contents,
+        'h' => Action::Novel(NovelChange::Line),
+        'w' => Action::Novel(NovelChange::Column),
+        'j' => Action::Novel(NovelChange::Justified),
+        's' => Action::Novel(NovelChange::Serif),
+        _ => return None,
+    })
+}
+
+/// The keys that a document has besides those of a comic.
+fn document_action(press: &Press, reader: &Reader) -> Option<Action> {
+    let shift = press.modifiers.shift();
+    if press.is(Named::F3) {
+        return Some(Action::NextMatch(!shift));
+    }
+    if press.is(Named::Enter) && reader.page_link_in_focus().is_some() {
+        return Some(Action::Follow);
+    }
+    if press.modifiers.alt() {
+        return None;
+    }
+    if press.modifiers.command() {
+        return (press.letter()? == 'f').then_some(Action::Show(Panel::Find));
+    }
+    if press.text.as_deref() == Some("/") {
+        return Some(Action::Show(Panel::Find));
+    }
+    (press.letter()? == 'n').then_some(Action::NextLink(!shift))
+}
+
 fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
     let shift = press.modifiers.shift();
+    if let Some(action) = reader
+        .filter(|reader| reader.is_document())
+        .and_then(|reader| document_action(press, reader))
+    {
+        return Some(action);
+    }
+    if let Some(action) = reader
+        .filter(|reader| reader.is_text())
+        .and_then(|reader| novel_action(press, reader))
+    {
+        return Some(action);
+    }
     if press.modifiers.command() {
         return Some(match &press.key {
             Key::Named(Named::PageDown) => Action::Chapter(true),
@@ -271,11 +387,13 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
         Key::Named(Named::PageUp) => Action::Step(false),
         Key::Named(Named::ArrowDown) => Action::Line(true),
         Key::Named(Named::ArrowUp) => Action::Line(false),
+        Key::Named(Named::ArrowLeft) if press.modifiers.alt() => Action::Return(true),
+        Key::Named(Named::ArrowRight) if press.modifiers.alt() => Action::Return(false),
         Key::Named(Named::ArrowLeft) => Action::TurnLeft,
         Key::Named(Named::ArrowRight) => Action::TurnRight,
         Key::Named(Named::Home) => Action::Start,
         Key::Named(Named::End) => Action::End,
-        Key::Named(Named::Backspace) => Action::Return,
+        Key::Named(Named::Backspace) => Action::Return(!shift),
         Key::Named(Named::Tab) => Action::ShowControls,
         Key::Named(Named::Enter) if reader?.has_failed() => Action::Retry,
         // The second press on the offer of the next chapter.
@@ -288,6 +406,12 @@ fn reading_action(press: &Press, reader: Option<&Reader>) -> Option<Action> {
             'g' => Action::Show(Panel::GoTo(String::new())),
             'r' => Action::Retry,
             'f' => Action::Fullscreen,
+            'a' => Action::Steady,
+            't' => Action::TogglePairs,
+            'p' => Action::ShiftPairs,
+            'm' => Action::ToggleMargins,
+            'z' => Action::Loupe(true),
+            'c' => Action::Contents,
             _ => return None,
         },
         _ => return None,

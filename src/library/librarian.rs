@@ -4,19 +4,25 @@
 //! The window sends [`Command`]s and never waits. The answers are [`Event`]s,
 //! mostly a new [`Library`] each time something changed.
 
-use super::examine::{self, Facts};
+use super::arrange::{Extras, alone, arrange};
+use super::examine::{self, Examined};
 use super::scan::{self, Scan};
-use super::store::{self, Store, StoreProblem, StoredBook};
+use super::store::{
+    self, ChosenCover, CopyFacts, CopyProblem, Repeats, Skipped, Store, StoreProblem, StoredBook,
+    look_at,
+};
 use super::watch::Watch;
 use super::{
-    Book, BookId, Bookmark, BookmarkId, Folder, Library, Place, Progress, SeriesChoice, arrange,
-    arrange_books,
+    Book, BookId, Bookmark, BookmarkId, Folder, Library, NewMark, Outside, Place, Progress,
+    SeriesChoice,
 };
 use crate::NAME;
-use crate::archive::{self, BookError};
+use crate::archive::{self, BookError, unpack};
+use crate::picture::{PageError, PageSize};
 use colony_ui::paths;
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
@@ -41,6 +47,8 @@ const BETWEEN_LIBRARIES: Duration = Duration::from_millis(250);
 /// How many books are examined at once: enough to be quick, few enough to
 /// leave the processor to the page being read.
 const EXAMINERS: usize = 3;
+/// What the name of a chosen cover starts with, in the folder of the covers.
+const CHOSEN: &str = "chosen-";
 /// How long closing the program waits for the last position to be saved.
 const LAST_SAVE: Duration = Duration::from_secs(3);
 
@@ -61,6 +69,10 @@ impl Places {
     }
 }
 
+/// What is known of the pages of a book: their size in bytes, and their
+/// dimensions once they were read.
+pub type KnownSizes = Vec<(u64, Option<PageSize>)>;
+
 #[derive(Debug, Clone)]
 pub enum Command {
     /// The folders of the library, all of them.
@@ -75,6 +87,8 @@ pub enum Command {
         book: BookId,
         place: Place,
         share: f64,
+        /// Its end was reached by reading, wherever the reader is now.
+        is_read: bool,
     },
     /// Marks books as read or not, puts them back on their shelf, or gives them
     /// what they had before.
@@ -89,13 +103,38 @@ pub enum Command {
         folder: PathBuf,
         choice: SeriesChoice,
     },
+    /// Puts the first page of a book beside the second one, or alone.
+    SetShifted {
+        book: BookId,
+        shifted: bool,
+    },
+    /// Looks in the books of a series for the pages of one of them. Answered by
+    /// [`Event::Repeats`].
+    LookForRepeats {
+        book: BookId,
+        among: Vec<BookId>,
+        folder: PathBuf,
+    },
+    /// Skips a page in all the books of a series, or shows it and never asks
+    /// again.
+    DecideRepeat {
+        folder: PathBuf,
+        page: Skipped,
+        skips: bool,
+    },
+    /// Makes a page the cover of a series. `from` is the line of a strip at the
+    /// top of the window.
+    ChooseCover {
+        folder: PathBuf,
+        book: PathBuf,
+        page: usize,
+        from: Option<f64>,
+    },
+    /// Gives the books of a series their own covers again.
+    ForgetCover(PathBuf),
     /// Answered by [`Event::Bookmarks`], like the three that follow.
     ListBookmarks(BookId),
-    AddBookmark {
-        book: BookId,
-        place: Place,
-        note: String,
-    },
+    AddBookmark(BookId, NewMark),
     SetNote {
         book: BookId,
         bookmark: BookmarkId,
@@ -107,6 +146,62 @@ pub enum Command {
     },
     /// Deletes the covers, which are then made again.
     ClearCovers,
+    /// A document ended the process that reads it several times. It is not looked
+    /// into again until its file changes, or somebody opens it.
+    Refuse(BookId),
+    /// Asks for the pages of a book, for a thread that opens it.
+    TellSizes {
+        book: BookId,
+        to: Sender<KnownSizes>,
+    },
+    /// The dimensions of pages that had to be read, each with its number and its
+    /// size in bytes.
+    KeepSizes {
+        book: BookId,
+        sizes: Vec<(usize, u64, PageSize)>,
+    },
+    /// Answered by [`Event::Copies`].
+    ListCopies,
+    /// Asks what a file holds before restoring it. Answered by
+    /// [`Event::CopyFound`].
+    LookAtCopy(PathBuf),
+    /// Answered by [`Event::CopySaved`].
+    SaveCopy(PathBuf),
+    /// Puts a copy in the place of the library. Answered by [`Event::Restored`]:
+    /// every [`BookId`] known before that means nothing any more.
+    RestoreCopy(PathBuf),
+}
+
+impl Command {
+    /// Whether it writes that a book was read, or how.
+    pub fn leaves_trace(&self) -> bool {
+        match self {
+            Self::SavePlace { .. }
+            | Self::SetProgress(_)
+            | Self::SetChoice { .. }
+            | Self::AddBookmark(..)
+            | Self::SetNote { .. }
+            | Self::RemoveBookmark { .. }
+            | Self::SetShifted { .. }
+            | Self::DecideRepeat { .. }
+            | Self::ChooseCover { .. }
+            | Self::KeepSizes { .. } => true,
+            Self::SetFolders(_)
+            | Self::Refresh
+            | Self::Open(_)
+            | Self::SetForgotten { .. }
+            | Self::ListBookmarks(_)
+            | Self::LookForRepeats { .. }
+            | Self::ForgetCover(_)
+            | Self::ClearCovers
+            | Self::Refuse(_)
+            | Self::TellSizes { .. }
+            | Self::ListCopies
+            | Self::LookAtCopy(_)
+            | Self::SaveCopy(_)
+            | Self::RestoreCopy(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -127,9 +222,21 @@ pub enum Event {
         /// The one that [`Command::AddBookmark`] just made.
         added: Option<BookmarkId>,
     },
+    Repeats {
+        book: BookId,
+        repeats: Repeats,
+    },
     /// The end of the search asked for with [`Command::Refresh`], with how many
-    /// new books it found.
-    Refreshed(usize),
+    /// books are new and how many files are gone.
+    Refreshed {
+        new: usize,
+        gone: usize,
+    },
+    /// The copies of the library that Levoire made, the most recent first.
+    Copies(Vec<CopyFacts>),
+    CopyFound(Result<CopyFacts, CopyProblem>),
+    CopySaved(Result<PathBuf, CopyProblem>),
+    Restored(Result<(), CopyProblem>),
     /// At the start: the database could not be used as it was.
     Store(StoreProblem),
     /// Something was not written in the database, with the reason in the active
@@ -153,7 +260,12 @@ enum Message {
     Examined {
         id: BookId,
         fingerprint: u32,
-        facts: Result<Facts, BookError>,
+        examined: Result<Examined, BookError>,
+    },
+    /// The cover of [`Command::ChooseCover`].
+    CoverMade {
+        folder: PathBuf,
+        cover: Result<ChosenCover, PageError>,
     },
     Close,
 }
@@ -217,6 +329,12 @@ struct Keeper {
     /// Books that failed for a reason that can pass. They wait for the next
     /// search.
     postponed: HashSet<BookId>,
+    /// Those forgotten in this session, which can still come back.
+    forgotten: HashSet<BookId>,
+
+    /// The chosen covers and the skipped pages. `None` when they have to be read
+    /// again.
+    extras: Option<Extras>,
 
     /// Whether the window's library is out of date, and when it was sent.
     outdated: bool,
@@ -233,7 +351,6 @@ impl Keeper {
             }
         });
         let keeper = Self {
-            store,
             covers: places.covers,
             inbox,
             events,
@@ -249,8 +366,11 @@ impl Keeper {
             to_examine: VecDeque::new(),
             examining: HashSet::new(),
             postponed: HashSet::new(),
+            forgotten: HashSet::new(),
+            extras: None,
             outdated: false,
             sent: None,
+            store,
         };
         if let Some(problem) = problem {
             tracing::warn!("database: {problem:?}");
@@ -277,6 +397,32 @@ impl Keeper {
         }
         if let Some(search) = &self.search {
             search.store(true, Ordering::Relaxed);
+        }
+        self.remove_forgotten();
+        if let Err(error) = self.store.copy_of_the_day() {
+            tracing::warn!("the database was not copied: {error:?}");
+        }
+    }
+
+    /// Nobody can take it back any more.
+    fn remove_forgotten(&mut self) {
+        let books: Vec<BookId> = self.forgotten.drain().collect();
+        if books.is_empty() {
+            return;
+        }
+        match self.store.remove_forgotten(Some(&books)) {
+            Ok(files) => {
+                for (size, fingerprint) in files {
+                    let cover = examine::cover_path(&self.covers, size, fingerprint);
+                    let _ = fs::remove_file(examine::small_pages_path(&cover));
+                    let _ = fs::remove_file(cover);
+                }
+            }
+            Err(error) => tracing::error!("the forgotten books are still there: {error}"),
+        }
+        // The covers chosen for the series that went with them.
+        if let Err(error) = self.read_extras() {
+            tracing::warn!("the chosen covers were not looked at: {error}");
         }
     }
 
@@ -346,8 +492,15 @@ impl Keeper {
             Message::Examined {
                 id,
                 fingerprint,
-                facts,
-            } => self.end_examination(id, fingerprint, &facts),
+                examined,
+            } => self.end_examination(id, fingerprint, &examined),
+            Message::CoverMade { folder, cover } => match cover {
+                Ok(cover) => self.set_cover(&folder, Some(&cover)),
+                Err(error) => {
+                    self.tell(Event::NotSaved(error.message()));
+                    Ok(())
+                }
+            },
             // Handled by the loop.
             Message::Close => Ok(()),
         }
@@ -376,12 +529,52 @@ impl Keeper {
                 self.start_search()
             }
             Command::Open(path) => self.open(path),
-            Command::SavePlace { book, place, share } => {
+            Command::SavePlace {
+                book,
+                place,
+                share,
+                is_read,
+            } => {
                 self.outdated = true;
-                self.store.save_place(book, place, share)
+                self.store.save_place(book, &place, share, is_read)
             }
+            Command::SetShifted { book, shifted } => {
+                self.outdated = true;
+                self.store.set_shifted(book, shifted)
+            }
+            Command::LookForRepeats {
+                book,
+                among,
+                folder,
+            } => {
+                let repeats = self.store.repeats(book, &among, &folder)?;
+                self.tell(Event::Repeats { book, repeats });
+                Ok(())
+            }
+            Command::DecideRepeat {
+                folder,
+                page,
+                skips,
+            } => {
+                self.outdated = true;
+                self.extras = None;
+                self.store.decide(&folder, &page, skips)
+            }
+            Command::ChooseCover {
+                folder,
+                book,
+                page,
+                from,
+            } => {
+                self.make_cover(folder, book, page, from);
+                Ok(())
+            }
+            Command::ForgetCover(folder) => self.set_cover(&folder, None),
             Command::SetForgotten { books, forgotten } => {
                 self.outdated = true;
+                if forgotten {
+                    self.forgotten.extend(&books);
+                }
                 self.store.set_forgotten(&books, forgotten)
             }
             Command::SetProgress(books) => {
@@ -393,8 +586,8 @@ impl Keeper {
                 self.store.set_choice(&folder, choice)
             }
             Command::ListBookmarks(book) => self.list_bookmarks(book, None),
-            Command::AddBookmark { book, place, note } => {
-                let added = self.store.add_bookmark(book, place, &note)?;
+            Command::AddBookmark(book, mark) => {
+                let added = self.store.add_bookmark(book, &mark)?;
                 self.list_bookmarks(book, Some(added))
             }
             Command::SetNote {
@@ -410,7 +603,47 @@ impl Keeper {
                 self.list_bookmarks(book, None)
             }
             Command::ClearCovers => self.clear_covers(),
+            Command::Refuse(book) => {
+                self.outdated = true;
+                self.store.refuse(book)
+            }
+            Command::TellSizes { book, to } => {
+                // The book can be closed already.
+                let _ = to.send(self.store.known_pages(book)?);
+                Ok(())
+            }
+            Command::KeepSizes { book, sizes } => self.store.keep_sizes(book, &sizes),
+            Command::ListCopies => {
+                // With the date of the last one.
+                self.outdated = true;
+                self.tell(Event::Copies(self.store.list_copies()));
+                Ok(())
+            }
+            Command::LookAtCopy(path) => {
+                self.tell(Event::CopyFound(look_at(&path)));
+                Ok(())
+            }
+            Command::SaveCopy(path) => {
+                let saved = self.store.save_copy(&path).map(|()| path);
+                self.tell(Event::CopySaved(saved));
+                Ok(())
+            }
+            Command::RestoreCopy(path) => self.restore(&path),
         }
+    }
+
+    fn restore(&mut self, copy: &Path) -> rusqlite::Result<()> {
+        let restored = self.store.restore(copy);
+        let is_done = restored.is_ok();
+        self.tell(Event::Restored(restored));
+        if !is_done {
+            return Ok(());
+        }
+        self.to_examine.clear();
+        self.postponed.clear();
+        self.forgotten.clear();
+        self.extras = None;
+        self.start_search()
     }
 
     fn list_bookmarks(&self, book: BookId, added: Option<BookmarkId>) -> rusqlite::Result<()> {
@@ -512,8 +745,13 @@ impl Keeper {
             changes.missing.len()
         );
         self.store.apply(&changes)?;
+        // The choices follow a series that moved.
+        self.extras = None;
         if std::mem::take(&mut self.refreshing) {
-            self.tell(Event::Refreshed(changes.new.len()));
+            self.tell(Event::Refreshed {
+                new: changes.new.len(),
+                gone: changes.missing.len(),
+            });
         }
         self.postponed.clear();
         self.plan_examinations()
@@ -530,7 +768,12 @@ impl Keeper {
             .filter(|book| {
                 let due = match &book.facts {
                     None => true,
-                    Some(Ok(facts)) => facts.cover && !self.cover(book).exists(),
+                    // Version 0.1.0 did not keep the table of the pages.
+                    Some(Ok(facts)) => {
+                        !book.is_listed || (facts.cover && !self.cover(book).exists())
+                    }
+                    // bsdtar can have been installed since.
+                    Some(Err(BookError::NoTool)) => unpack::is_possible(),
                     Some(Err(_)) => false,
                 };
                 due && !book.missing
@@ -562,12 +805,12 @@ impl Keeper {
             let cover = self.cover(&book);
             let inbox = self.inbox.clone();
             thread::spawn(move || {
-                let facts =
+                let examined =
                     panic::catch_unwind(AssertUnwindSafe(|| examine::examine(&book.path, &cover)));
                 let _ = inbox.send(Message::Examined {
                     id: book.id,
                     fingerprint: book.fingerprint,
-                    facts: facts.unwrap_or(Err(BookError::Damaged)),
+                    examined: examined.unwrap_or(Err(BookError::Damaged)),
                 });
             });
         }
@@ -577,17 +820,22 @@ impl Keeper {
         &mut self,
         id: BookId,
         fingerprint: u32,
-        facts: &Result<Facts, BookError>,
+        examined: &Result<Examined, BookError>,
     ) -> rusqlite::Result<()> {
         self.examining.remove(&id);
         self.outdated = true;
-        let saved = match facts {
-            Err(error @ (BookError::Missing | BookError::Unreadable(_))) => {
+        let saved = match examined {
+            Err(
+                error @ (BookError::Missing
+                | BookError::Unreadable(_)
+                | BookError::NoRoom
+                | BookError::LinuxOnly),
+            ) => {
                 tracing::warn!("book {} not examined: {error:?}", id.0);
                 self.postponed.insert(id);
                 Ok(())
             }
-            facts => self.store.set_facts(id, fingerprint, facts),
+            examined => self.store.set_facts(id, fingerprint, examined),
         };
         self.examine_next();
         saved
@@ -605,40 +853,120 @@ impl Keeper {
             }
         }
         self.outdated = true;
+        self.extras = None;
         self.store.forget_facts()?;
         self.plan_examinations()
     }
 
-    // What the window gets.
+    // The covers that the reader chooses.
 
-    fn library(&self) -> rusqlite::Result<Library> {
-        let books = self.store.books()?;
-        // Asked once for each folder, before the closure that cannot fail.
-        let mut choices = HashMap::new();
-        for folder in books.iter().filter_map(|book| book.path.parent()) {
-            if !choices.contains_key(folder) {
-                choices.insert(folder.to_path_buf(), self.store.choice(folder)?);
+    /// Reads the page on a thread of its own: the archive can take long to open.
+    fn make_cover(&self, folder: PathBuf, book: PathBuf, page: usize, from: Option<f64>) {
+        let inbox = self.inbox.clone();
+        thread::spawn(move || {
+            let made = || examine::cover_from(&book, page, from);
+            let made = panic::catch_unwind(AssertUnwindSafe(made));
+            let cover = made.unwrap_or(Err(PageError::Damaged));
+            let cover = cover.map(|(picture, colour)| ChosenCover { picture, colour });
+            let _ = inbox.send(Message::CoverMade { folder, cover });
+        });
+    }
+
+    fn set_cover(&mut self, folder: &Path, cover: Option<&ChosenCover>) -> rusqlite::Result<()> {
+        self.outdated = true;
+        self.extras = None;
+        self.store.set_cover(folder, cover)
+    }
+
+    /// Reads what was chosen for the series. The shelves load a cover from its
+    /// file, which is made again when the cache was cleared, and deleted when no
+    /// series has it any more.
+    fn read_extras(&self) -> rusqlite::Result<Extras> {
+        let mut covers = HashMap::new();
+        for (folder, ChosenCover { picture, colour }) in self.store.chosen_covers()? {
+            let name = format!("{CHOSEN}{:08x}.jpg", crc32fast::hash(&picture));
+            let path = self.covers.join(name);
+            if !path.exists()
+                && let Err(error) = examine::write(&path, &picture)
+            {
+                tracing::warn!("cannot save the cover {}: {error}", path.display());
+            }
+            covers.insert(folder, (path, colour));
+        }
+        for entry in fs::read_dir(&self.covers).into_iter().flatten().flatten() {
+            let is_chosen = entry.file_name().to_string_lossy().starts_with(CHOSEN);
+            let path = entry.path();
+            if is_chosen
+                && covers.values().all(|(used, _)| *used != path)
+                && let Err(error) = fs::remove_file(&path)
+            {
+                tracing::warn!("cannot delete {}: {error}", path.display());
             }
         }
+        let skipped = self.store.skipped()?;
+        Ok(Extras { covers, skipped })
+    }
+
+    // What the window gets.
+
+    fn library(&mut self) -> rusqlite::Result<Library> {
+        let extras = match self.extras.take() {
+            Some(extras) => extras,
+            None => self.read_extras()?,
+        };
+        let library = self.library_with(&extras);
+        self.extras = Some(extras);
+        library
+    }
+
+    fn library_with(&self, extras: &Extras) -> rusqlite::Result<Library> {
+        let (books, choices) = (self.store.books()?, self.store.choices()?);
+        let outside = self.last_outside(&books, &choices);
+        let cover = |book: &StoredBook| self.cover(book);
         Ok(Library {
-            series: arrange(
-                books,
-                &self.folders,
-                |folder| choices.get(folder).copied().unwrap_or_default(),
-                |book| self.cover(book),
-            ),
+            series: arrange(books, &self.folders, &choices, extras, cover),
             folders: self.folders.clone(),
             searching: self.search.is_some(),
             to_examine: self.to_examine.len() + self.examining.len(),
             unreadable: self.unreadable.clone(),
             others: self.others.clone(),
+            last_copy: self.store.last_copy(),
+            outside,
+        })
+    }
+
+    /// The last book read among those that are in none of the folders, as one
+    /// opened from the file manager is. Its file has to be there.
+    fn last_outside(
+        &self,
+        books: &[StoredBook],
+        choices: &HashMap<PathBuf, SeriesChoice>,
+    ) -> Option<Outside> {
+        let is_inside = |book: &StoredBook| {
+            let mut folders = self.folders.iter();
+            folders.any(|folder| book.path.starts_with(&folder.path))
+        };
+        let mut read: Vec<&StoredBook> = books
+            .iter()
+            .filter(|book| book.progress.is_under_way() && !book.progress.put_back)
+            .filter(|book| {
+                let is_locked = archive::is_document(&book.path)
+                    && matches!(book.facts, Some(Err(BookError::Locked)));
+                (is_locked || !matches!(book.facts, Some(Err(_)))) && !is_inside(book)
+            })
+            .collect();
+        read.sort_by_key(|book| Reverse(book.progress.opened));
+        let last = read.into_iter().find(|book| book.path.exists())?.clone();
+        Some(Outside {
+            choice: choice_apart(choices, &last.path),
+            book: alone(last.clone(), self.cover(&last)),
         })
     }
 
     fn open(&mut self, path: PathBuf) -> rusqlite::Result<()> {
         // A path typed in a terminal is relative to its folder.
         let path = std::path::absolute(&path).unwrap_or(path);
-        let error = if archive::is_book(&path) {
+        let error = if archive::is_book(&path) || path.is_dir() {
             match scan::describe(&path) {
                 Ok(found) => {
                     let known = self.store.known()?;
@@ -668,34 +996,29 @@ impl Keeper {
         self.store.remember(&path)?;
         self.outdated = true;
 
-        let Some(stored) = self
-            .store
-            .books()?
-            .into_iter()
-            .find(|book| book.path == path)
-        else {
+        let Some(stored) = self.store.book_at(&path)? else {
             self.tell(Event::NotOpened {
                 path,
                 error: BookError::Missing,
             });
             return Ok(());
         };
-        let choice = match path.parent() {
-            Some(folder) => self.store.choice(folder)?,
-            None => SeriesChoice::default(),
-        };
-        let here = [Folder {
-            path: path.clone(),
-            available: true,
-            watched: false,
-        }];
-        let book = arrange_books(vec![stored], &here, |book| self.cover(book)).remove(0);
+        let choice = choice_apart(&self.store.choices()?, &path);
+        let cover = self.cover(&stored);
+        let book = alone(stored, cover);
         self.tell(Event::Opened {
             book: Box::new(book),
             choice,
         });
         Ok(())
     }
+}
+
+/// What was chosen for a book apart from the library. Version 0.1.0 kept it for
+/// its folder.
+fn choice_apart(choices: &HashMap<PathBuf, SeriesChoice>, book: &Path) -> SeriesChoice {
+    let choice = choices.get(book).or_else(|| choices.get(book.parent()?));
+    choice.copied().unwrap_or_default()
 }
 
 /// Whether a folder is there with something in it. The place where a disk is

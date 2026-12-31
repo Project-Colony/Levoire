@@ -22,7 +22,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste, unmaintained: a compile-time macro under wgpu's Metal backend" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser, unmaintained: iced's font stack, no other release to move to" },
     { id = "RUSTSEC-2026-0253", reason = "lru 0.16, unsound if LruCache::pop panics: held by cryoglyph under iced_wgpu" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant 5, merged into zbus 6: iced's system theme detection is still on zbus 5" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5, merged into zbus 6: iced's system theme detection is still on zbus 5, and Levoire uses the same one" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4, merged into zbus 6: same path" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5, merged into zbus 6: same path" },
 ]

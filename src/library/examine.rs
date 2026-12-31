@@ -2,14 +2,16 @@
 //! has, its cover and the colour of its spine.
 
 use super::{colour, natural};
-use crate::archive::{Archive, BookError, ComicInfo};
-use crate::picture::{self, PageError};
+use crate::archive::{self, Archive, BookError, ComicInfo, Opened, PageKey, unpack};
+use crate::epub::Novel;
+use crate::picture::{self, PageError, PageSize};
 use image::RgbaImage;
 use image::codecs::jpeg::JpegEncoder;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// A cover is drawn at most this large, with a screen that doubles pixels.
 const COVER_WIDTH: u32 = 400;
@@ -18,13 +20,17 @@ const COVER_WIDTH: u32 = 400;
 const PROPORTION: f64 = 0.7;
 /// From this height over width, a page has several drawings.
 const LONG: f64 = 1.9;
+/// How the name of the small pages of a book ends.
+pub const SMALL_PAGES: &str = "-pages.jpg";
 /// How many pages are tried until one can be decoded.
 const TRIED_PAGES: usize = 3;
 
-/// What one reading of the file gives.
+/// What the shelves show of a book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     pub pages: usize,
+    /// The file is damaged, and lost some of its pages.
+    pub is_partial: bool,
     pub title: Option<String>,
     pub number: Option<String>,
     pub volume: Option<String>,
@@ -32,6 +38,20 @@ pub struct Facts {
     pub cover: bool,
     /// The colour of the spine, unless the cover has none.
     pub colour: Option<[u8; 3]>,
+    /// For a novel, how many letters it has. Its `pages` are its chapters.
+    pub letters: Option<u64>,
+    pub author: Option<String>,
+    /// The series that the file names, with its number in `volume`.
+    pub series: Option<String>,
+}
+
+/// What one reading of the file gives, with the table of its pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Examined {
+    pub facts: Facts,
+    pub pages: Vec<PageKey>,
+    /// See [`Archive::contents_key`].
+    pub pages_key: u64,
 }
 
 /// The cover of a file, named after its contents: it is found again when the
@@ -40,26 +60,109 @@ pub fn cover_path(covers: &Path, size: u64, fingerprint: u32) -> PathBuf {
     covers.join(format!("{size:x}-{fingerprint:08x}.jpg"))
 }
 
-pub fn examine(book: &Path, cover: &Path) -> Result<Facts, BookError> {
-    let archive = Archive::open(book)?;
+/// The small pages of a book, next to its cover.
+pub fn small_pages_path(cover: &Path) -> PathBuf {
+    let name = cover.file_stem().unwrap_or_default().to_string_lossy();
+    cover.with_file_name(format!("{name}{SMALL_PAGES}"))
+}
+
+/// Makes the cover of a series from a page of one of its books. `from` is the
+/// line of a strip that is at the top of the window.
+pub fn cover_from(
+    book: &Path,
+    page: usize,
+    from: Option<f64>,
+) -> Result<(Vec<u8>, Option<[u8; 3]>), PageError> {
+    let failed = |error: BookError| PageError::Unreadable(error.message());
+    let archive = Archive::open(book).map_err(failed)?;
+    if page >= archive.page_count() {
+        return Err(PageError::Damaged);
+    }
+    let picture = cover_of(&archive, page, from)?;
+    let bytes = encode(&picture).map_err(|error| PageError::Unreadable(error.to_string()))?;
+    Ok((bytes, colour::dominant(&picture)))
+}
+
+pub fn examine(book: &Path, cover: &Path) -> Result<Examined, BookError> {
+    let _turn = archive::is_packed(book).then(unpack::turn);
+    // One at a time: each has a process with memory of its own.
+    let _alone = archive::is_document(book).then(|| {
+        static ONE_DOCUMENT: Mutex<()> = Mutex::new(());
+        ONE_DOCUMENT.lock().unwrap_or_else(PoisonError::into_inner)
+    });
+    let archive = match archive::open(book, None, &|| true)? {
+        Opened::Pictures(archive) => archive,
+        Opened::Text(novel) => return examine_novel(&novel, cover),
+    };
     let info = archive.info();
     let picture = make_cover(&archive, &info)?;
     let colour = picture.as_ref().and_then(colour::dominant);
     let has_cover = picture.is_some();
+    keep(picture, cover);
+
+    Ok(Examined {
+        pages_key: archive.contents_key(),
+        facts: Facts {
+            pages: archive.page_count(),
+            is_partial: archive.is_partial(),
+            title: info.title,
+            number: info.number,
+            volume: info.volume,
+            cover: has_cover,
+            colour,
+            letters: None,
+            author: None,
+            series: None,
+        },
+        pages: archive.page_keys(),
+    })
+}
+
+fn keep(picture: Option<RgbaImage>, cover: &Path) {
     if let Some(picture) = picture
         && let Err(error) = save(&picture, cover)
     {
         // The next start sees that the file is missing and makes it again.
         tracing::warn!("cannot save the cover {}: {error}", cover.display());
     }
+}
 
-    Ok(Facts {
-        pages: archive.page_count(),
-        title: info.title,
-        number: info.number,
-        volume: info.volume,
-        cover: has_cover,
-        colour,
+fn examine_novel(novel: &Novel, cover: &Path) -> Result<Examined, BookError> {
+    let archive = &novel.archive;
+    let picture = novel.cover.as_ref().map(|file| {
+        let bytes = archive.picture(file)?;
+        cut_cover(picture::size(&bytes)?, None, |width| {
+            picture::decode(&bytes, width)
+        })
+    });
+    let picture = match picture {
+        Some(Ok(picture)) => Some(picture),
+        Some(Err(PageError::Unreadable(reason))) => return Err(BookError::Unreadable(reason)),
+        Some(Err(error)) => {
+            tracing::info!("no cover from {:?}: {error:?}", novel.cover);
+            None
+        }
+        None => None,
+    };
+    let colour = picture.as_ref().and_then(colour::dominant);
+    let has_cover = picture.is_some();
+    keep(picture, cover);
+    let files = novel.chapters.iter().map(|chapter| &chapter.file);
+    Ok(Examined {
+        facts: Facts {
+            pages: novel.chapters.len(),
+            is_partial: novel.is_partial,
+            title: novel.title.clone(),
+            number: None,
+            volume: novel.number.clone(),
+            cover: has_cover,
+            colour,
+            letters: Some(novel.length()),
+            author: novel.author.clone(),
+            series: novel.series.clone(),
+        },
+        pages: files.map(|file| archive.file_key(file)).collect(),
+        pages_key: archive.contents_key(),
     })
 }
 
@@ -72,9 +175,13 @@ fn make_cover(archive: &Archive, info: &ComicInfo) -> Result<Option<RgbaImage>, 
     let (notices, first): (Vec<usize>, Vec<usize>) =
         (0..count.min(TRIED_PAGES)).partition(|page| is_notice(archive.page_name(*page)));
     for page in marked.into_iter().chain(first).chain(notices) {
-        match archive.page(page).and_then(|bytes| cover_of(&bytes)) {
+        match cover_of(archive, page, None) {
             Ok(cover) => return Ok(Some(cover)),
             Err(PageError::Unreadable(reason)) => return Err(BookError::Unreadable(reason)),
+            Err(PageError::Dangerous) => {
+                tracing::warn!("no cover: page {} is dangerous", archive.page_name(page));
+                break;
+            }
             Err(error) => {
                 tracing::info!("no cover from {}: {error:?}", archive.page_name(page));
             }
@@ -90,12 +197,37 @@ fn is_notice(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
-fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
-    let size = picture::size(bytes)?;
+fn cover_of(archive: &Archive, page: usize, from: Option<f64>) -> Result<RgbaImage, PageError> {
+    let size = archive.page_size(page)?;
+    if archive.pdf().is_some() && size.width > size.height {
+        return Ok(cover_of_slide(&archive.page_picture(page, COVER_WIDTH)?));
+    }
+    cut_cover(size, from, |width| archive.page_picture(page, width))
+}
+
+/// The first page of a presentation has its title from side to side: it is whole on
+/// the cover, and its own colour goes on above and under it.
+fn cover_of_slide(slide: &RgbaImage) -> RgbaImage {
+    let (width, height) = slide.dimensions();
+    let cover_height = (f64::from(width) / PROPORTION).round() as u32;
+    let edge = *slide.get_pixel(width - 1, 0);
+    let mut cover = RgbaImage::from_pixel(width, cover_height, edge);
+    let top = cover_height.saturating_sub(height) / 3;
+    image::imageops::replace(&mut cover, slide, 0, i64::from(top));
+    cover
+}
+
+/// Cuts a cover out of a page: from this line on, or where it looks best.
+/// `decoded` gives the page at a width.
+fn cut_cover(
+    size: PageSize,
+    from: Option<f64>,
+    decoded: impl FnOnce(u32) -> Result<RgbaImage, PageError>,
+) -> Result<RgbaImage, PageError> {
     let (width, height) = (f64::from(size.width), f64::from(size.height));
     let kept_width = width.min(height * PROPORTION);
     let page_width = (width * f64::from(COVER_WIDTH) / kept_width).ceil();
-    let page = picture::decode(bytes, page_width as u32, None)?;
+    let page = decoded(page_width as u32)?;
 
     let (width, height) = page.dimensions();
     let kept_width = width
@@ -107,27 +239,39 @@ fn cover_of(bytes: &[u8]) -> Result<RgbaImage, PageError> {
     // The middle of a wide page.
     let left = (width - kept_width) / 2;
     // The first drawing of a long one, which can start with an empty space.
-    let top = match picture::empty_bands(&page, 1).first() {
-        Some((0, end)) if height > kept_height => (*end).min(height - kept_height),
+    let top = match picture::empty_start(&page) {
+        _ if from.is_some() => {
+            let line = from.unwrap_or_default().clamp(0.0, 1.0) * f64::from(height);
+            (line as u32).min(height - kept_height)
+        }
+        start if start > 0 && height > kept_height => start.min(height - kept_height),
         _ if f64::from(height) > f64::from(width) * LONG => 0,
         _ => (height - kept_height) / 2,
     };
     Ok(image::imageops::crop_imm(&page, left, top, kept_width, kept_height).to_image())
 }
 
-/// Writes under another name first: an interrupted write leaves no half cover.
 fn save(picture: &RgbaImage, path: &Path) -> io::Result<()> {
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    write(path, &encode(picture)?)
+}
 
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
+fn encode(picture: &RgbaImage) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let rgb = image::DynamicImage::ImageRgba8(picture.clone()).into_rgb8();
     JpegEncoder::new_with_quality(&mut bytes, 88)
         .encode_image(&rgb)
         .map_err(io::Error::other)?;
+    Ok(bytes)
+}
 
+/// Writes a file of the cache. An interrupted write leaves no half of it: it has
+/// another name first.
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
     // Two copies of a book share a cover and can be examined at the same time.
     let turn = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("{turn}.tmp"));
@@ -145,6 +289,12 @@ mod tests {
     use crate::picture::tests::page;
     use image::ImageFormat;
 
+    fn cover_of(bytes: &[u8], from: Option<f64>) -> Result<RgbaImage, PageError> {
+        cut_cover(picture::size(bytes)?, from, |width| {
+            picture::decode(bytes, width)
+        })
+    }
+
     #[test]
     fn a_book_gives_its_facts_and_a_cover() {
         let folder = tempfile::tempdir().unwrap();
@@ -156,9 +306,10 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("covers").join("a.jpg");
 
-        let facts = examine(&book, &cover).unwrap();
+        let Examined { facts, pages, .. } = examine(&book, &cover).unwrap();
 
         assert_eq!(facts.pages, 2);
+        assert_eq!(pages[1].name, "2.jpg");
         assert_eq!(facts.title.as_deref(), Some("Le départ"));
         assert_eq!(facts.number.as_deref(), Some("4"));
         assert!(facts.cover, "the second page is the cover");
@@ -204,8 +355,30 @@ mod tests {
         });
         let mut bytes = std::io::Cursor::new(Vec::new());
         strip.write_to(&mut bytes, ImageFormat::Png).unwrap();
-        let cover = cover_of(&bytes.into_inner()).unwrap();
+        let bytes = bytes.into_inner();
+        let cover = cover_of(&bytes, None).unwrap();
         assert_eq!(cover.get_pixel(1, 0).0, [0, 0, 0, 255]);
+        // The reader chose another line.
+        let cover = cover_of(&bytes, Some(0.3)).unwrap();
+        assert_eq!(cover.get_pixel(1, 90).0, [255; 4]);
+        assert_eq!(cover.get_pixel(1, 110).0, [0, 0, 0, 255]);
+        assert_eq!(cover_of(&bytes, Some(1.0)).unwrap().height(), 143);
+    }
+
+    #[test]
+    fn a_slide_is_whole_on_its_cover() {
+        let slide = RgbaImage::from_fn(400, 225, |x, _| {
+            image::Rgba(if x < 20 {
+                [9, 9, 9, 255]
+            } else {
+                [200, 100, 50, 255]
+            })
+        });
+        let cover = cover_of_slide(&slide);
+        assert_eq!(cover.dimensions(), (400, 571));
+        assert_eq!(cover.get_pixel(5, 0).0, [200, 100, 50, 255]);
+        assert_eq!(cover.get_pixel(5, 200).0, [9, 9, 9, 255]);
+        assert_eq!(cover.get_pixel(5, 500).0, [200, 100, 50, 255]);
     }
 
     #[test]
@@ -216,14 +389,14 @@ mod tests {
             .save(&folder.path().join("a.cbz"));
         let cover = folder.path().join("a.jpg");
 
-        assert!(!examine(&book, &cover).unwrap().cover);
+        assert!(!examine(&book, &cover).unwrap().facts.cover);
         assert!(!cover.exists());
     }
 
     #[test]
     fn very_long_and_very_wide_pages_are_cropped() {
         let cover = |width, height| {
-            cover_of(&page(width, height, ImageFormat::Png))
+            cover_of(&page(width, height, ImageFormat::Png), None)
                 .unwrap()
                 .dimensions()
         };

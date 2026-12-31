@@ -26,6 +26,10 @@ impl SharedFile {
         })
     }
 
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     /// The same file, of which only `most` bytes can be read in all. One more
     /// is an error of the kind `FileTooLarge`.
     pub fn limited(&self, most: u64) -> Self {

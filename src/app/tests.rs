@@ -1,17 +1,27 @@
 //! The whole window without a screen: real files in a temporary folder, the
 //! real library, and the messages that iced would carry.
 
+#[cfg(target_os = "linux")]
+mod document;
+mod memory;
+mod novel;
+mod redraw;
+mod strip;
+
 use super::*;
 use crate::archive::tests::Cbz;
+use crate::library::Bookmark;
 use crate::picture::tests::page as picture;
 use ::image::ImageFormat;
+use ::image::RgbaImage;
 use iced::advanced::image::Renderer as _;
+use iced::advanced::renderer;
 use iced::keyboard::Key;
 use iced::keyboard::key::{Named, NativeCode, Physical};
-use iced::{Font, Pixels, Point, mouse};
+use iced::{Pixels, Point, mouse};
 use iced_test::Simulator;
 use iced_test::core::renderer::Headless;
-use iced_test::runtime::{Action as Runtime, image, task};
+use iced_test::runtime::{Action as Runtime, UserInterface, image, task, user_interface};
 use std::fs;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -38,16 +48,22 @@ impl Bench {
 
     pub fn over(folder: TempDir, size: Size, chosen: bool) -> Self {
         let alone = ONE_WINDOW.lock().unwrap_or_else(|error| error.into_inner());
+        Self::start(alone, folder, size, chosen)
+    }
+
+    fn start(alone: MutexGuard<'static, ()>, folder: TempDir, size: Size, chosen: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
+        // On a graphics card when the pictures ask for it: see `pictures.rs`.
+        let backend = std::env::var("LEVOIRE_RENDERER");
         let renderer = runtime
             .block_on(iced::Renderer::new(
-                Font::DEFAULT,
+                colony_ui::ui_font(),
                 Pixels(16.0),
-                Some("tiny-skia"),
+                Some(backend.as_deref().unwrap_or("tiny-skia")),
             ))
             .unwrap();
         let books = folder.path().join("books");
@@ -78,13 +94,13 @@ impl Bench {
         bench
     }
 
-    /// The program closed and started again over the same files.
+    /// The program closed and started again over the same files. No other test has
+    /// the window in between, or its time would count as that of the restart.
     pub fn restart(mut self) -> Self {
         let size = self.app.size;
         let _ = self.app.close();
         let Self { folder, _alone, .. } = self;
-        drop(_alone);
-        Self::over(folder, size, true)
+        Self::start(_alone, folder, size, true)
     }
 
     pub fn books(&self) -> PathBuf {
@@ -111,41 +127,76 @@ impl Bench {
     }
 
     pub fn resize(&mut self, size: Size) {
-        self.send(Message::Window(
-            window::Id::unique(),
-            window::Event::Resized(size),
-        ));
+        self.send(Message::Window(window::Event::Resized(size)));
     }
 
     /// Lets everything that was started come to its end.
     pub fn settle(&mut self) {
+        // Pictures also wait for the covers, which nothing announces.
+        let is_drawing = std::env::var_os("LEVOIRE_PICTURES").is_some();
+        // The library speaks four times a second at most.
+        self.settle_for(if is_drawing { 9 } else { 6 });
+    }
+
+    /// The same with a shorter silence, when only pages are to come.
+    pub fn settle_for(&mut self, silence: usize) {
         let mut quiet = 0;
-        while quiet < 9 {
+        let start = Instant::now();
+        self.wait_for_librarian();
+        while quiet < silence {
             match self.actions.recv_timeout(Duration::from_millis(50)) {
-                Ok(Runtime::Output(message)) => {
-                    self.send(message);
-                    quiet = 0;
+                Ok(action) => {
+                    if self.receive(action) {
+                        quiet = 0;
+                    }
                 }
-                Ok(Runtime::Image(image::Action::Allocate(handle, answer))) => {
-                    let _ = answer.send(self.renderer.load_image(&handle));
-                    quiet = 0;
-                }
-                // What iced itself does, such as moving the focus.
-                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     let library = self.app.library();
                     let reader = self.app.reader.as_ref();
                     let busy = !self.app.knows_library
-                        || reader.is_some_and(Reader::is_loading)
+                        || reader.is_some_and(|reader| reader.is_loading() || reader.is_opening())
                         || library.searching
                         || library.to_examine > 0
                         || self.app.is_moving();
+                    assert!(
+                        start.elapsed() < Duration::from_secs(120),
+                        "it never ends: {:?}",
+                        (
+                            reader.map(|reader| (reader.is_loading(), reader.is_opening())),
+                            (library.searching, library.to_examine),
+                            self.app.is_moving()
+                        )
+                    );
+                    if quiet == 0 {
+                        self.wait_for_librarian();
+                    }
                     quiet = if busy { 0 } else { quiet + 1 };
                     self.send(Message::Frame(Instant::now()));
                 }
                 Err(RecvTimeoutError::Disconnected) => unreachable!("the bench holds a sender"),
             }
         }
+    }
+
+    /// Until every command sent before is obeyed. The answers are on their way.
+    fn wait_for_librarian(&self) {
+        let (to, answer) = mpsc::channel();
+        let book = BookId::for_tests(-1);
+        self.app.send(Command::TellSizes { book, to });
+        let _ = answer.recv_timeout(Duration::from_secs(20));
+    }
+
+    /// What iced would do. False for what changes nothing here, such as moving the
+    /// focus.
+    fn receive(&mut self, action: Runtime<Message>) -> bool {
+        match action {
+            Runtime::Output(message) => self.send(message),
+            Runtime::Image(image::Action::Allocate(handle, answer)) => {
+                let _ = answer.send(self.renderer.load_image(&handle));
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn ui(&self) -> Simulator<'_, Message> {
@@ -156,6 +207,59 @@ impl Bench {
         };
         FONTS.call_once(|| settings.fonts = colony_ui::fonts::BYTES.map(Into::into).into());
         Simulator::with_size(settings, self.app.size, self.app.view())
+    }
+
+    /// The window as a screen of this scale shows it, with the pointer somewhere
+    /// and after some keys.
+    pub fn draw(&mut self, scale: f32, pointer: Option<Point>, keys: &[Named]) -> RgbaImage {
+        let size = self.app.size;
+        let pixels = |length: f32| (length * scale).round() as u32;
+        let (width, height) = (pixels(size.width), pixels(size.height));
+        let mut picture = Vec::new();
+        // On a graphics card, some pictures are only there the second time.
+        for _ in 0..2 {
+            self.show(pointer, keys, |renderer, ground| {
+                picture = renderer.screenshot(Size::new(width, height), scale, ground);
+            });
+        }
+        RgbaImage::from_raw(width, height, picture).unwrap()
+    }
+
+    /// Gives the renderer the window as it is, then draws it. The texts go away
+    /// with the window.
+    fn show(
+        &mut self,
+        pointer: Option<Point>,
+        keys: &[Named],
+        draw: impl FnOnce(&mut iced::Renderer, iced::Color),
+    ) {
+        // It loads the fonts.
+        drop(self.ui());
+        let theme = self.app.theme();
+        let style = renderer::Style {
+            text_color: theme.palette().text,
+        };
+        let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+        let cache = user_interface::Cache::default();
+        let view = self.app.view();
+        let mut ui = UserInterface::build(view, self.app.size, cache, &mut self.renderer);
+        let keys = keys.iter();
+        let mut events: Vec<Event> = keys
+            .flat_map(|key| iced_test::simulator::tap_key(*key, None))
+            .collect();
+        let redraw = window::Event::RedrawRequested(Instant::now());
+        events.push(Event::Window(redraw));
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let mut said = Vec::new();
+        let _ = ui.update(
+            &events,
+            cursor,
+            &mut self.renderer,
+            &mut clipboard,
+            &mut said,
+        );
+        ui.draw(&mut self.renderer, &theme, &style, cursor);
+        draw(&mut self.renderer, theme.palette().background);
     }
 
     /// Sends events to the window as it is, with the pointer at a place.
@@ -185,8 +289,20 @@ impl Bench {
         self.press(Key::Named(named), keyboard::Modifiers::empty());
     }
 
+    /// A tap: the key goes down and up.
     pub fn press(&mut self, key: Key, modifiers: keyboard::Modifiers) {
-        self.send_key(key, modifiers, false);
+        self.send_key(key.clone(), modifiers, false);
+        self.let_go(key);
+    }
+
+    pub fn let_go(&mut self, key: Key) {
+        self.send(Message::Key(keyboard::Event::KeyReleased {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        }));
     }
 
     /// What a keyboard sends for a key held down, after its first press.
@@ -366,7 +482,7 @@ fn everything_before_a_book_is_marked_and_taken_back() {
     assert!(bench.book("Ch 1.cbz").progress.finished);
     assert!(bench.book("Ch 2.cbz").progress.finished);
     assert!(!bench.book("Ch 3.cbz").progress.finished);
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
 
     bench.press(Key::Character("z".into()), keyboard::Modifiers::COMMAND);
     bench.settle();
@@ -444,7 +560,8 @@ fn control_and_the_wheel_change_the_width_of_the_strip() {
     let zoom = bench.app.library().series[0].choice.strip_zoom;
     assert!((zoom.unwrap() - 1.05).abs() < 0.001, "{zoom:?}");
 
-    let before = bench.app.reader.as_ref().unwrap().book().progress.place;
+    let shown = bench.app.reader.as_ref().unwrap();
+    let before = shown.book().progress.place.clone();
     bench.point(Point::new(500.0, 300.0), [wheel(-1.0)]);
     bench.settle();
     bench.key(Named::Escape);
@@ -505,8 +622,8 @@ fn a_held_key_does_not_go_from_one_chapter_to_another() {
     bench.settle();
     assert_eq!(bench.reading(), "Tome 2");
     bench.hold(Named::ArrowLeft, none);
-    assert_eq!(offered(&bench), Some(false));
-    assert_eq!(bench.reading(), "Tome 2");
+    assert_eq!(offered(&bench), None);
+    assert_eq!((bench.reading(), bench.page_shown()), ("Tome 2", 0));
     assert!(!bench.book("Tome 2.cbz").progress.finished);
 
     // Nor back to the shelves, nor from them into a book.
@@ -654,7 +771,7 @@ fn page(number: usize) -> Place {
             page: number,
             offset: 0.0,
         },
-        checksum: None,
+        ..Place::default()
     }
 }
 
@@ -680,13 +797,17 @@ impl Bench {
         self.book(name).progress.place.position.page
     }
 
-    fn bookmarks(&mut self, name: &str) -> Vec<String> {
+    fn bookmarks(&mut self, name: &str) -> Vec<Bookmark> {
         let id = self.book(name).id;
         self.app.sheet = Some(Sheet::new(id));
         self.app.send(Command::ListBookmarks(id));
         self.settle();
-        let sheet = self.app.sheet.take().unwrap();
-        sheet.bookmarks.into_iter().map(|mark| mark.note).collect()
+        self.app.sheet.take().unwrap().bookmarks
+    }
+
+    fn notes(&mut self, name: &str) -> Vec<String> {
+        let marks = self.bookmarks(name).into_iter();
+        marks.map(|mark| mark.note).collect()
     }
 }
 
@@ -733,11 +854,14 @@ fn the_end_of_the_last_chapter_is_read_and_leads_back_to_the_shelves() {
 fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
     let mut bench = small_library();
     let next = bench.book("Ch 2.cbz").id;
-    bench.app.send(Command::AddBookmark {
-        book: next,
-        place: Place::default(),
-        note: "old note".into(),
-    });
+    bench.app.send(Command::AddBookmark(
+        next,
+        crate::library::NewMark {
+            place: Place::default(),
+            note: "old note".into(),
+            ..Default::default()
+        },
+    ));
     bench.open_first();
     bench.key(Named::End);
     bench.settle();
@@ -754,26 +878,29 @@ fn a_note_goes_to_its_bookmark_even_from_the_next_chapter() {
     bench.send(Message::Reading(reading::Message::Typed("new note".into())));
     bench.send(Message::Reading(reading::Message::Submit));
     bench.settle();
-    assert_eq!(bench.bookmarks("Ch 1.cbz"), ["new note"]);
-    assert_eq!(bench.bookmarks("Ch 2.cbz"), ["old note"]);
+    assert_eq!(bench.notes("Ch 1.cbz"), ["new note"]);
+    assert_eq!(bench.notes("Ch 2.cbz"), ["old note"]);
 }
 
 #[test]
 fn a_bookmark_taken_away_can_come_back() {
     let mut bench = volumes();
     let id = bench.book("Tome 1.cbz").id;
-    bench.app.send(Command::AddBookmark {
-        book: id,
-        place: page(0),
-        note: "the bridge".into(),
-    });
+    bench.app.send(Command::AddBookmark(
+        id,
+        crate::library::NewMark {
+            place: page(0),
+            note: "the bridge".into(),
+            ..Default::default()
+        },
+    ));
     bench.open_first();
     bench.press(Key::Character("d".into()), keyboard::Modifiers::COMMAND);
     bench.settle();
     let button = bench.ui().find("Annuler").unwrap();
     bench.click(button.visible_bounds().unwrap().center());
     bench.settle();
-    assert_eq!(bench.bookmarks("Tome 1.cbz"), ["the bridge"]);
+    assert_eq!(bench.notes("Tome 1.cbz"), ["the bridge"]);
 }
 
 #[test]
@@ -801,6 +928,7 @@ fn starting_over_by_mistake_loses_no_place() {
         book,
         place: page(7),
         share: 0.8,
+        is_read: false,
     });
     bench.settle();
 
@@ -819,7 +947,7 @@ fn starting_over_by_mistake_loses_no_place() {
     bench.key(Named::Escape);
     bench.settle();
     assert_eq!(bench.place("Tome 1.cbz"), 2);
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
     bench.send(Message::Undo);
     bench.settle();
     assert_eq!(bench.place("Tome 1.cbz"), 7);
@@ -878,7 +1006,7 @@ fn a_folder_taken_away_comes_back_with_undo() {
     bench.send(Message::RemoveFolder(books.clone()));
     bench.settle();
     assert!(bench.app.library().is_empty());
-    assert!(bench.app.notice.as_ref().unwrap().can_undo);
+    assert!(bench.app.notice.as_ref().unwrap().undo.is_some());
     bench.send(Message::Undo);
     bench.settle();
     assert_eq!(bench.app.prefs.folders, [books]);
@@ -948,6 +1076,43 @@ fn a_search_fits_in_a_small_window() {
     let cross = ui.find("\u{f00d}").unwrap().visible_bounds().unwrap();
     assert!(cross.x > field.x + field.width && cross.x + cross.width < 320.0);
     assert!(ui.snapshot(&theme).is_ok());
+}
+
+/// The words of a book that rises are drawn apart from those of its row.
+#[test]
+fn a_spine_keeps_its_words_after_the_pointer_has_left() {
+    let mut bench = small_library();
+    let (spine, away) = (Point::new(75.0, 200.0), Point::new(75.0, 540.0));
+    bench.point(away, []);
+    bench.settle();
+    let before = bench.draw(1.0, None, &[]);
+    bench.point(spine, []);
+    bench.settle();
+    assert!(bench.draw(1.0, None, &[]) != before, "the book rises");
+    bench.point(away, []);
+    // On its way down.
+    bench.draw(1.0, None, &[]);
+    bench.settle();
+    assert!(bench.draw(1.0, None, &[]) == before);
+}
+
+/// iced puts such a line at the end of its room, and a spine has none.
+#[test]
+fn a_title_that_is_read_from_the_right_is_on_its_spine() {
+    for title in ["سفر", "صور العائلة", "סרטים מהחופש", "Aa"] {
+        let mut bench = Bench::new(Size::new(600.0, 500.0), true);
+        bench.add(&format!("{title}.cbz"), 2, (80, 120));
+        bench.send(Message::Refresh);
+        bench.settle();
+        // The words are white on the spine of a book that is read. Nothing else is.
+        let id = bench.book(&format!("{title}.cbz")).id;
+        bench.app.mark(&[id], Progress::marked_read, String::new());
+        bench.settle();
+        bench.send(Message::DismissNotice);
+        let picture = bench.draw(2.0, None, &[]);
+        let white = picture.pixels().filter(|pixel| pixel.0 == [255; 4]);
+        assert!(white.count() > 10, "{title} is not written");
+    }
 }
 
 #[test]
