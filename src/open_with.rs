@@ -1,7 +1,7 @@
 //! Opening Levoire from elsewhere on Linux: in the "Open with" list of the file
 //! manager, and with a key of the compositor.
 
-use crate::NAME;
+use crate::{ICON, NAME};
 use colony_ui::paths;
 use std::env;
 use std::fs;
@@ -30,6 +30,12 @@ pub fn file() -> Option<PathBuf> {
     let own = paths::locate::data_dir(NAME).ok()?;
     let data = own.parent()?.parent()?;
     Some(data.join("applications").join("levoire.desktop"))
+}
+
+/// Where the icon of the list goes: every desktop looks in this theme.
+fn icon_of(file: &Path) -> Option<PathBuf> {
+    let data = file.parent()?.parent()?;
+    Some(data.join("icons/hicolor/512x512/apps/levoire.png"))
 }
 
 /// The program that runs now: Colony installs it in a folder that is not in
@@ -63,6 +69,11 @@ pub fn offer(file: &Path, binary: &Path) -> io::Result<()> {
     }
     let folder = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(folder)?;
+    if let Some(icon) = icon_of(file)
+        && let Err(error) = write_icon(&icon)
+    {
+        tracing::info!("no icon in the list of the file manager: {error}");
+    }
     let temporary = file.with_extension("desktop.tmp");
     let written = fs::write(&temporary, entry).and_then(|()| fs::rename(&temporary, file));
     if written.is_err() {
@@ -71,10 +82,18 @@ pub fn offer(file: &Path, binary: &Path) -> io::Result<()> {
     written
 }
 
+fn write_icon(icon: &Path) -> io::Result<()> {
+    fs::create_dir_all(icon.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    fs::write(icon, ICON)
+}
+
 /// Takes Levoire out of the list.
 pub fn withdraw(file: &Path) -> io::Result<()> {
     if is_from_another(file) {
         return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if let Some(icon) = icon_of(file) {
+        let _ = fs::remove_file(icon);
     }
     match fs::remove_file(file) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -116,6 +135,7 @@ fn entry(binary: &Path) -> io::Result<String> {
          Comment=Read comics, manhwa, novels and PDF files\n\
          Comment[fr]=Lire des BD, des manhwa, des romans et des PDF\n\
          Exec={binary} %f\n\
+         Icon=levoire\n\
          Terminal=false\n\
          NoDisplay=true\n\
          Categories=Graphics;Viewer;\n\
@@ -190,8 +210,11 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("Exec=\"/data/Colony/apps/Levoire/levoire\" %f\n"));
         assert!(!text.to_lowercase().contains("default"));
+        let icon = icon_of(&file).unwrap();
+        assert_eq!(fs::read(&icon).unwrap(), ICON);
         withdraw(&file).unwrap();
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 0);
+        assert!(!icon.exists());
     }
 
     #[test]

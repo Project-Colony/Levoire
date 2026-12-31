@@ -34,6 +34,14 @@ use std::process::ExitCode;
 /// folder its files live in.
 pub const NAME: &str = "Levoire";
 
+/// The icon of the program, for its window and for the list of the file manager.
+pub const ICON: &[u8] = include_bytes!("../assets/icons/icon.png");
+
+/// The name of the entry that Colony writes in the menu of the desktop. On Wayland a
+/// window brings no icon: the desktop takes the one of the entry of this name.
+#[cfg(target_os = "linux")]
+const DESKTOP_ENTRY: &str = "colony-levoire";
+
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
 enum Cli {
@@ -146,9 +154,10 @@ fn main() -> ExitCode {
         .window(iced::window::Settings {
             size: Size::new(1160.0, 760.0),
             min_size: Some(Size::new(320.0, 280.0)),
+            icon: window_icon(),
             #[cfg(target_os = "linux")]
             platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: "levoire".to_string(),
+                application_id: DESKTOP_ENTRY.to_string(),
                 ..Default::default()
             },
             ..Default::default()
@@ -164,6 +173,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What Windows and X11 show for the window. It opens without one all the same.
+fn window_icon() -> Option<iced::window::Icon> {
+    let icon = image::load_from_memory(ICON).ok()?.into_rgba8();
+    let (width, height) = icon.dimensions();
+    iced::window::icon::from_rgba(icon.into_raw(), width, height).ok()
 }
 
 /// iced leaves out the shapes of a canvas on OpenGL, and the words on the spines
@@ -230,5 +246,13 @@ mod tests {
             Cli::Open("a/b.cbz".into())
         );
         assert_eq!(parse(&[""]), Cli::Unknown(String::new()));
+    }
+
+    #[test]
+    fn the_window_has_the_icon_of_the_program() {
+        let (pixels, size) = window_icon().unwrap().into_raw();
+        assert_eq!((size.width, size.height), (512, 512));
+        assert!(pixels.chunks(4).any(|pixel| pixel[3] == 255));
+        assert_eq!(pixels[3], 0, "nothing in the corner");
     }
 }

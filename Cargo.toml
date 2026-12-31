@@ -73,6 +73,12 @@ tiny-skia = { version = "0.11.4", default-features = false }
 # A desktop made for a test, without a bus.
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "p2p"] }
 
+# The icon and the version of levoire.exe, written by build.rs. Not only for Windows:
+# a build dependency runs on the computer that builds. No default features: they read
+# a table of this file that build.rs does not use.
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
