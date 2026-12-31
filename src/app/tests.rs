@@ -48,6 +48,10 @@ impl Bench {
 
     pub fn over(folder: TempDir, size: Size, chosen: bool) -> Self {
         let alone = ONE_WINDOW.lock().unwrap_or_else(|error| error.into_inner());
+        Self::start(alone, folder, size, chosen)
+    }
+
+    fn start(alone: MutexGuard<'static, ()>, folder: TempDir, size: Size, chosen: bool) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -90,13 +94,13 @@ impl Bench {
         bench
     }
 
-    /// The program closed and started again over the same files.
+    /// The program closed and started again over the same files. No other test has
+    /// the window in between, or its time would count as that of the restart.
     pub fn restart(mut self) -> Self {
         let size = self.app.size;
         let _ = self.app.close();
         let Self { folder, _alone, .. } = self;
-        drop(_alone);
-        Self::over(folder, size, true)
+        Self::start(_alone, folder, size, true)
     }
 
     pub fn books(&self) -> PathBuf {
