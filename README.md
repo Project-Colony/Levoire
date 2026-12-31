@@ -17,12 +17,14 @@ the page and a thin line for the progress.
 
 ![The shelves: three covers with a red ribbon at your place, rows of spines under them, then the last book open at the right](assets/screenshots/shelves.png)
 
-> **Status:** no version is released yet. The automatic tests cover the library,
-> the reading and the window, and run on Linux and Windows. Nobody has used
-> Levoire on a real desktop yet, and the code for macOS has only been
-> type-checked. CBR, CB7 and EPUB were tried with small files made for the tests,
-> not with those of a real library. PDF was tried with 78 documents that come with
-> Linux packages, 1,114 pages in all.
+> **Status:** the tests cover the library, the reading and the window. They run on Linux
+> and Windows at each change. On Linux the program has also been run whole in a small
+> Wayland desktop made for that, with comics, a manhwa, a novel, a CB7 and PDF files. 78
+> PDF documents that come with Linux packages, 1,114 pages in all, were drawn without
+> losing a page. The files of the tests are small and made for them: if one of yours
+> does not open, tell us in an
+> [issue](https://github.com/Project-Colony/Levoire/issues). Not tried yet: a daily use
+> on a real desktop, a touchpad, a window on Windows or macOS.
 
 ## What it does
 
