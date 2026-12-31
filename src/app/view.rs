@@ -106,6 +106,7 @@ fn over<'a>(app: &'a App, screen: Element<'a, Message>, typo: &Typography) -> El
     });
     tab_order(stack![screen].push(notice).width(Fill).height(Fill))
         .on_focus(Message::OnButton)
+        .on_other_screen(app.preferences_open)
         .into()
 }
 
