@@ -402,8 +402,15 @@ impl Shelves {
     pub fn frame(&mut self, now: Instant) {
         let part = self.glide.frame(now);
         self.scroll_by(part);
-        self.risen
-            .retain(|(_, fade)| fade.is_there() || fade.is_moving(now));
+        let plan = &self.plan;
+        self.risen.retain(|(spot, fade)| {
+            let is_out = fade.is_there() || fade.is_moving(now);
+            // Its words go back among those of its row.
+            if !is_out && let Some((row, ..)) = plan.find(&spot.shelf, spot.book) {
+                row.words.clear();
+            }
+            is_out
+        });
     }
 
     pub fn update(&mut self, message: Message, now: Instant) -> Task<Message> {

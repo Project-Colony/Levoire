@@ -1069,6 +1069,24 @@ fn a_search_fits_in_a_small_window() {
     assert!(ui.snapshot(&theme).is_ok());
 }
 
+/// The words of a book that rises are drawn apart from those of its row.
+#[test]
+fn a_spine_keeps_its_words_after_the_pointer_has_left() {
+    let mut bench = small_library();
+    let (spine, away) = (Point::new(75.0, 200.0), Point::new(75.0, 540.0));
+    bench.point(away, []);
+    bench.settle();
+    let before = bench.draw(1.0, None, &[]);
+    bench.point(spine, []);
+    bench.settle();
+    assert!(bench.draw(1.0, None, &[]) != before, "the book rises");
+    bench.point(away, []);
+    // On its way down.
+    bench.draw(1.0, None, &[]);
+    bench.settle();
+    assert!(bench.draw(1.0, None, &[]) == before);
+}
+
 /// iced puts such a line at the end of its room, and a spine has none.
 #[test]
 fn a_title_that_is_read_from_the_right_is_on_its_spine() {
