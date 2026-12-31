@@ -242,7 +242,7 @@ impl Archive {
 
     /// A comic. A novel has no pages of its own.
     fn open_while(path: &Path, is_wanted: &dyn Fn() -> bool) -> Result<Self, BookError> {
-        match open(path, "", is_wanted)? {
+        match open(path, None, is_wanted)? {
             Opened::Pictures(archive) => Ok(archive),
             Opened::Text(_) => Err(BookError::NoPages),
         }
@@ -251,7 +251,7 @@ impl Archive {
     /// The file as it is, whatever is in it.
     fn open_file(
         path: &Path,
-        password: &str,
+        password: Option<&str>,
         is_wanted: &dyn Fn() -> bool,
     ) -> Result<Self, BookError> {
         // Asked before opening: opening a named pipe would wait forever.
@@ -293,7 +293,7 @@ impl Archive {
                 Self::new(Some(file), contents)
             }
             Container::Pdf => {
-                let pdf = Pdf::open(opened, password)?;
+                let pdf = Pdf::open(opened, password.unwrap_or_default())?;
                 let pages = (0..pdf.page_count()).map(|page| {
                     let (checksum, size) = pdf.mark(page);
                     Page {
@@ -628,19 +628,18 @@ pub fn pages_key(pages: &[PageKey]) -> u64 {
 pub fn glance(path: &Path) -> io::Result<(bool, Option<u64>)> {
     let file = SharedFile::new(File::open(path)?)?;
     let is_zip = Container::of(&file)? == Container::Zip;
-    let archive = is_zip.then(|| Archive::open_file(path, "", &|| true).ok());
+    let archive = is_zip.then(|| Archive::open_file(path, None, &|| true).ok());
     Ok((
         is_zip,
         archive.flatten().map(|archive| archive.contents_key()),
     ))
 }
 
-/// Opens a book of any kind. Only a PDF can be opened with a password, which is
-/// empty until it is asked for. Unpacking a large archive takes a while: it stops
-/// once `is_wanted` says no.
+/// Opens a book of any kind. Only a PDF can be opened with a password. Unpacking a
+/// large archive takes a while: it stops once `is_wanted` says no.
 pub fn open(
     path: &Path,
-    password: &str,
+    password: Option<&str>,
     is_wanted: &dyn Fn() -> bool,
 ) -> Result<Opened, BookError> {
     let archive = Archive::open_file(path, password, is_wanted)?;
