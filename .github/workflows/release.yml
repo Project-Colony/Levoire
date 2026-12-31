@@ -113,8 +113,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The oldest Ubuntu that the download supports. A program asks for the
+          # glibc of the system it is built on: from a newer one, it would not
+          # start here.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             asset: "levoire-linux"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -215,6 +218,46 @@ jobs:
         run: |
           chmod +x "${{ matrix.asset }}" || true
           "./${{ matrix.asset }}" --version
+
+      # What the smoke test cannot see: it runs on the system that built the file.
+      - name: Check that the artifact starts with the glibc of Ubuntu 24.04
+        if: runner.os == 'Linux'
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          need=$(objdump -T "$ASSET" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
+          echo "$ASSET needs $need"
+          [ "$(printf '%s\n' "$need" GLIBC_2.39 | sort -V | tail -n 1)" = GLIBC_2.39 ] \
+            || { echo "::error::$ASSET needs $need, and Ubuntu 24.04 has GLIBC_2.39"; exit 1; }
+
+      # build.rs writes the version and the icon. SignPath, once it signs, refuses
+      # a file that lost its name or its version, hours later: this fails it here.
+      # The .exe must also be a windowed program (PE subsystem 2), or each launch
+      # opens a console next to the window.
+      - name: Check the Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ASSET: ${{ matrix.asset }}
+          TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+        run: |
+          $exe = Get-Item $env:ASSET
+          $info = $exe.VersionInfo
+          $version = $env:TAG -replace '^v', ''
+          "ProductName='$($info.ProductName)' ProductVersion='$($info.ProductVersion)' FileVersion='$($info.FileVersion)'"
+          if ($info.ProductName -cne 'Levoire' -or $info.ProductVersion -cne $version) {
+            "::error::$env:ASSET has ProductName '$($info.ProductName)' and ProductVersion '$($info.ProductVersion)', expected 'Levoire' and '$version'"
+            exit 1
+          }
+          # The PE optional header starts 24 bytes past the offset stored at
+          # 0x3C, and Subsystem is 68 bytes into it.
+          $bytes = [IO.File]::ReadAllBytes($exe.FullName)
+          $subsystem = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 92)
+          "Subsystem=$subsystem"
+          if ($subsystem -ne 2) {
+            "::error::$env:ASSET has PE subsystem $subsystem, expected 2 (Windows GUI)"
+            exit 1
+          }
 
       # The Intel macOS artifact is cross-compiled on an arm64 runner and
       # cannot be executed there, so assert its architecture instead: that is

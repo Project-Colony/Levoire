@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icons/icon.png" alt="" width="128">
+
 # Levoire
 
 **Reader for comics, manhwa, novels and PDF files, with a library drawn as shelves.**
@@ -7,6 +9,7 @@
 </div>
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Colony app](https://img.shields.io/badge/Colony-Multimedia-purple)](https://github.com/Project-Colony/Colony)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macOS-lightgrey)](#installation)
 
 Levoire reads the comics, manhwa, novels and PDF files of the folders you choose. It
@@ -86,8 +89,40 @@ switch there adds Levoire to the "Open with" list of the file manager.
 
 ## Installation
 
-There is nothing to install yet, neither in
-[Colony](https://github.com/Project-Colony/Colony) nor on the releases page.
+### Via Colony (recommended)
+
+Install [Colony](https://github.com/Project-Colony/Colony), open the **Multimedia**
+category and install Levoire. Colony checks the signature of the file before it
+installs it. It offers the updates later.
+
+### Direct binary download
+
+Each file of the [latest release](https://github.com/Project-Colony/Levoire/releases/latest)
+is the whole program. There is no installer.
+
+| Platform | File |
+|---|---|
+| Linux (x86_64) | `levoire-linux` |
+| Windows (x86_64) | `levoire-windows.exe` |
+| macOS (Apple Silicon) | `levoire-macos` |
+| macOS (Intel) | `levoire-macos-x86` |
+
+- On Linux, run `chmod +x levoire-linux && ./levoire-linux`. It needs glibc 2.39 or
+  newer, as in Ubuntu 24.04, Debian 13 and Fedora 40.
+- On macOS, make the file executable and take the download mark off before you start
+  it. On an Intel Mac, use `levoire-macos-x86`.
+
+  ```bash
+  chmod +x levoire-macos
+  xattr -d com.apple.quarantine levoire-macos
+  ./levoire-macos
+  ```
+
+- On Windows, start `levoire-windows.exe`. If SmartScreen shows "Windows protected your
+  PC", click **More info**, then **Run anyway**.
+
+The files have the signatures of Colony, described below. Apple and Microsoft have not
+signed them, which is why macOS and Windows warn at the first start.
 
 ### Build from source
 
@@ -124,9 +159,8 @@ that every Project Colony repository shares.
 
 ## Code signing policy
 
-No release exists yet. When one does, every asset on its page is signed by the
-Project Colony organisation in CI, never on a developer machine. It comes with
-three more files:
+Every file of a release is signed by the Project Colony organisation in CI, never on a
+developer machine. It comes with three more files:
 
 | File | What it is |
 |---|---|
@@ -179,7 +213,8 @@ network code and connects to no server.
 | macOS | `~/Library/Application Support/Colony/Levoire/` | the same | `~/Library/Caches/Colony/Levoire/` |
 
 The switch for "Open with" writes `levoire.desktop` in the folder of your
-applications (`~/.local/share/applications/`) and deletes it when it is off.
+applications (`~/.local/share/applications/`), with its icon in
+`~/.local/share/icons/hicolor/`. It deletes both when it is off.
 
 On Linux and macOS, a lock and a socket in the session's temporary folder let a
 second launch hand its file to the first.
