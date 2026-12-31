@@ -148,11 +148,54 @@ fn a_key_held_down_glides_until_it_is_let_go() {
     // The window can lose the keyboard while a key is held.
     bench.press_down(Key::Named(Named::ArrowDown));
     bench.frames(0.1);
-    let id = window::Id::unique();
-    bench.send(Message::Window(id, window::Event::Unfocused));
+    bench.send(Message::Window(window::Event::Unfocused));
     let stopped = bench.position();
     bench.settle();
     assert_eq!(bench.position(), stopped);
+}
+
+/// A fast mouse moves a thousand times a second, and all of it comes at once after
+/// a moment without an answer. The key behind it was lost.
+#[test]
+fn a_key_behind_thousands_of_moves_is_heard() {
+    let mut bench = chapters(1);
+    bench.open_first();
+    let moved = |step: u16| {
+        let position = Point::new(f32::from(step % 600), 200.0);
+        Event::Mouse(mouse::Event::CursorMoved { position })
+    };
+    let moves = (0..3_000).map(moved);
+    let key = iced_test::simulator::tap_key(Named::Escape, None);
+    bench.point(Point::new(500.0, 200.0), moves.chain(key));
+    assert!(!bench.app.is_reading());
+}
+
+#[test]
+fn a_page_goes_on_with_each_picture_of_the_window() {
+    let mut bench = chapters(1);
+    bench.open_first();
+    let now = Instant::now();
+    let drawn = |frame: u64| {
+        let at = now + Duration::from_millis(10 * frame);
+        Event::Window(window::Event::RedrawRequested(at))
+    };
+    let at = Point::new(500.0, 200.0);
+    let start = bench.position();
+    bench.point(at, (0..50).map(drawn));
+    assert_eq!(bench.position(), start, "nothing moves");
+
+    bench.press(letter("a"), keyboard::Modifiers::empty());
+    for frame in 0..100 {
+        bench.point(at, [drawn(frame)]);
+    }
+    assert!(bench.pages_since(start) > 0.0);
+
+    // iced asks for the same picture again after each message.
+    let mut ui = bench.ui();
+    let _ = ui.simulate([drawn(200), drawn(200), drawn(201)]);
+    let told = ui.into_messages();
+    let frames = told.filter(|message| matches!(message, Message::Frame(_)));
+    assert_eq!(frames.count(), 2);
 }
 
 #[test]
@@ -195,8 +238,7 @@ fn a_strip_scrolls_by_itself_at_the_speed_of_the_reader() {
     bench.key(Named::End);
     assert!(!bench.reader().is_steady());
     bench.press(letter("a"), keyboard::Modifiers::empty());
-    let id = window::Id::unique();
-    bench.send(Message::Window(id, window::Event::Unfocused));
+    bench.send(Message::Window(window::Event::Unfocused));
     assert!(!bench.reader().is_steady());
     let pace = bench.reader().pace();
     let saved = preferences::load(&file).unwrap().seconds_per_screen;

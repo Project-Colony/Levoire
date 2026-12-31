@@ -13,6 +13,7 @@ mod view;
 pub use copies::{Copies, CopiesMessage, contents as copy_contents, date as copy_date};
 pub use sheet::{Sheet, SheetAction};
 
+use crate::hear::Hear;
 use crate::i18n::{self, t, t_with};
 use crate::library::{
     Book, BookId, Command, Event as LibraryEvent, Librarian, Library, Place, Places, Presence,
@@ -108,7 +109,9 @@ pub enum Message {
     Language(Language),
     ScrollPreferences(f32),
 
-    Window(window::Id, window::Event),
+    Window(window::Event),
+    /// The window is open, under this name.
+    Named(Option<window::Id>),
     Scale(f32),
     Key(keyboard::Event),
     Frame(Instant),
@@ -325,7 +328,13 @@ impl App {
             }
             Message::ScrollPreferences(distance) => view::scroll_preferences(distance),
 
-            Message::Window(id, event) => self.window_event(id, event),
+            Message::Window(event) => self.window_event(event),
+            Message::Named(window) => {
+                self.window = window;
+                window.map_or_else(Task::none, |id| {
+                    window::scale_factor(id).map(Message::Scale)
+                })
+            }
             Message::Scale(scale) => {
                 self.scale = scale;
                 self.arrange()
@@ -431,12 +440,11 @@ impl App {
 
     // The window itself.
 
-    fn window_event(&mut self, id: window::Id, event: window::Event) -> Task<Message> {
+    fn window_event(&mut self, event: window::Event) -> Task<Message> {
         match event {
             window::Event::Opened { size, .. } => {
-                self.window = Some(id);
                 self.size = size;
-                Task::batch([self.arrange(), window::scale_factor(id).map(Message::Scale)])
+                Task::batch([self.arrange(), window::latest().map(Message::Named)])
             }
             window::Event::Resized(size) => {
                 self.size = size;
@@ -1096,41 +1104,14 @@ impl App {
         self.done(Undo::Progress(given), words);
     }
 
-    // What the window listens to.
-
+    /// What does not come from the window. The rest goes through [`Hear`].
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = event::listen_with(|event, status, id| match event {
-            Event::Window(event) => Some(Message::Window(id, event)),
-            // Escape closes a panel even from its field, which keeps it.
-            Event::Keyboard(
-                event @ keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                },
-            ) => Some(Message::Key(event)),
-            Event::Keyboard(event @ keyboard::Event::KeyReleased { .. }) => {
-                Some(Message::Key(event))
-            }
-            Event::Keyboard(event @ keyboard::Event::KeyPressed { .. })
-                if status == event::Status::Ignored =>
-            {
-                Some(Message::Key(event))
-            }
-            _ => None,
-        });
-        let frames = if self.is_moving() {
-            window::frames().map(Message::Frame)
-        } else {
-            Subscription::none()
-        };
         let ticks = if self.is_waiting() {
             iced::time::every(TICK).map(Message::Tick)
         } else {
             Subscription::none()
         };
         Subscription::batch([
-            events,
-            frames,
             ticks,
             Subscription::run(platform::terminated).map(|()| Message::Terminate),
         ])
@@ -1165,11 +1146,39 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        view::window(self)
+        let hear = Hear {
+            content: view::window(self),
+            tell: heard,
+            on_frame: self.is_moving().then_some(Message::Frame),
+        };
+        hear.into()
     }
 
     pub fn preferences_file(&self) -> Option<&Path> {
         self.prefs_path.as_deref()
+    }
+}
+
+/// What the window is told by an event, which a control may have taken.
+fn heard(event: &Event, status: event::Status) -> Option<Message> {
+    match event {
+        // A frame, which says it another way: see [`Hear`].
+        Event::Window(window::Event::RedrawRequested(_)) => None,
+        Event::Window(event) => Some(Message::Window(event.clone())),
+        Event::Keyboard(event) => {
+            let is_heard = match event {
+                // Escape closes a panel even from its field, which keeps it.
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }
+                | keyboard::Event::KeyReleased { .. } => true,
+                keyboard::Event::KeyPressed { .. } => status == event::Status::Ignored,
+                keyboard::Event::ModifiersChanged(_) => false,
+            };
+            is_heard.then(|| Message::Key(event.clone()))
+        }
+        _ => None,
     }
 }
 

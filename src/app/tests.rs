@@ -5,6 +5,7 @@
 mod document;
 mod memory;
 mod novel;
+mod redraw;
 mod strip;
 
 use super::*;
@@ -122,10 +123,7 @@ impl Bench {
     }
 
     pub fn resize(&mut self, size: Size) {
-        self.send(Message::Window(
-            window::Id::unique(),
-            window::Event::Resized(size),
-        ));
+        self.send(Message::Window(window::Event::Resized(size)));
     }
 
     /// Lets everything that was started come to its end.
@@ -210,17 +208,33 @@ impl Bench {
     /// The window as a screen of this scale shows it, with the pointer somewhere
     /// and after some keys.
     pub fn draw(&mut self, scale: f32, pointer: Option<Point>, keys: &[Named]) -> RgbaImage {
+        let size = self.app.size;
+        let pixels = |length: f32| (length * scale).round() as u32;
+        let (width, height) = (pixels(size.width), pixels(size.height));
+        let ground = self.app.theme().palette().background;
+        let mut picture = Vec::new();
+        // On a graphics card, some pictures are only there the second time.
+        for _ in 0..2 {
+            self.show(pointer, keys);
+            picture = self
+                .renderer
+                .screenshot(Size::new(width, height), scale, ground);
+        }
+        RgbaImage::from_raw(width, height, picture).unwrap()
+    }
+
+    /// Gives the renderer the window as it is, to draw it.
+    fn show(&mut self, pointer: Option<Point>, keys: &[Named]) {
         // It loads the fonts.
         drop(self.ui());
         let theme = self.app.theme();
         let style = renderer::Style {
             text_color: theme.palette().text,
         };
-        let size = self.app.size;
         let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
         let cache = user_interface::Cache::default();
         let view = self.app.view();
-        let mut ui = UserInterface::build(view, size, cache, &mut self.renderer);
+        let mut ui = UserInterface::build(view, self.app.size, cache, &mut self.renderer);
         let keys = keys.iter();
         let mut events: Vec<Event> = keys
             .flat_map(|key| iced_test::simulator::tap_key(*key, None))
@@ -236,17 +250,7 @@ impl Bench {
             &mut clipboard,
             &mut said,
         );
-        let pixels = |length: f32| (length * scale).round() as u32;
-        let (width, height) = (pixels(size.width), pixels(size.height));
-        let mut picture = Vec::new();
-        // On a graphics card, some pictures are only there the second time.
-        for _ in 0..2 {
-            ui.draw(&mut self.renderer, &theme, &style, cursor);
-            let size = Size::new(width, height);
-            let ground = theme.palette().background;
-            picture = self.renderer.screenshot(size, scale, ground);
-        }
-        RgbaImage::from_raw(width, height, picture).unwrap()
+        ui.draw(&mut self.renderer, &theme, &style, cursor);
     }
 
     /// Sends events to the window as it is, with the pointer at a place.
@@ -1063,6 +1067,25 @@ fn a_search_fits_in_a_small_window() {
     let cross = ui.find("\u{f00d}").unwrap().visible_bounds().unwrap();
     assert!(cross.x > field.x + field.width && cross.x + cross.width < 320.0);
     assert!(ui.snapshot(&theme).is_ok());
+}
+
+/// iced puts such a line at the end of its room, and a spine has none.
+#[test]
+fn a_title_that_is_read_from_the_right_is_on_its_spine() {
+    for title in ["سفر", "صور العائلة", "סרטים מהחופש", "Aa"] {
+        let mut bench = Bench::new(Size::new(600.0, 500.0), true);
+        bench.add(&format!("{title}.cbz"), 2, (80, 120));
+        bench.send(Message::Refresh);
+        bench.settle();
+        // The words are white on the spine of a book that is read. Nothing else is.
+        let id = bench.book(&format!("{title}.cbz")).id;
+        bench.app.mark(&[id], Progress::marked_read, String::new());
+        bench.settle();
+        bench.send(Message::DismissNotice);
+        let picture = bench.draw(2.0, None, &[]);
+        let white = picture.pixels().filter(|pixel| pixel.0 == [255; 4]);
+        assert!(white.count() > 10, "{title} is not written");
+    }
 }
 
 #[test]

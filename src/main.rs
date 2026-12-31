@@ -5,6 +5,7 @@ mod archive;
 mod awake;
 mod buttons;
 mod epub;
+mod hear;
 mod i18n;
 mod library;
 mod logging;
