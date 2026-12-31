@@ -209,6 +209,12 @@ fn open(bytes: &[u8]) -> Pdf {
     Pdf::open(file(bytes), "").unwrap()
 }
 
+impl Pdf {
+    fn worker(&self) -> MutexGuard<'_, Option<Worker>> {
+        self.0.worker.lock().unwrap()
+    }
+}
+
 #[test]
 fn a_process_that_does_something_else_is_ended_and_the_page_left_alone() {
     type Program = fn() -> Command;
@@ -227,35 +233,52 @@ fn a_process_that_does_something_else_is_ended_and_the_page_left_alone() {
         let draw = |page| pdf.draw(page, (10, 10), 0..10);
         assert_eq!(draw(0), Err(PageError::Dangerous), "{kind}");
         assert!(start.elapsed() < Duration::from_secs(5), "{kind}");
-        assert!(pdf.0.state().worker.is_none(), "{kind}: it is ended");
+        assert!(pdf.worker().is_none(), "{kind}: it is ended");
 
         // The page is not tried again. The other one is, by another process.
         assert_eq!(draw(0), Err(PageError::Dangerous), "{kind}");
-        assert_eq!(pdf.0.state().deaths.len(), 1, "{kind}");
+        assert_eq!(pdf.0.record().deaths.len(), 1, "{kind}");
         assert_eq!(draw(1), Err(PageError::Dangerous), "{kind}");
-        assert_eq!(pdf.0.state().deaths.len(), 2, "{kind}");
+        assert_eq!(pdf.0.record().deaths.len(), 2, "{kind}");
 
         // The reader asks again: this counts from the start.
         pdf.forgive();
         draw(0).unwrap_err();
         draw(1).unwrap_err();
-        assert!(!pdf.0.state().is_refused);
+        assert!(!pdf.0.record().is_refused);
     }
+}
+
+/// The window asks this itself, and a page can take its 20 seconds.
+#[test]
+fn the_window_does_not_wait_for_a_page_that_hangs() {
+    let limit = Duration::from_secs(3);
+    let pdf = Pdf::open_with(file(b"any"), "", pretending!("hangs"), limit).unwrap();
+    let other = pdf.clone();
+    let drawing = thread::spawn(move || other.draw(0, (10, 10), 0..10));
+    while pdf.0.worker.try_lock().is_ok() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let start = Instant::now();
+    assert!(!pdf.is_fragile());
+    pdf.forgive();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(drawing.join().unwrap(), Err(PageError::Dangerous));
 }
 
 #[test]
 fn three_ends_in_a_minute_and_the_file_is_left_alone() {
     let pdf = Pdf::open_with(file(b"any"), "", pretending!("dies"), SOON).unwrap();
-    pdf.0.state().deaths = vec![Instant::now(); 2];
+    pdf.0.record().deaths = vec![Instant::now(); 2];
     assert_eq!(pdf.draw(0, (10, 10), 0..10), Err(PageError::Refused));
     assert_eq!(pdf.draw(1, (10, 10), 0..10), Err(PageError::Refused));
     assert_eq!(pdf.links(1), Err(PageError::Refused));
-    assert!(pdf.0.state().worker.is_none(), "nothing starts any more");
+    assert!(pdf.worker().is_none(), "nothing starts any more");
 
     // Those of long ago do not count.
     pdf.forgive();
     let long_ago = Instant::now() - DEATHS_WITHIN - Duration::from_secs(1);
-    pdf.0.state().deaths = vec![long_ago; 5];
+    pdf.0.record().deaths = vec![long_ago; 5];
     assert_eq!(pdf.draw(0, (10, 10), 0..10), Err(PageError::Dangerous));
 
     let opened = |program| Pdf::open_with(file(b"any"), "", program, SOON).err();
@@ -443,7 +466,7 @@ fn a_password_opens_a_locked_file() {
     assert!(pdf.is_locked());
     assert_eq!(pdf.words(0).unwrap().text, "Behind the password");
     // Another process needs it again.
-    pdf.0.state().worker = None;
+    *pdf.worker() = None;
     assert!(pdf.draw(0, (100, 141), 0..141).is_ok());
 
     let free = Paper::default().text(&[(9, 9, "words")], "").bytes();
@@ -568,16 +591,15 @@ fn five_hundred_pages_stay_within_the_limits() {
         paper = paper.text(&lines, "");
     }
     let pdf = open(&paper.bytes());
-    let process = pdf.0.state().worker.as_ref().unwrap().child.id();
+    let process = pdf.worker().as_ref().unwrap().child.id();
     for page in 0..500 {
         let pixels = pdf.draw(page, (300, 424), 0..424).unwrap();
         assert!(pixels.iter().any(|channel| *channel < 200), "page {page}");
         assert!(pdf.words(page).unwrap().text.ends_with("line 49"));
     }
-    let state = pdf.0.state();
-    let same = state.worker.as_ref().unwrap().child.id();
+    let same = pdf.worker().as_ref().unwrap().child.id();
     assert_eq!(process, same, "one process does it all");
-    assert!(state.deaths.is_empty());
+    assert!(!pdf.is_fragile());
 }
 
 /// The limits are set by the process itself: it says them.
@@ -585,7 +607,7 @@ fn five_hundred_pages_stay_within_the_limits() {
 fn the_process_has_limits_and_ends_with_its_owner() {
     let bytes = Paper::default().text(&[(9, 9, "words")], "").bytes();
     let pdf = open(&bytes);
-    let process = pdf.0.state().worker.as_ref().unwrap().child.id();
+    let process = pdf.worker().as_ref().unwrap().child.id();
     let limits = std::fs::read_to_string(format!("/proc/{process}/limits")).unwrap();
     let limit = |name: &str| {
         let line = limits.lines().find(|line| line.starts_with(name)).unwrap();

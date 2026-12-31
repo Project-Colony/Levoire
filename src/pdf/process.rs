@@ -46,14 +46,17 @@ struct Inner {
     facts: Facts,
     program: fn() -> Command,
     limit: Duration,
-    state: Mutex<State>,
+    /// Held while the process answers.
+    worker: Mutex<Option<Worker>>,
+    /// Never held for long: the window asks for it too.
+    record: Mutex<Record>,
     /// How many pages wait to be drawn, which goes before the search.
     drawing: AtomicUsize,
 }
 
+/// What the file did to its processes.
 #[derive(Default)]
-struct State {
-    worker: Option<Worker>,
+struct Record {
     /// When the last processes ended by accident.
     deaths: Vec<Instant>,
     /// The pages that ended one.
@@ -70,8 +73,6 @@ struct Worker {
 enum Trouble {
     /// The process ended because of this order.
     Broken,
-    /// It ended too often: the file is left alone.
-    Refused,
     /// It cannot start, or the file is not the one that was opened.
     Lost,
 }
@@ -98,7 +99,7 @@ impl Pdf {
         if size > LARGEST {
             return Err(BookError::TooLarge);
         }
-        let mut state = State::default();
+        let mut record = Record::default();
         loop {
             let mut worker = Worker::start(program, &file)?;
             match worker.open(password, limit) {
@@ -113,7 +114,6 @@ impl Pdf {
                     if facts.sizes.is_empty() || facts.marks.len() != facts.sizes.len() {
                         return Err(BookError::Damaged);
                     }
-                    state.worker = Some(worker);
                     return Ok(Self(Arc::new(Inner {
                         file,
                         size,
@@ -122,14 +122,15 @@ impl Pdf {
                         facts,
                         program,
                         limit,
-                        state: Mutex::new(state),
+                        worker: Mutex::new(Some(worker)),
+                        record: Mutex::new(record),
                         drawing: AtomicUsize::new(0),
                     })));
                 }
                 Err(broken) => {
                     tracing::warn!("a PDF ended the process that opens it: {broken:?}");
                     // Waiting as long again would give the same.
-                    if state.died() || broken == Broken::Hung {
+                    if record.died() || broken == Broken::Hung {
                         return Err(BookError::Dangerous);
                     }
                 }
@@ -208,15 +209,12 @@ impl Pdf {
     /// Whether a page of it ended the process. What can wait is not done then: only
     /// the pages that the reader looks at can have the whole file refused.
     pub fn is_fragile(&self) -> bool {
-        !self.0.state().deaths.is_empty()
+        !self.0.record().deaths.is_empty()
     }
 
     /// Tries again the pages that ended the process: the reader asks for it.
     pub fn forgive(&self) {
-        let mut state = self.0.state();
-        state.bad.clear();
-        state.deaths.clear();
-        state.is_refused = false;
+        *self.0.record() = Record::default();
     }
 
     fn ask(
@@ -225,58 +223,53 @@ impl Pdf {
         order: &Order,
         pixels: usize,
     ) -> Result<(Answer, Vec<u8>), PageError> {
-        let mut state = self.0.state();
-        if !state.is_refused && state.bad.contains(&page) {
-            return Err(PageError::Dangerous);
-        }
+        let worker = self.0.worker.lock();
+        let mut worker = worker.unwrap_or_else(PoisonError::into_inner);
+        self.0.record().allows(page)?;
         self.0
-            .ask(&mut state, order, pixels)
+            .ask(&mut worker, order, pixels)
             .map_err(|trouble| match trouble {
                 Trouble::Broken => {
                     tracing::warn!("page {} ended the process that draws it", page + 1);
-                    state.bad.insert(page);
-                    if state.is_refused {
+                    let mut record = self.0.record();
+                    record.bad.insert(page);
+                    if record.died() {
                         PageError::Refused
                     } else {
                         PageError::Dangerous
                     }
                 }
-                Trouble::Refused => PageError::Refused,
                 Trouble::Lost => PageError::Damaged,
             })
     }
 }
 
 impl Inner {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn record(&self) -> MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn ask(
         &self,
-        state: &mut State,
+        worker: &mut Option<Worker>,
         order: &Order,
         pixels: usize,
     ) -> Result<(Answer, Vec<u8>), Trouble> {
-        if state.is_refused {
-            return Err(Trouble::Refused);
+        if worker.is_none() {
+            *worker = Some(self.start_again()?);
         }
-        if state.worker.is_none() {
-            state.worker = Some(self.start_again()?);
-        }
-        let worker = state.worker.as_mut().ok_or(Trouble::Lost)?;
-        match worker.line.ask(order, pixels, self.limit) {
+        let open = worker.as_mut().ok_or(Trouble::Lost)?;
+        match open.line.ask(order, pixels, self.limit) {
             Ok((reply, drawn)) => {
                 if reply.memory > HEAVY + self.size {
                     tracing::info!("the process of a PDF is heavy, and starts again");
-                    state.worker = None;
+                    *worker = None;
                 }
                 Ok((reply.answer, drawn))
             }
             Err(broken) => {
                 tracing::warn!("the process of a PDF is ended: {broken:?}");
-                state.worker = None;
-                state.died();
+                *worker = None;
                 Err(Trouble::Broken)
             }
         }
@@ -296,7 +289,17 @@ impl Inner {
     }
 }
 
-impl State {
+impl Record {
+    fn allows(&self, page: usize) -> Result<(), PageError> {
+        if self.is_refused {
+            Err(PageError::Refused)
+        } else if self.bad.contains(&page) {
+            Err(PageError::Dangerous)
+        } else {
+            Ok(())
+        }
+    }
+
     /// The process ended by accident. Whether that was once too often.
     fn died(&mut self) -> bool {
         let now = Instant::now();
