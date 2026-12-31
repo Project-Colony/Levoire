@@ -130,6 +130,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "empty_first_desc",
         "Choisissez le dossier où vous rangez vos BD, vos manhwa, vos romans et vos PDF. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7, CBT, EPUB et PDF, et dossiers d’images) et les laisse à leur place.",
     ),
+    (
+        "empty_first_desc_without_pdf",
+        "Choisissez le dossier où vous rangez vos BD, vos manhwa et vos romans. Levoire montre les livres qu’il y trouve (fichiers CBZ, CBR, CB7, CBT et EPUB, et dossiers d’images) et les laisse à leur place.",
+    ),
     ("empty_no_books", "Aucun livre dans vos dossiers"),
     (
         "empty_no_books_desc",
@@ -149,7 +153,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("search_close", "Fermer la recherche"),
     ("pick_folder_title", "Le dossier de vos livres"),
     ("pick_file_title", "Ouvrir un livre"),
-    ("pick_file_filter", "Bandes dessinées"),
+    ("pick_file_filter", "Livres"),
     ("folder_known", "Ce dossier est déjà sur les étagères."),
     ("found_nothing", "Rien de nouveau."),
     ("found_new", "{count} nouveaux livres."),

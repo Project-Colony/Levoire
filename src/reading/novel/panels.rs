@@ -66,7 +66,8 @@ pub fn bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Element<'
     let change = |drawing, key: &str, name: &str, selected, change| {
         glyph(drawing, key, name, selected, Action::Novel(change))
     };
-    let percent = format!("{:.0} %", choice.size * 100.0);
+    let percent = format!("{:.0}", choice.size * 100.0);
+    let percent = t_with("novel_percent", &[("percent", &percent)]);
     let usual = Message::Do(Action::Novel(Change::UsualSize));
     let size = row![
         change(
