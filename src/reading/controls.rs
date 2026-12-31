@@ -331,7 +331,8 @@ fn bottom_bar<'a>(reader: &'a Reader, typo: &Typography, shown: Shown) -> Elemen
         ),
     ]
     .spacing(2);
-    let percent = format!("{:.0} %", reading.zoom() * 100.0);
+    let percent = format!("{:.0}", reading.zoom() * 100.0);
+    let percent = t_with("novel_percent", &[("percent", &percent)]);
     let usual = does(Action::Zoom(Zoom::Usual));
     let usual_name = with_key("control_usual", "Ctrl+0");
     let zoom = row![

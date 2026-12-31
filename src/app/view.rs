@@ -2,6 +2,7 @@
 
 use super::{App, Message, Notice, SEARCH, SheetAction};
 use crate::NAME;
+use crate::archive::EXTENSIONS;
 use crate::buttons;
 use crate::i18n::t;
 use crate::preferences;
@@ -306,6 +307,15 @@ fn search<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     row![field, close].spacing(6).align_y(Center).into()
 }
 
+/// What to choose at the first start. It promises no PDF where none can be read.
+fn first_words() -> &'static str {
+    if EXTENSIONS.contains(&"pdf") {
+        "empty_first_desc"
+    } else {
+        "empty_first_desc_without_pdf"
+    }
+}
+
 /// Before there are books: what to do, standing on the first shelf.
 fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     let library = app.library();
@@ -316,7 +326,7 @@ fn empty_shelves<'a>(app: &'a App, typo: &Typography) -> Element<'a, Message> {
     } else if has_folders {
         ("empty_no_books", "empty_no_books_desc")
     } else {
-        ("empty_first", "empty_first_desc")
+        ("empty_first", first_words())
     };
     let line = |words: String| {
         text(words)
@@ -447,4 +457,20 @@ pub fn scroll_preferences(distance: f32) -> Task<Message> {
     }
 
     operate(Scroll(distance)).discard()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Locale, t_in};
+
+    #[test]
+    fn the_first_words_name_the_formats_of_this_system() {
+        for locale in [Locale::En, Locale::Fr] {
+            let words = t_in(locale, first_words()).to_lowercase();
+            for format in ["cbz", "cbr", "cb7", "cbt", "epub", "pdf"] {
+                assert_eq!(words.contains(format), EXTENSIONS.contains(&format));
+            }
+        }
+    }
 }
