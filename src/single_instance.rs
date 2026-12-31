@@ -137,7 +137,9 @@ mod unix {
     }
 
     fn receive(stream: UnixStream) -> io::Result<Request> {
-        stream.set_read_timeout(Some(PATIENCE))?;
+        // macOS refuses it once the other side has closed. All it said is there then,
+        // and nothing can wait.
+        let _ = stream.set_read_timeout(Some(PATIENCE));
         let mut path = Vec::new();
         stream.take(LONGEST_REQUEST).read_to_end(&mut path)?;
         Ok(if path.is_empty() {
