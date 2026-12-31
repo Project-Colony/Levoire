@@ -744,7 +744,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "Cette commande ouvre le dernier livre à votre place. Dans Hyprland, mettez la ligne dans le fichier dont elle porte le nom, avec la touche de votre choix.",
     ),
     ("resume_command", "Commande"),
-    ("preferences_about_desc", "Un lecteur de BD et de manhwa."),
+    (
+        "preferences_about_desc",
+        "Un lecteur de BD, de manhwa, de romans et de PDF.",
+    ),
     ("preferences_about_version", "Version {version}"),
     (
         "preferences_about_license",

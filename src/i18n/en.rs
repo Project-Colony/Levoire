@@ -702,7 +702,10 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
         "This command opens the last book at your place. In Hyprland, put the line in the file it is named after, with the key you like.",
     ),
     ("resume_command", "Command"),
-    ("preferences_about_desc", "A reader for comics and manhwa."),
+    (
+        "preferences_about_desc",
+        "A reader for comics, manhwa, novels and PDF files.",
+    ),
     ("preferences_about_version", "Version {version}"),
     ("preferences_about_license", "License: GPL-3.0-or-later"),
     ("preferences_about_source", "Source code: {url}"),

@@ -119,9 +119,15 @@ pub fn view<'a>(
             messages = messages.push(self::proposal(reader, library, proposal, &typo));
         }
         if reader.is_past_end() {
-            // Page by page, what comes next has a page of its own.
-            let words = offer(reader, library, true, true, &typo);
-            layers = layers.push(container(words).center(Fill).padding(24));
+            // Page by page, what comes next has a page of its own, unless the question
+            // about an image is there too.
+            let is_alone = reader.proposal.is_none();
+            let words = offer(reader, library, true, is_alone, &typo);
+            if is_alone {
+                layers = layers.push(container(words).center(Fill).padding(24));
+            } else {
+                messages = messages.push(words);
+            }
         } else if let Some(forward) = reader.offer {
             // A strip leaves a space at its end: the offer is written there,
             // unless something else takes it.
