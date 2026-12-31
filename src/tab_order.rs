@@ -19,11 +19,13 @@ pub struct TabOrder<'a, Message> {
     on_hidden: Option<fn(f32) -> Message>,
     /// Called when a button takes the keyboard, or gives it back.
     on_focus: Option<fn(bool) -> Message>,
+    is_other_screen: bool,
 }
 
 #[derive(Default)]
 struct State {
     focused: Option<Rectangle>,
+    is_other_screen: bool,
 }
 
 /// Makes the buttons of `content` reachable with Tab.
@@ -32,6 +34,7 @@ pub fn tab_order<'a, Message>(content: impl Into<Element<'a, Message>>) -> TabOr
         content: content.into(),
         on_hidden: None,
         on_focus: None,
+        is_other_screen: false,
     }
 }
 
@@ -45,6 +48,12 @@ impl<Message> TabOrder<'_, Message> {
     /// For what shows a focus of its own.
     pub fn on_focus(mut self, message: fn(bool) -> Message) -> Self {
         self.on_focus = Some(message);
+        self
+    }
+
+    /// Which of two screens this is: the focus does not go from one to the other.
+    pub fn on_other_screen(mut self, is_other: bool) -> Self {
+        self.is_other_screen = is_other;
         self
     }
 
@@ -191,6 +200,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let state = tree.state.downcast_mut::<State>();
+        if std::mem::replace(&mut state.is_other_screen, self.is_other_screen)
+            != self.is_other_screen
+        {
+            self.give_focus(tree, None, shell);
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -206,17 +221,19 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TabOrder<'_, Mess
         }
 
         let mut focused = tree.state.downcast_ref::<State>().focused;
-        // The button can have left with what it did.
+        // The button can have left with what it did, or another one is there now.
         if let Some(on) = focused
             && matches!(
                 event,
                 Event::Keyboard(keyboard::Event::KeyPressed { .. })
                     | Event::Window(window::Event::RedrawRequested(_))
             )
-            && place_of(&self.buttons(tree, layout, viewport, renderer), on).is_none()
         {
-            self.give_focus(tree, None, shell);
-            focused = None;
+            let buttons = self.buttons(tree, layout, viewport, renderer);
+            focused = place_of(&buttons, on).map(|place| buttons[place]);
+            if focused != Some(on) {
+                self.give_focus(tree, focused, shell);
+            }
         }
         match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -467,23 +484,19 @@ mod tests {
         assert_eq!(press(&[Tab, ArrowUp, Enter]), [0; 0], "the arrows leave");
     }
 
-    /// The offer of the next chapter leaves once it is pressed. The space bar is
-    /// then for the pages.
-    #[test]
-    fn a_button_that_left_does_not_keep_the_keyboard() {
+    /// Shows one screen after the other in one window, each with its keys, and gives
+    /// the messages.
+    fn go_through(screens: Vec<(TabOrder<'_, i32>, Vec<Event>)>) -> Vec<i32> {
         use iced_test::core::renderer::Headless;
         use iced_test::runtime::user_interface::{Cache, UserInterface};
-        use iced_test::simulator::{press_key, tap_key};
 
         let new = iced::Renderer::new(iced::Font::DEFAULT, 16.0.into(), Some("tiny-skia"));
         let runtime = tokio::runtime::Builder::new_current_thread().build();
         let mut renderer = runtime.unwrap().block_on(new).unwrap();
         let mut messages = Vec::new();
         let mut cache = Cache::new();
-        let page = || mouse_area(space().width(200).height(200)).on_press(0);
-        let mut screen = |content: Element<'_, i32>, events: Vec<Event>| {
+        for (content, events) in screens {
             let size = Size::new(200.0, 200.0);
-            let content = tab_order(content);
             let mut ui =
                 UserInterface::build(content, size, std::mem::take(&mut cache), &mut renderer);
             let mut clipboard = iced::advanced::clipboard::Null;
@@ -496,12 +509,45 @@ mod tests {
                 &mut messages,
             );
             cache = ui.into_cache();
-        };
-        let keys = [Named::Tab, Named::Enter].map(|key| tap_key(key, None));
+        }
+        messages
+    }
+
+    fn taps(keys: &[Named]) -> Vec<Event> {
+        let tap = |key: &Named| iced_test::simulator::tap_key(*key, None);
+        keys.iter().flat_map(tap).collect()
+    }
+
+    /// The offer of the next chapter leaves once it is pressed. The space bar is
+    /// then for the pages.
+    #[test]
+    fn a_button_that_left_does_not_keep_the_keyboard() {
+        let page = || mouse_area(space().width(200).height(200)).on_press(0);
         let offer = stack![page(), button("next").on_press(1)];
-        screen(offer.into(), keys.into_iter().flatten().collect());
-        screen(stack![page()].into(), vec![press_key(Named::Space, None)]);
+        let messages = go_through(vec![
+            (tab_order(offer), taps(&[Named::Tab, Named::Enter])),
+            (tab_order(stack![page()]), taps(&[Named::Space])),
+        ]);
         assert_eq!(messages, [1]);
+    }
+
+    /// The line was drawn around the place of a button that had left, between two
+    /// others, and Enter pressed neither.
+    #[test]
+    fn the_focus_is_on_a_button_and_never_between_two() {
+        let first = || tab_order(button(space().width(50).height(90)).on_press(0));
+        let others = || {
+            let small = |message| button(space().width(50).height(20)).on_press(message);
+            tab_order(column![small(1), small(2)].spacing(10))
+        };
+        let go = |others| {
+            go_through(vec![
+                (first(), taps(&[Named::Tab])),
+                (others, taps(&[Named::Enter])),
+            ])
+        };
+        assert_eq!(go(others()), [1]);
+        assert_eq!(go(others().on_other_screen(true)), [0; 0]);
     }
 
     #[test]
