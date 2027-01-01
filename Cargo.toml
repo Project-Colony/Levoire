@@ -27,7 +27,7 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "jpe
 # Tells when a file comes or goes in the library folders.
 notify = "9.0.0"
 # ComicInfo.xml.
-quick-xml = { version = "0.42.0", features = ["serialize"] }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
 # The window that picks a folder or a file, through the desktop portal on Linux.
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["backup", "bundled", "fallible_uint"] }
